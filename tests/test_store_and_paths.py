@@ -165,3 +165,41 @@ def test_corrupt_db_closes_handle_without_overwrite(tmp_path: Path) -> None:
     assert bad_db.read_bytes() == sentinel
     bad_db.unlink()
     assert not bad_db.exists()
+
+
+def test_locked_existing_file_rehash_does_not_crash(tmp_path: Path) -> None:
+    import sys
+
+    if sys.platform != "win32":
+        return
+    import msvcrt
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    sample = lib / "open_in_corel.cdr"
+    sample.write_bytes(b"v1-original-bytes")
+
+    store = DataStore(tmp_path / "labels.sqlite", lib)
+    try:
+        # Register first without hash (sha256 is None)
+        rec = store.get_or_register_file(sample, compute_hash=False)
+        assert rec["sha256"] is None
+
+        # Lock bytes of the already-registered file and call get_or_register_file(compute_hash=True)
+        fh = open(sample, "r+b")
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 4)
+            try:
+                refreshed = store.get_or_register_file(sample, compute_hash=True)
+                assert refreshed["id"] == rec["id"]
+                assert refreshed["sha256"] is None
+            finally:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 4)
+        finally:
+            fh.close()
+
+        # Once unlocked, hash succeeds cleanly
+        unlocked = store.get_or_register_file(sample, compute_hash=True)
+        assert unlocked["sha256"] == compute_sha256(sample)
+    finally:
+        store.close()

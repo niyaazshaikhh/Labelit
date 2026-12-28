@@ -253,7 +253,14 @@ class DataStore:
                 updates["mtime_ns"] = mtime_ns
                 updates["missing"] = 0
                 if compute_hash and (not row["sha256"] or row["mtime_ns"] != mtime_ns or row["size_bytes"] != size_bytes):
-                    updates["sha256"] = compute_sha256(abs_path)
+                    try:
+                        updates["sha256"] = compute_sha256(abs_path)
+                    except OSError as exc:
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "Deferred re-hash for locked/unreadable file %s: %s", abs_path, exc
+                        )
             if cdr_format and cdr_format != row["cdr_format"]:
                 updates["cdr_format"] = cdr_format
             set_clause = ", ".join(f"{k} = ?" for k in updates)
