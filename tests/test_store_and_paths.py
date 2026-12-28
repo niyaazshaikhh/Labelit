@@ -147,3 +147,21 @@ def test_find_and_relink_moved_or_renamed_file_by_hash(tmp_path: Path) -> None:
     unrelated.write_bytes(b"different-content")
     assert store.find_moved_matches(unrelated) == []
     store.close()
+
+
+def test_corrupt_db_closes_handle_without_overwrite(tmp_path: Path) -> None:
+    import sqlite3
+
+    import pytest
+
+    bad_db = tmp_path / "corrupt.sqlite"
+    sentinel = b"NOT A REAL SQLITE DATABASE"
+    bad_db.write_bytes(sentinel)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        DataStore(bad_db, tmp_path)
+
+    # Bytes must remain untouched AND file handle must be released immediately on Windows
+    assert bad_db.read_bytes() == sentinel
+    bad_db.unlink()
+    assert not bad_db.exists()

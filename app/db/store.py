@@ -68,11 +68,18 @@ class DataStore:
         self.library_root = str(library_root)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode = WAL;")
-        self.conn.execute("PRAGMA synchronous = NORMAL;")
-        self.conn.execute("PRAGMA foreign_keys = ON;")
-        self._init_schema()
+        try:
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA journal_mode = WAL;")
+            self.conn.execute("PRAGMA synchronous = NORMAL;")
+            self.conn.execute("PRAGMA foreign_keys = ON;")
+            self._init_schema()
+        except Exception:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            raise
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:
         cols = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
