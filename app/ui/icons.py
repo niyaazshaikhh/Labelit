@@ -6,6 +6,8 @@ Zero network access at runtime.
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
@@ -15,21 +17,88 @@ from PySide6.QtSvg import QSvgRenderer
 ICONS_DIR = Path(__file__).resolve().parents[1] / "assets" / "icons" / "lucide"
 APP_ICON_ICO = Path(__file__).resolve().parents[1] / "assets" / "app_icon.ico"
 APP_ICON_SVG = Path(__file__).resolve().parents[1] / "assets" / "app_icon.svg"
+_SVG_TEXT_CACHE: dict[str, str] = {}
+_SVG_PACK_LOADED = False
 _ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+_PIXMAP_CACHE: dict[tuple[str, str, int, float], QPixmap] = {}
+_APP_ICON_CACHE: QIcon | None = None
 _DEFAULT_COLOR = "#CCCCCC"
 
 
+def _svg_pack_cache_path() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    base = (Path(local) / "Labelit" / "cache") if local else (Path.home() / ".labelit" / "cache")
+    return base / "lucide_svg_pack.json"
+
+
+def _ensure_svg_pack_loaded() -> None:
+    """Load all bundled Lucide SVGs in one fast local-SSD read (avoids ~60 SMB round-trips at startup)."""
+    global _SVG_PACK_LOADED
+    if _SVG_PACK_LOADED:
+        return
+    _SVG_PACK_LOADED = True
+    pack_path = _svg_pack_cache_path()
+    try:
+        if pack_path.is_file():
+            data = json.loads(pack_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("dir") == str(ICONS_DIR) and isinstance(data.get("svgs"), dict):
+                _SVG_TEXT_CACHE.update({str(k): str(v) for k, v in data["svgs"].items()})
+                return
+    except (OSError, json.JSONDecodeError):
+        pass
+    # Build once from ICONS_DIR and persist to local SSD cache (never inside Git!)
+    try:
+        svgs: dict[str, str] = {}
+        with os.scandir(ICONS_DIR) as it:
+            for entry in it:
+                if entry.name.endswith(".svg") and entry.is_file(follow_symlinks=False):
+                    stem = entry.name[:-4]
+                    try:
+                        svgs[stem] = Path(entry.path).read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+        if svgs:
+            _SVG_TEXT_CACHE.update(svgs)
+            pack_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = pack_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"dir": str(ICONS_DIR), "svgs": svgs}), encoding="utf-8")
+            tmp.replace(pack_path)
+    except OSError:
+        pass
+
+
+def _load_svg_text(name: str) -> str:
+    """Read and cache a bundled Lucide SVG once in memory (avoids repeated SMB I/O)."""
+    _ensure_svg_pack_loaded()
+    cached = _SVG_TEXT_CACHE.get(name)
+    if cached is not None:
+        return cached
+    svg_path = ICONS_DIR / f"{name}.svg"
+    try:
+        raw = svg_path.read_text(encoding="utf-8")
+    except OSError:
+        raw = ""
+    _SVG_TEXT_CACHE[name] = raw
+    return raw
+
+
 def app_window_icon() -> QIcon:
-    """Return the app's multi-size window/taskbar icon (black & gold cover)."""
+    """Return the app's multi-size window/taskbar icon (cached in memory)."""
+    global _APP_ICON_CACHE
+    if _APP_ICON_CACHE is not None:
+        return _APP_ICON_CACHE
     if APP_ICON_ICO.is_file():
         ic = QIcon(str(APP_ICON_ICO))
         if not ic.isNull():
+            _APP_ICON_CACHE = ic
             return ic
     if APP_ICON_SVG.is_file():
         ic = QIcon(str(APP_ICON_SVG))
         if not ic.isNull():
+            _APP_ICON_CACHE = ic
             return ic
-    return QIcon()
+    _APP_ICON_CACHE = QIcon()
+    return _APP_ICON_CACHE
 
 
 def set_default_icon_color(hex_color: str) -> None:
@@ -52,21 +121,18 @@ def _render_svg(svg_bytes: bytes, size: int, dpr: float) -> QPixmap:
 
 
 def lucide_icon(name: str, *, color: str | None = None, size: int = 16) -> QIcon:
-    """Return a crisp, HiDPI (1x + 2x) QIcon for a bundled Lucide SVG."""
+    """Return a crisp, HiDPI (1x + 2x) QIcon for a bundled Lucide SVG (fully cached)."""
     fg = (color or _DEFAULT_COLOR).upper()
     key = (name, fg, int(size))
     cached = _ICON_CACHE.get(key)
     if cached is not None:
         return cached
 
-    svg_path = ICONS_DIR / f"{name}.svg"
-    if not svg_path.is_file():
-        return QIcon()
-
-    try:
-        raw = svg_path.read_text(encoding="utf-8")
-    except OSError:
-        return QIcon()
+    raw = _load_svg_text(name)
+    if not raw:
+        icon = QIcon()
+        _ICON_CACHE[key] = icon
+        return icon
 
     colored = raw.replace("currentColor", fg).encode("utf-8")
     icon = QIcon()
@@ -77,20 +143,26 @@ def lucide_icon(name: str, *, color: str | None = None, size: int = 16) -> QIcon
 
 
 def lucide_pixmap(name: str, *, color: str | None = None, size: int = 24, dpr: float = 2.0) -> QPixmap:
-    """Return a crisp HiDPI QPixmap for labels/empty-state headers."""
+    """Return a crisp HiDPI QPixmap for labels/empty-state headers (fully cached)."""
     fg = (color or _DEFAULT_COLOR).upper()
-    svg_path = ICONS_DIR / f"{name}.svg"
-    if not svg_path.is_file():
-        return QPixmap()
-    try:
-        raw = svg_path.read_text(encoding="utf-8")
-    except OSError:
-        return QPixmap()
-    return _render_svg(raw.replace("currentColor", fg).encode("utf-8"), size, dpr)
+    key = (name, fg, int(size), float(dpr))
+    cached = _PIXMAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    raw = _load_svg_text(name)
+    if not raw:
+        pix = QPixmap()
+        _PIXMAP_CACHE[key] = pix
+        return pix
+    pix = _render_svg(raw.replace("currentColor", fg).encode("utf-8"), size, dpr)
+    _PIXMAP_CACHE[key] = pix
+    return pix
 
 
 def clear_icon_cache() -> None:
     _ICON_CACHE.clear()
+    _PIXMAP_CACHE.clear()
 
 
 def file_type_icon_name(ext: str) -> str:

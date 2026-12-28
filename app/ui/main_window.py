@@ -703,7 +703,9 @@ class MainWindow(QMainWindow):
         self.workspace.status_message.connect(self._show_temp_message)
 
         self.shot_editor.closed.connect(self.return_to_files)
-        self.shot_editor.state_saved.connect(lambda _k, _id: self.workspace.refresh())
+        self.shot_editor.state_saved.connect(
+            lambda _k, _id: None if self.is_editor_active() else self.workspace.refresh()
+        )
         self.shot_editor.side_panel_state_changed.connect(self._on_editor_side_state_changed)
         self.shot_editor.status_hint.connect(self._on_editor_status_hint)
         self.shot_editor.set_side_panel_width(config.editor_side_width)

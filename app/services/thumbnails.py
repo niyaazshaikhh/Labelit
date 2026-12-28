@@ -195,27 +195,46 @@ def load_or_generate_thumbnail(
 
 
 class _ThumbnailSignals(QObject):
-    ready = Signal(str, str, bytes)  # (abs_path, cdr_format_or_empty, png_bytes)
+    ready = Signal(int, str, str, bytes)  # (generation, abs_path, cdr_format_or_empty, png_bytes)
 
 
 class _ThumbnailTask(QRunnable):
-    def __init__(self, path: Path, cache_dir: Path, size: int, signals: _ThumbnailSignals):
+    def __init__(
+        self,
+        generation: int,
+        gen_fn,
+        path: Path,
+        cache_dir: Path,
+        size: int,
+        signals: _ThumbnailSignals,
+    ):
         super().__init__()
+        self.generation = generation
+        self._gen_fn = gen_fn
         self.path = path
         self.cache_dir = cache_dir
         self.size = size
         self.signals = signals
 
     def run(self) -> None:
-        fmt, png = load_or_generate_thumbnail(self.path, self.cache_dir, size=self.size)
+        # Cancel immediately if the user already navigated to another folder
+        if self._gen_fn() != self.generation:
+            return
+        try:
+            fmt, png = load_or_generate_thumbnail(self.path, self.cache_dir, size=self.size)
+        except OSError:
+            return
+        if self._gen_fn() != self.generation:
+            return
         if png or fmt:
-            self.signals.ready.emit(str(self.path), fmt or "", png or b"")
+            self.signals.ready.emit(self.generation, str(self.path), fmt or "", png or b"")
 
 
 class ThumbnailService(QObject):
-    """Async thread-pooled thumbnail loader with in-memory QIcon cache."""
+    """Async thread-pooled thumbnail loader with generation cancellation & bounded cache."""
 
     thumbnail_ready = Signal(str, str, QIcon)  # (abs_path, cdr_format, icon)
+    _MAX_MEM_CACHE = 1500
 
     def __init__(self, cache_dir: Path, parent: QObject | None = None):
         super().__init__(parent)
@@ -225,20 +244,42 @@ class ThumbnailService(QObject):
         self._pool.setMaxThreadCount(4)
         self._mem_cache: dict[str, QIcon] = {}
         self._pending: set[str] = set()
+        self._generation: int = 0
         self._signals = _ThumbnailSignals(self)
         self._signals.ready.connect(self._on_ready)
 
-    def icon_for(self, path: Path, size: int = 128) -> QIcon:
+    def _current_generation(self) -> int:
+        return self._generation
+
+    def icon_for(self, path: Path, size: int = 128, *, enqueue: bool = True) -> QIcon:
+        """Return cached thumbnail immediately, else instant Windows icon (ZERO network I/O on UI thread)."""
         key = str(path)
-        if key in self._mem_cache:
-            return self._mem_cache[key]
+        cached = self._mem_cache.get(key)
+        if cached is not None:
+            return cached
         ext = path.suffix.lower()
-        if key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
-            if path.is_file():
-                self._pending.add(key)
-                task = _ThumbnailTask(path, self.cache_dir, max(128, size), self._signals)
-                self._pool.start(task)
+        if enqueue and key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+            self._pending.add(key)
+            task = _ThumbnailTask(
+                self._generation, self._current_generation, path, self.cache_dir, max(128, size), self._signals
+            )
+            self._pool.start(task)
         return self.win_icons.file_type_icon(ext, size=size)
+
+    def request_thumbnail(self, path: Path, size: int = 128) -> bool:
+        """Queue background thumbnail extraction if supported and not yet cached/pending."""
+        key = str(path)
+        if key in self._mem_cache or key in self._pending:
+            return False
+        ext = path.suffix.lower()
+        if ext not in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+            return False
+        self._pending.add(key)
+        task = _ThumbnailTask(
+            self._generation, self._current_generation, path, self.cache_dir, max(128, size), self._signals
+        )
+        self._pool.start(task)
+        return True
 
     def cached_or_win_icon_pixmap(self, path: Path, max_size: QSize) -> QPixmap:
         """Non-blocking pixmap for cards: cached real preview, else instant Windows icon.
@@ -246,34 +287,48 @@ class ThumbnailService(QObject):
         Queues background extraction if the file supports previews and isn't cached yet.
         """
         key = str(path)
-        if key in self._mem_cache:
-            pix = self._mem_cache[key].pixmap(max_size)
+        cached = self._mem_cache.get(key)
+        if cached is not None:
+            pix = cached.pixmap(max_size)
             if not pix.isNull():
                 return pix
         ext = path.suffix.lower()
         if key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
             self._pending.add(key)
             target = max(128, min(256, max(max_size.width(), max_size.height())))
-            task = _ThumbnailTask(path, self.cache_dir, target, self._signals)
+            task = _ThumbnailTask(
+                self._generation, self._current_generation, path, self.cache_dir, target, self._signals
+            )
             self._pool.start(task)
         return self.win_icons.file_type_pixmap(ext, size=max(max_size.width(), max_size.height()))
 
-    def _on_ready(self, path_str: str, cdr_format: str, png_bytes: bytes) -> None:
+    def _store_mem_cache(self, path_str: str, icon: QIcon) -> None:
+        if len(self._mem_cache) >= self._MAX_MEM_CACHE:
+            # Evict oldest ~250 entries to keep memory bounded
+            for old_key in list(self._mem_cache.keys())[:250]:
+                self._mem_cache.pop(old_key, None)
+        self._mem_cache[path_str] = icon
+
+    def _on_ready(self, generation: int, path_str: str, cdr_format: str, png_bytes: bytes) -> None:
+        # Always clear pending for this key, but ignore stale folder updates
+        if generation != self._generation:
+            return
         self._pending.discard(path_str)
         if png_bytes:
             pix = QPixmap()
             if pix.loadFromData(png_bytes, "PNG"):
                 icon = QIcon(pix)
-                self._mem_cache[path_str] = icon
+                self._store_mem_cache(path_str, icon)
                 self.thumbnail_ready.emit(path_str, cdr_format, icon)
                 return
         if cdr_format:
             # No embedded preview: keep the sharp native Windows icon (e.g. CorelDRAW's icon)
             icon = self.win_icons.file_type_icon(Path(path_str).suffix.lower(), size=128)
-            self._mem_cache[path_str] = icon
+            self._store_mem_cache(path_str, icon)
             self.thumbnail_ready.emit(path_str, cdr_format, icon)
 
     def clear_pending(self) -> None:
+        self._generation += 1
         self._pool.clear()
         self._pending.clear()
 

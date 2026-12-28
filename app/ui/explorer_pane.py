@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QMimeData, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QDir, QMimeData, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QDrag, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -326,8 +327,9 @@ class ExplorerPane(QWidget):
 
         self.dir_model = QFileSystemModel(self)
         self._apply_dir_model_filter()
-        self.dir_model.setRootPath("")
-        self.dir_model.directoryLoaded.connect(self._on_dir_model_loaded)
+        if not self._detach_folder_tree:
+            self.dir_model.setRootPath("")
+            self.dir_model.directoryLoaded.connect(self._on_dir_model_loaded)
 
         self.folder_tree = QTreeView()
         self.folder_tree.setModel(self.dir_model)
@@ -381,6 +383,9 @@ class ExplorerPane(QWidget):
         self.grid.setViewMode(QListWidget.ViewMode.IconMode)
         self.grid.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.grid.setMovement(QListWidget.Movement.Static)
+        self.grid.setUniformItemSizes(True)
+        self.grid.setLayoutMode(QListWidget.LayoutMode.Batched)
+        self.grid.setBatchSize(40)
         self.grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.grid.setIconSize(QSize(120, 120))
         self.grid.setGridSize(QSize(152, 168))
@@ -390,6 +395,11 @@ class ExplorerPane(QWidget):
         self.grid.itemDoubleClicked.connect(self._on_grid_double_clicked)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_grid_context_menu)
+        self._visible_thumb_timer = QTimer(self)
+        self._visible_thumb_timer.setSingleShot(True)
+        self._visible_thumb_timer.setInterval(45)
+        self._visible_thumb_timer.timeout.connect(self._request_visible_thumbnails)
+        self.grid.verticalScrollBar().valueChanged.connect(lambda _v: self._visible_thumb_timer.start())
         self.view_stack.addWidget(self.grid)
 
         self.empty_label = QLabel(
@@ -771,11 +781,37 @@ class ExplorerPane(QWidget):
                 if e["is_dir"]:
                     item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=120))
                 else:
-                    item.setIcon(self.thumbnails.icon_for(p, size=120))
+                    # Instant cached thumb or Windows file icon; visible items queued lazily right below
+                    item.setIcon(self.thumbnails.icon_for(p, size=120, enqueue=False))
                     item.setForeground(QBrush(QColor(_STATUS_COLOR.get(e["status"], "#CCCCCC"))))
                 self.grid.addItem(item)
                 self._grid_by_path[p_str] = item
             self.grid.blockSignals(False)
+            self._request_visible_thumbnails()
+
+    def _request_visible_thumbnails(self) -> None:
+        """Queue background thumbnails ONLY for grid items inside (or just near) the viewport."""
+        if self._view_mode != "grid" or self.grid.count() == 0:
+            return
+        vp = self.grid.viewport().rect().adjusted(0, -180, 0, 220)
+        count = self.grid.count()
+        # Start from the top-left hit index to stay fast on large folders
+        start_idx = self.grid.indexAt(vp.topLeft())
+        first_row = max(0, start_idx.row()) if start_idx.isValid() else 0
+        # Cap per-pass scan so even 10,000-item folders remain instant
+        upper = min(count, first_row + 80)
+        for row in range(first_row, upper):
+            it = self.grid.item(row)
+            if it is None:
+                continue
+            r = self.grid.visualItemRect(it)
+            if r.top() > vp.bottom():
+                break
+            if not r.intersects(vp):
+                continue
+            p_str = it.data(Qt.ItemDataRole.UserRole)
+            if p_str:
+                self.thumbnails.request_thumbnail(Path(str(p_str)), size=120)
 
     def _on_folder_icon_ready(self, path_str: str, icon: QIcon) -> None:
         if path_str in self._row_by_path:

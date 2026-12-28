@@ -407,6 +407,7 @@ class WorkspacePane(QWidget):
         self.thumbnails.thumbnail_ready.connect(self._on_thumbnail_ready)
         self._cards_by_path: dict[str, _WorkspaceCard] = {}
         self._cards_by_row_id: dict[str, _WorkspaceCard] = {}
+        self._shot_pix_cache: dict[tuple[str, int, int], QPixmap] = {}
         self._pending_fade_in_ids: set[str] = set()
         self._thumb_scale: float = 1.0
         self.get_selected_explorer_paths = get_selected_explorer_paths
@@ -907,7 +908,29 @@ class WorkspacePane(QWidget):
                 st_key = str(rec.get("status") or "unlabeled")
             else:
                 img_path = self.media_dir / Path(*rec["image_relpath"].split("/"))
-                pix = QPixmap(str(img_path)) if img_path.is_file() else None
+                pix = None
+                if img_path.is_file():
+                    try:
+                        st = img_path.stat()
+                        pkey = (str(rec["image_relpath"]), st.st_mtime_ns, int(round(self._thumb_scale * 100)))
+                    except OSError:
+                        pkey = None
+                    if pkey is not None and pkey in self._shot_pix_cache:
+                        pix = self._shot_pix_cache[pkey]
+                    else:
+                        full_pix = QPixmap(str(img_path))
+                        if not full_pix.isNull():
+                            tw = int(round(128 * max(1.0, self._thumb_scale)))
+                            th = int(round(72 * max(1.0, self._thumb_scale)))
+                            pix = full_pix.scaled(
+                                QSize(tw, th),
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                            if pkey is not None:
+                                if len(self._shot_pix_cache) > 120:
+                                    self._shot_pix_cache.clear()
+                                self._shot_pix_cache[pkey] = pix
                 fallback = "Image missing"
                 subtitle = "Pasted image"
                 title = rec.get("title") or "Screenshot"

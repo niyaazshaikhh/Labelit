@@ -125,9 +125,9 @@ class ExplorerNavPane(QWidget):
         self._rebuild_tree()
         self.refresh_windows_lists()
 
-        # Keep Quick Access list in sync when folders are pinned/unpinned in Windows
+        # Keep Quick Access list in sync without spamming PowerShell/WSL during active work
         self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(10_000)
+        self._refresh_timer.setInterval(60_000)
         self._refresh_timer.timeout.connect(self.refresh_windows_lists)
         self._refresh_timer.start()
 
