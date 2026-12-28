@@ -6,7 +6,15 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QAction, QCursor, QKeySequence, QNativeGestureEvent, QShortcut, QWheelEvent
+from PySide6.QtGui import (
+    QAction,
+    QCursor,
+    QKeySequence,
+    QMouseEvent,
+    QNativeGestureEvent,
+    QShortcut,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
@@ -255,6 +263,72 @@ class _EditorShortcutFilter(QObject):
             if sc and sc.lower() == pressed.lower():
                 fn()
                 return True
+        return False
+
+
+class _SelectionDismissFilter(QObject):
+    """Clears Workspace / Files selection when clicking outside cards/items or empty space.
+
+    Preserves selection when clicking menus, right-click options, dialogs, zoom controls,
+    or the Save Prompt / Files toolbar actions that operate on the selection.
+    """
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window)
+        self.win = window
+
+    def _is_in(self, widget: QWidget, container: QWidget | None) -> bool:
+        return container is not None and (widget is container or container.isAncestorOf(widget))
+
+    def _is_keep_control(self, widget: QWidget, global_pos: QPoint | None = None) -> bool:
+        mb = self.win.menuBar()
+        if self._is_in(widget, mb):
+            return True
+        zb = getattr(self.win, "zoom_badge", None)
+        if zb is not None and zb.isVisible():
+            if self._is_in(widget, zb):
+                return True
+            gpos = global_pos if global_pos is not None else QCursor.pos()
+            if zb.rect().contains(zb.mapFromGlobal(gpos)):
+                return True
+        save_btn = getattr(self.win.workspace_inspector, "save_prompt_btn", None)
+        if self._is_in(widget, save_btn):
+            return True
+        cur: QWidget | None = widget
+        while cur is not None:
+            if isinstance(cur, (QMenu, QDialog)):
+                return True
+            cur = cur.parentWidget()
+        return False
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() != QEvent.Type.MouseButtonPress:
+            return False
+        if not isinstance(event, QMouseEvent) or event.button() != Qt.MouseButton.LeftButton:
+            return False
+        if self.win.is_editor_active() or self.win.center_stack.currentIndex() != 0:
+            return False
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return False
+        mods = event.modifiers()
+        if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            return False
+
+        # Handle only the concrete QWidget receiver (ignore duplicate QWindow wrapper events)
+        if not isinstance(obj, QWidget):
+            return False
+        target = obj
+        if target.window() is not self.win:
+            return False
+        if self._is_keep_control(target, event.globalPosition().toPoint()):
+            return False
+
+        on_ws_card = self.win.workspace.is_widget_on_card(target)
+        on_explorer_vp = self.win.explorer.is_widget_on_item_or_control(target)
+        if not on_ws_card:
+            self.win.workspace.clear_selection()
+        if not on_explorer_vp:
+            self.win.explorer.clear_selection()
         return False
 
 
@@ -673,12 +747,14 @@ class MainWindow(QMainWindow):
         self.explorer.set_thumb_scale(getattr(config, "explorer_thumb_scale", 1.0))
         self.workspace.set_thumb_scale(getattr(config, "workspace_thumb_scale", 1.0))
 
-        # Install event filter for mouse side buttons + guarded trackpad swipe + context-aware zoom
+        # Install event filters for mouse side buttons, zoom, and outside-click selection clearing
         self._nav_filter = _NavEventFilter(self)
         self._zoom_filter = _ZoomEventFilter(self)
+        self._sel_dismiss_filter = _SelectionDismissFilter(self)
         if app is not None:
             app.installEventFilter(self._nav_filter)
             app.installEventFilter(self._zoom_filter)
+            app.installEventFilter(self._sel_dismiss_filter)
 
         # Brief auto-hiding zoom pill in status bar
         self._zoom_hide_timer = QTimer(self)
@@ -1785,6 +1861,9 @@ class MainWindow(QMainWindow):
             return
         if self.center_stack.currentIndex() != 0:
             self.return_to_files()
+            return
+        self.workspace.clear_selection()
+        self.explorer.clear_selection()
 
     def _on_paste_shortcut(self) -> None:
         focus = QApplication.focusWidget()
@@ -2517,6 +2596,8 @@ class MainWindow(QMainWindow):
             app.removeEventFilter(self._nav_filter)
             if hasattr(self, "_zoom_filter"):
                 app.removeEventFilter(self._zoom_filter)
+            if hasattr(self, "_sel_dismiss_filter"):
+                app.removeEventFilter(self._sel_dismiss_filter)
             if hasattr(self, "_editor_sc_filter"):
                 app.removeEventFilter(self._editor_sc_filter)
             if hasattr(self, "_tooltip_filter"):

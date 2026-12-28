@@ -225,7 +225,7 @@ class _WsInitialsTile(QFrame):
 
 
 class _WorkspaceCard(QFrame):
-    clicked = Signal(str, str, str)  # (workspace_item_row_id, item_type, item_id)
+    clicked = Signal(str, str, str, object)  # (row_id, item_type, item_id, Qt.KeyboardModifiers)
     double_clicked = Signal(str, str, str)  # open image/screenshot editor
     remove_clicked = Signal(str)
     context_menu_requested = Signal(str, str, str, object)  # (row_id, item_type, item_id, global_pos)
@@ -358,9 +358,19 @@ class _WorkspaceCard(QFrame):
             self.thumb.setText(fallback_text or "Missing")
             self.thumb.setObjectName("mutedLabel")
 
+    def set_selected(self, selected: bool) -> None:
+        target = "wsCardSelected" if selected else "wsCard"
+        if self.objectName() != target:
+            self.setObjectName(target)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.workspace_id, self.item_type, self.item_id)
+            self.clicked.emit(self.workspace_id, self.item_type, self.item_id, event.modifiers())
+            event.accept()
+            return
         elif event.button() == Qt.MouseButton.RightButton:
             self.context_menu_requested.emit(
                 self.workspace_id, self.item_type, self.item_id, event.globalPosition().toPoint()
@@ -411,7 +421,9 @@ class WorkspacePane(QWidget):
         self._pending_fade_in_ids: set[str] = set()
         self._thumb_scale: float = 1.0
         self.get_selected_explorer_paths = get_selected_explorer_paths
-        self._selected_workspace_item_id: str = ""
+        self._selected_row_ids: set[str] = set()
+        self._selection_order: list[str] = []
+        self._selection_anchor_id: str = ""
         self._deleted_stack: list[dict] = []
         self._syncing_list: bool = False
         self._saved_sidebar_width: int = max(200, int(sidebar_width or 215))
@@ -460,6 +472,15 @@ class WorkspacePane(QWidget):
                     self.add_files(paths, workspace_id=target_ws_id)
                     event.acceptProposedAction()
                     return True
+        elif etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            mods = event.modifiers()
+            if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)):
+                if obj in (
+                    self.cards_scroll.viewport(),
+                    self.cards_holder,
+                    getattr(self, "drop_slot", None),
+                ):
+                    self.clear_selection()
         elif etype == QEvent.Type.Resize and obj is self.cards_scroll.viewport():
             self.cards_layout.invalidate()
             self.cards_holder.updateGeometry()
@@ -892,6 +913,12 @@ class WorkspacePane(QWidget):
         self.count_pill.setToolTip(f"{len(items)} item{'s' if len(items) != 1 else ''}")
         self.temp_badge.setVisible(is_temp)
 
+        valid_ids = {item["workspace_id"] for item in items}
+        self._selected_row_ids.intersection_update(valid_ids)
+        if self._selection_anchor_id not in valid_ids:
+            self._selection_anchor_id = next(iter(self._selected_row_ids), "")
+        self._selection_order = [item["workspace_id"] for item in items]
+
         for item in items:
             wid = item["workspace_id"]
             itype = item["item_type"]
@@ -953,7 +980,7 @@ class WorkspacePane(QWidget):
                 subtitle=subtitle,
                 pixmap=pix,
                 fallback_text=fallback,
-                selected=(wid == self._selected_workspace_item_id),
+                selected=(wid in self._selected_row_ids),
                 note_preview=note_preview,
                 status=st_key,
                 mark_count=marks_cnt,
@@ -1308,24 +1335,108 @@ class WorkspacePane(QWidget):
         elif a_undo is not None and chosen is a_undo:
             self.undo_last_removal()
 
-    def _on_card_clicked(self, workspace_id: str, item_type: str, item_id: str) -> None:
-        self._selected_workspace_item_id = workspace_id
-        self.refresh()
-        self.item_selected.emit(item_type, item_id)
+    @property
+    def _selected_workspace_item_id(self) -> str:
+        if self._selection_anchor_id in self._selected_row_ids:
+            return self._selection_anchor_id
+        for rid in self._selection_order:
+            if rid in self._selected_row_ids:
+                return rid
+        return ""
+
+    @_selected_workspace_item_id.setter
+    def _selected_workspace_item_id(self, value: str) -> None:
+        if value:
+            self._selected_row_ids = {value}
+            self._selection_anchor_id = value
+        else:
+            self._selected_row_ids.clear()
+            self._selection_anchor_id = ""
+
+    def selected_row_ids(self) -> list[str]:
+        return [rid for rid in self._selection_order if rid in self._selected_row_ids]
+
+    def _sync_card_selection_visuals(self) -> None:
+        for rid, card in self._cards_by_row_id.items():
+            try:
+                card.set_selected(rid in self._selected_row_ids)
+            except RuntimeError:
+                pass
+
+    def clear_selection(self) -> None:
+        if not self._selected_row_ids and not self._selection_anchor_id:
+            return
+        self._selected_row_ids.clear()
+        self._selection_anchor_id = ""
+        self._sync_card_selection_visuals()
+
+    def is_widget_on_card(self, widget: QWidget | None) -> bool:
+        cur = widget
+        while cur is not None and cur is not self:
+            if isinstance(cur, _WorkspaceCard):
+                return True
+            cur = cur.parentWidget()
+        return False
+
+    def _on_card_clicked(self, workspace_id: str, item_type: str, item_id: str, modifiers=None) -> None:
+        mods = modifiers if modifiers is not None else Qt.KeyboardModifier.NoModifier
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if has_shift and self._selection_anchor_id in self._selection_order and workspace_id in self._selection_order:
+            i1 = self._selection_order.index(self._selection_anchor_id)
+            i2 = self._selection_order.index(workspace_id)
+            lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+            span = set(self._selection_order[lo : hi + 1])
+            if has_ctrl:
+                self._selected_row_ids.update(span)
+            else:
+                self._selected_row_ids = span
+        elif has_ctrl:
+            if workspace_id in self._selected_row_ids:
+                self._selected_row_ids.discard(workspace_id)
+            else:
+                self._selected_row_ids.add(workspace_id)
+            self._selection_anchor_id = workspace_id
+        else:
+            self._selected_row_ids = {workspace_id}
+            self._selection_anchor_id = workspace_id
+        self._sync_card_selection_visuals()
+        if workspace_id in self._selected_row_ids:
+            self.item_selected.emit(item_type, item_id)
 
     def _on_card_double_clicked(self, workspace_id: str, item_type: str, item_id: str) -> None:
-        self._selected_workspace_item_id = workspace_id
+        self._selected_row_ids = {workspace_id}
+        self._selection_anchor_id = workspace_id
+        self._sync_card_selection_visuals()
         self.item_edit_requested.emit(item_type, item_id)
 
     def _on_card_context_menu(self, row_id: str, item_type: str, item_id: str, global_pos) -> None:
         from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw, open_in_default_app
+
+        # Preserve multi-selection when right-clicking a selected card; otherwise select just it
+        if row_id not in self._selected_row_ids:
+            self._selected_row_ids = {row_id}
+            self._selection_anchor_id = row_id
+            self._sync_card_selection_visuals()
+        sel_ids = self.selected_row_ids()
+        sel_count = len(sel_ids)
 
         menu = QMenu(self)
         a_note = menu.addAction(lucide_icon("file-text", size=14), "Edit Item Note & Labels…")
         a_edit = None
         a_open = None
         a_copy = None
-        if item_type == "screenshot":
+        a_copy_sel = None
+        if sel_count > 1:
+            items_map = {it["workspace_id"]: it for it in self.store.list_workspace_items(self.active_workspace_id())}
+            sel_files = [
+                Path(items_map[rid]["record"]["resolved_path"])
+                for rid in sel_ids
+                if rid in items_map and items_map[rid]["item_type"] == "file"
+            ]
+            if sel_files:
+                a_copy_sel = menu.addAction(lucide_icon("copy", size=14), f"Copy {len(sel_files)} Selected Files")
+        elif item_type == "screenshot":
             a_edit = menu.addAction(lucide_icon("pencil", size=14), "Annotate Screenshot")
         else:
             rec = self.store.get_file_record(item_id)
@@ -1339,13 +1450,16 @@ class WorkspacePane(QWidget):
                 )
                 a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy File")
         menu.addSeparator()
-        a_remove = menu.addAction(lucide_icon("x", size=14), "Remove from Workspace")
+        rem_label = f"Remove {sel_count} Selected from Workspace" if sel_count > 1 else "Remove from Workspace"
+        a_remove = menu.addAction(lucide_icon("x", size=14), rem_label)
 
         chosen = menu.exec(global_pos)
         if chosen is a_note:
             self.item_note_requested.emit(item_type, item_id)
         elif a_edit is not None and chosen is a_edit:
             self.item_edit_requested.emit(item_type, item_id)
+        elif a_copy_sel is not None and chosen is a_copy_sel:
+            self.copy_selected_file_to_clipboard()
         elif a_copy is not None and chosen is a_copy:
             self.copy_item_to_clipboard(item_type, item_id)
         elif a_open is not None and chosen is a_open:
@@ -1355,7 +1469,11 @@ class WorkspacePane(QWidget):
                 _ok, msg = open_in_coreldraw(fp) if fp.suffix.lower() == ".cdr" else open_in_default_app(fp)
                 self.status_message.emit(msg)
         elif chosen is a_remove:
-            self._on_remove_clicked(row_id)
+            if sel_count > 1:
+                for rid in list(sel_ids):
+                    self._on_remove_clicked(rid)
+            else:
+                self._on_remove_clicked(row_id)
 
     def _on_remove_clicked(self, workspace_id: str) -> None:
         name = "item"
@@ -1413,12 +1531,30 @@ class WorkspacePane(QWidget):
         return True
 
     def copy_selected_file_to_clipboard(self, *, is_cut: bool = False) -> bool:
-        if not self._selected_workspace_item_id:
+        sel_ids = set(self._selected_row_ids)
+        if not sel_ids:
             return False
+        file_paths: list[Path] = []
         for it in self.store.list_workspace_items(self.active_workspace_id()):
-            if it["workspace_id"] == self._selected_workspace_item_id and it["item_type"] == "file":
-                return self.copy_item_to_clipboard("file", it["item_id"], is_cut=is_cut)
-        return False
+            if it["workspace_id"] in sel_ids and it["item_type"] == "file":
+                rec = it.get("record") or {}
+                rp = rec.get("resolved_path") or ""
+                if rp:
+                    file_paths.append(Path(rp))
+        if not file_paths:
+            return False
+        if len(file_paths) == 1:
+            return self.copy_item_to_clipboard("file", next(
+                it["item_id"] for it in self.store.list_workspace_items(self.active_workspace_id())
+                if it["workspace_id"] in sel_ids and it["item_type"] == "file"
+            ), is_cut=is_cut)
+        mime = QMimeData()
+        mime.setData("application/x-labelit-paths", "\n".join(str(p) for p in file_paths).encode("utf-8"))
+        mime.setUrls([QUrl.fromLocalFile(str(p)) for p in file_paths])
+        QApplication.clipboard().setMimeData(mime)
+        verb = "Cut treated as copy" if is_cut else "Copied"
+        self.status_message.emit(f"{verb} — {len(file_paths)} file paths on clipboard")
+        return True
 
     def add_files(
         self,

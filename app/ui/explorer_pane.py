@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QMimeData, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDir, QEvent, QMimeData, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QDrag, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -374,6 +374,7 @@ class ExplorerPane(QWidget):
         self.table.itemDoubleClicked.connect(self._on_list_double_clicked)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_list_context_menu)
+        self.table.viewport().installEventFilter(self)
         self.view_stack.addWidget(self.table)
 
         # Thumbnail grid view — draggable into Workspace
@@ -395,6 +396,7 @@ class ExplorerPane(QWidget):
         self.grid.itemDoubleClicked.connect(self._on_grid_double_clicked)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_grid_context_menu)
+        self.grid.viewport().installEventFilter(self)
         self._visible_thumb_timer = QTimer(self)
         self._visible_thumb_timer.setSingleShot(True)
         self._visible_thumb_timer.setInterval(45)
@@ -465,7 +467,12 @@ class ExplorerPane(QWidget):
         return s
 
     def set_view_mode(self, mode: str) -> None:
-        self._view_mode = "grid" if mode == "grid" else "list"
+        new_mode = "grid" if mode == "grid" else "list"
+        if new_mode == self._view_mode and (self.table.rowCount() > 0 or self.grid.count() > 0):
+            self.list_view_btn.setChecked(self._view_mode == "list")
+            self.grid_view_btn.setChecked(self._view_mode == "grid")
+            return
+        self._view_mode = new_mode
         self.list_view_btn.setChecked(self._view_mode == "list")
         self.grid_view_btn.setChecked(self._view_mode == "grid")
         self.view_stack.setCurrentIndex(1 if self._view_mode == "grid" else 0)
@@ -979,6 +986,34 @@ class ExplorerPane(QWidget):
             act.setChecked(idx == cur_idx)
             act.triggered.connect(lambda _c=False, i=idx: self.sort_combo.setCurrentIndex(i))
         menu.exec(self.sort_btn.mapToGlobal(self.sort_btn.rect().bottomLeft()))
+
+    def clear_selection(self) -> None:
+        self.table.clearSelection()
+        self.table.clearFocus()
+        self.grid.clearSelection()
+        self.grid.clearFocus()
+        self.selection_changed.emit([])
+
+    def is_widget_on_item_or_control(self, widget: QWidget | None) -> bool:
+        if widget is None:
+            return False
+        for keep in (self.sort_btn, self.list_view_btn, self.grid_view_btn):
+            if widget is keep or keep.isAncestorOf(widget):
+                return True
+        if widget is self.table.viewport() or widget is self.grid.viewport():
+            return True
+        return False
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            mods = event.modifiers()
+            if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)):
+                pos = event.position().toPoint()
+                if obj is self.table.viewport() and not self.table.indexAt(pos).isValid():
+                    self.clear_selection()
+                elif obj is self.grid.viewport() and not self.grid.indexAt(pos).isValid():
+                    self.clear_selection()
+        return super().eventFilter(obj, event)
 
     def select_file_path(self, file_path: Path) -> None:
         """Navigate to file_path's folder (if needed) and select it in the active view."""
