@@ -21,7 +21,7 @@
   - Light and Follow system stay available in Settings / View menu.
 - **Simple main screen with persistent resizable Workspace:**
   - Left: **Folders** (+ Library Home, clear `← Back` / `→ Forward` navigation)
-  - Middle top: **Files** (one `List` / `Thumbnails` toggle, filter, address bar)
+  - Middle top: **Files** — Windows File Explorer-style single-row top bar (**updated 2026-12-28**, replacing the earlier request to remove Back/Forward/Up/Refresh): `Back`, `Forward`, `Up`, `Refresh` icons (greyed out when unavailable), wide address bar (PC icon, clickable `>` breadcrumbs, collapses start to `…` on narrow widths, click empty space to edit path — no pencil), **`Search <folder name>`** recursive background search box (cancelable, `Esc` clears), plus `Sort`, `List`, and `Thumbnails` icons.
   - Middle bottom (separated by a resizable horizontal splitter): **Workspace**
     - Drag & drop files from inside the app OR from Windows Explorer (paths only — never copies design files)
     - Paste screenshots with `Ctrl+V` (each screenshot gets its own note; leaves room for drawing/annotation tools in Phase 3)

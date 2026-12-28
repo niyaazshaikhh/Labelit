@@ -768,6 +768,8 @@ class MainWindow(QMainWindow):
         self.explorer.file_activated.connect(self._on_file_activated)
         self.explorer.add_to_job_requested.connect(self._add_paths_to_job_dialog)
         self.explorer.link_files_requested.connect(self._link_selected_files_dialog)
+        self.explorer.back_requested.connect(self.nav_back)
+        self.explorer.forward_requested.connect(self.nav_forward)
         self.explorer.status_message.connect(self._show_temp_message)
 
         self.workspace.item_selected.connect(self._on_workspace_item_selected)
@@ -1862,6 +1864,12 @@ class MainWindow(QMainWindow):
         if self.center_stack.currentIndex() != 0:
             self.return_to_files()
             return
+        if self.explorer.addr_stack.currentIndex() == 1:
+            self.explorer.addr_stack.setCurrentIndex(0)
+            return
+        if self.explorer.search_edit.text() or self.explorer._search_active:
+            self.explorer._clear_search()
+            return
         self.workspace.clear_selection()
         self.explorer.clear_selection()
 
@@ -1916,6 +1924,7 @@ class MainWindow(QMainWindow):
         self._nav_history.append(dict(entry))
         self._nav_index = len(self._nav_history) - 1
         self.inspector.set_back_enabled(self._nav_index > 0)
+        self.explorer.set_nav_state(self._nav_index > 0, False)
 
     def _resolve_valid_folder(self, raw: str) -> str:
         """Resolve a saved or historical folder path, replacing removed Home/Gallery refs cleanly."""
@@ -1963,6 +1972,9 @@ class MainWindow(QMainWindow):
         finally:
             self._in_history_nav = False
         self.inspector.set_back_enabled(self._nav_index > 0)
+        self.explorer.set_nav_state(
+            self._nav_index > 0, self._nav_index + 1 < len(self._nav_history)
+        )
 
     def nav_back(self) -> None:
         if self.is_editor_active():

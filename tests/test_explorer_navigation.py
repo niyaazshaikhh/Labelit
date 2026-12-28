@@ -64,9 +64,9 @@ def test_sequential_navigation_keeps_crumbs_tree_and_list_in_sync(tmp_path: Path
     assert _norm_key(pane.current_folder) == _norm_key(year_2019)
     assert set(_visible_names(pane)) == {"(1) January - June", "(2) July - December"}
     assert _crumb_labels(pane)[-1] == "2019"
-    assert pane.edit_addr_btn.isVisible()
+    assert pane.back_btn.isVisible() and pane.fwd_btn.isVisible() and pane.up_btn.isVisible() and pane.refresh_btn.isVisible()
 
-    # 2. Double-click "(2) July - December" in LIST view (regression test for deleted edit_addr_btn!)
+    # 2. Double-click "(2) July - December" in LIST view
     for r in range(pane.table.rowCount()):
         if pane.table.item(r, 0).text() == "(2) July - December":
             pane._on_list_double_clicked(pane.table.item(r, 0))
@@ -76,7 +76,7 @@ def test_sequential_navigation_keeps_crumbs_tree_and_list_in_sync(tmp_path: Path
     assert _norm_key(pane.current_folder) == _norm_key(half_2)
     assert _crumb_labels(pane)[-1] == "(2) July - December"
     assert _visible_names(pane) == ["09 September"]
-    assert pane.edit_addr_btn.isVisible()
+    assert pane.search_edit.placeholderText() == "Search (2) July - December"
 
     # 3. Switch to THUMBNAIL grid and double-click "09 September"
     pane.set_view_mode("grid")
@@ -134,12 +134,18 @@ def test_sequential_navigation_keeps_crumbs_tree_and_list_in_sync(tmp_path: Path
     assert _norm_key(pane.current_folder) == _norm_key(deep.parent)
     assert _visible_names(pane) == ["Final"]
 
-    # 7. Breadcrumb click back to "2019"
+    # 7. Breadcrumb click back to "2019" (works whether visible or collapsed behind "…")
+    clicked = False
     for i in range(pane.crumb_buttons_layout.count()):
         w = pane.crumb_buttons_layout.itemAt(i).widget()
         if isinstance(w, QPushButton) and w.text() == "2019":
             w.click()
+            clicked = True
             break
+    if not clicked:
+        match = next((t for lbl, t in pane._crumb_parts if lbl == "2019"), "")
+        assert match, f"Expected '2019' in breadcrumbs: {pane._crumb_parts}"
+        pane.navigate_to(match)
     _pump(app)
     assert _norm_key(pane.current_folder) == _norm_key(year_2019)
     assert set(_visible_names(pane)) == {"(1) January - June", "(2) July - December"}

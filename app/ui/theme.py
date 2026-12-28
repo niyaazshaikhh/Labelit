@@ -402,6 +402,9 @@ QWidget#crumbBar {{
     border: 1px solid {c["chip_border"]};
     border-radius: 4px;
 }}
+QWidget#crumbBar:hover {{
+    border-color: {c["border"]};
+}}
 QFrame#wsCard {{
     background-color: {c["bg"]};
     border: 1px solid {c["border"]};

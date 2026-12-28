@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QEvent, QMimeData, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QDrag, QIcon
+from PySide6.QtCore import QDir, QEvent, QMimeData, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -190,6 +192,97 @@ class _DraggableList(QListWidget):
         drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
 
 
+class _SubfolderSearchSignals(QObject):
+    finished = Signal(int, list, bool)  # (generation, entries, truncated)
+
+
+class _SubfolderSearchTask(QRunnable):
+    """Cancelable read-only recursive search inside the current folder and subfolders."""
+
+    def __init__(
+        self,
+        generation: int,
+        gen_fn,
+        root_folder: Path,
+        query: str,
+        show_hidden: bool,
+        cancel_event: threading.Event,
+        signals: _SubfolderSearchSignals,
+        *,
+        max_results: int = 500,
+        max_seconds: float = 20.0,
+    ):
+        super().__init__()
+        self.generation = generation
+        self._gen_fn = gen_fn
+        self.root_folder = root_folder
+        self.query_low = query.lower()
+        self.show_hidden = show_hidden
+        self.cancel_event = cancel_event
+        self.signals = signals
+        self.max_results = max_results
+        self.max_seconds = max_seconds
+
+    def run(self) -> None:
+        results: list[dict] = []
+        deadline = time.monotonic() + self.max_seconds
+        truncated = False
+        stack: list[Path] = [self.root_folder]
+        root_norm = os.path.normpath(str(self.root_folder))
+        while stack:
+            if self.cancel_event.is_set() or self._gen_fn() != self.generation:
+                return
+            if time.monotonic() > deadline or len(results) >= self.max_results:
+                truncated = True
+                break
+            cur = stack.pop()
+            try:
+                with os.scandir(_scan_path(cur)) as it:
+                    for entry in it:
+                        if self.cancel_event.is_set() or self._gen_fn() != self.generation:
+                            return
+                        if time.monotonic() > deadline or len(results) >= self.max_results:
+                            truncated = True
+                            break
+                        entry_clean = _strip_extended_prefix(entry.path)
+                        p = Path(entry_clean)
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                            st = entry.stat(follow_symlinks=False)
+                            if not self.show_hidden and is_hidden_or_system(entry.name, st):
+                                continue
+                            size_val = 0 if is_dir else st.st_size
+                            mtime_val = st.st_mtime
+                        except OSError:
+                            continue
+                        if self.query_low in entry.name.lower():
+                            try:
+                                rel_parent = os.path.relpath(str(p.parent), root_norm)
+                            except ValueError:
+                                rel_parent = ""
+                            if rel_parent == ".":
+                                rel_parent = ""
+                            results.append(
+                                {
+                                    "path": p,
+                                    "name": entry.name,
+                                    "is_dir": is_dir,
+                                    "ext": "" if is_dir else p.suffix.lower(),
+                                    "size": size_val,
+                                    "mtime": mtime_val,
+                                    "status": "" if is_dir else "unlabeled",
+                                    "rel_parent": rel_parent,
+                                }
+                            )
+                        if is_dir:
+                            stack.append(p)
+            except OSError:
+                continue
+        if self.cancel_event.is_set() or self._gen_fn() != self.generation:
+            return
+        self.signals.finished.emit(self.generation, results, truncated)
+
+
 class ExplorerPane(QWidget):
     """Windows-Explorer-style folder browser supporting list and thumbnail views."""
 
@@ -198,6 +291,8 @@ class ExplorerPane(QWidget):
     file_activated = Signal(str)  # double-click
     add_to_job_requested = Signal(list)  # list[Path]
     link_files_requested = Signal(list)  # list[Path]
+    back_requested = Signal()
+    forward_requested = Signal()
     status_message = Signal(str)
 
     def __init__(
@@ -229,6 +324,20 @@ class ExplorerPane(QWidget):
         self._syncing_tree: bool = False
         self._pending_tree_path: str = ""
         self._last_error: str = ""
+        self._ext_nav_state: tuple[bool, bool] | None = None
+        self._crumb_parts: list[tuple[str, str]] = []
+        self._search_pool = QThreadPool(self)
+        self._search_pool.setMaxThreadCount(1)
+        self._search_signals = _SubfolderSearchSignals(self)
+        self._search_signals.finished.connect(self._on_search_results)
+        self._search_gen: int = 0
+        self._search_cancel: threading.Event | None = None
+        self._search_results: list[dict] | None = None
+        self._search_active: bool = False
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self._start_subfolder_search)
 
         self._build_ui()
         self.navigate_to(initial_folder)
@@ -238,19 +347,72 @@ class ExplorerPane(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(3)
 
-        # Navigation & breadcrumb bar
+        # Windows File Explorer-style single-row top bar:
+        # [Back] [Forward] [Up] [Refresh]  [PC | path > breadcrumbs ...]  [Search <folder>]  [Sort] [List] [Grid]
         nav_bar = QHBoxLayout()
-        nav_bar.setContentsMargins(3, 2, 3, 1)
+        nav_bar.setContentsMargins(3, 3, 3, 2)
         nav_bar.setSpacing(3)
 
-        # Breadcrumb / editable address bar container
-        # Back/Forward/Up/Refresh stay on keyboard shortcuts, mouse side buttons, and Go/View menus.
+        self.back_btn = QPushButton()
+        self.back_btn.setObjectName("iconBtn")
+        self.back_btn.setIcon(lucide_icon("arrow-left", size=14))
+        self.back_btn.setToolTip("Back (Alt+Left)")
+        self.back_btn.setFixedSize(26, 26)
+        self.back_btn.clicked.connect(self._on_back_clicked)
+        nav_bar.addWidget(self.back_btn)
+
+        self.fwd_btn = QPushButton()
+        self.fwd_btn.setObjectName("iconBtn")
+        self.fwd_btn.setIcon(lucide_icon("arrow-right", size=14))
+        self.fwd_btn.setToolTip("Forward (Alt+Right)")
+        self.fwd_btn.setFixedSize(26, 26)
+        self.fwd_btn.clicked.connect(self._on_fwd_clicked)
+        nav_bar.addWidget(self.fwd_btn)
+
+        self.up_btn = QPushButton()
+        self.up_btn.setObjectName("iconBtn")
+        self.up_btn.setIcon(lucide_icon("arrow-up", size=14))
+        self.up_btn.setToolTip("Up one folder (Alt+Up)")
+        self.up_btn.setFixedSize(26, 26)
+        self.up_btn.clicked.connect(self.go_up)
+        nav_bar.addWidget(self.up_btn)
+
+        self.refresh_btn = QPushButton()
+        self.refresh_btn.setObjectName("iconBtn")
+        self.refresh_btn.setIcon(lucide_icon("refresh-cw", size=14))
+        self.refresh_btn.setToolTip("Refresh folder (F5)")
+        self.refresh_btn.setFixedSize(26, 26)
+        self.refresh_btn.clicked.connect(self.refresh)
+        nav_bar.addWidget(self.refresh_btn)
+
+        # Wide address bar: PC icon + clickable breadcrumbs + click empty space to edit (no pencil)
         self.addr_stack = QStackedWidget()
+        self.addr_stack.setMinimumWidth(90)
+        self.addr_stack.setFixedHeight(28)
         self.crumb_widget = QWidget()
         self.crumb_widget.setObjectName("crumbBar")
+        self.crumb_widget.setCursor(Qt.CursorShape.IBeamCursor)
+        self.crumb_widget.setToolTip("Click empty space to type or paste a path (Ctrl+L)")
+        self.crumb_widget.installEventFilter(self)
         crumb_outer = QHBoxLayout(self.crumb_widget)
-        crumb_outer.setContentsMargins(4, 1, 2, 1)
-        crumb_outer.setSpacing(1)
+        crumb_outer.setContentsMargins(6, 1, 6, 1)
+        crumb_outer.setSpacing(2)
+
+        self.addr_pc_icon = QLabel()
+        self.addr_pc_icon.setFixedSize(16, 16)
+        self.addr_pc_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        try:
+            from app.services.win_nav import CLSID_THIS_PC, get_virtual_shell_icon
+
+            pc_ic = get_virtual_shell_icon(CLSID_THIS_PC, 16)
+            if not pc_ic.isNull():
+                self.addr_pc_icon.setPixmap(pc_ic.pixmap(QSize(15, 15)))
+            else:
+                self.addr_pc_icon.setPixmap(lucide_icon("folder", size=13).pixmap(QSize(13, 13)))
+        except Exception:
+            self.addr_pc_icon.setPixmap(lucide_icon("folder", size=13).pixmap(QSize(13, 13)))
+        self.addr_pc_icon.setToolTip("Click empty space to edit path (Ctrl+L)")
+        crumb_outer.addWidget(self.addr_pc_icon)
 
         self.crumb_buttons_layout = QHBoxLayout()
         self.crumb_buttons_layout.setContentsMargins(0, 0, 0, 0)
@@ -258,29 +420,27 @@ class ExplorerPane(QWidget):
         crumb_outer.addLayout(self.crumb_buttons_layout)
         crumb_outer.addStretch(1)
 
-        self.edit_addr_btn = QPushButton()
-        self.edit_addr_btn.setIcon(lucide_icon("pencil", size=13))
-        self.edit_addr_btn.setObjectName("crumbBtn")
-        self.edit_addr_btn.setToolTip("Type or paste a folder path (Ctrl+L)")
-        self.edit_addr_btn.setFixedSize(24, 24)
-        self.edit_addr_btn.clicked.connect(self._show_path_editor)
-        crumb_outer.addWidget(self.edit_addr_btn)
-
         self.path_edit = QLineEdit()
-        self.path_edit.setPlaceholderText("Enter folder path and press Enter...")
+        self.path_edit.setPlaceholderText("Enter folder path and press Enter…")
         self.path_edit.returnPressed.connect(self._commit_path_edit)
+        self.path_edit.installEventFilter(self)
 
         self.addr_stack.addWidget(self.crumb_widget)
         self.addr_stack.addWidget(self.path_edit)
         nav_bar.addWidget(self.addr_stack, 1)
 
-        # Search + Sort + View toggle
+        # Windows Explorer-style "Search <folder name>" box (recursive background search)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Filter...")
-        self.search_edit.setToolTip("Filter files in current folder")
+        self.search_edit.setPlaceholderText("Search folder")
+        self.search_edit.setToolTip("Search this folder and its subfolders (Esc clears)")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setFixedWidth(120)
-        self.search_edit.textChanged.connect(self._apply_filter_and_sort)
+        self.search_edit.setMinimumWidth(96)
+        self.search_edit.setMaximumWidth(185)
+        self.search_edit.setFixedHeight(28)
+        self._search_icon_action = QAction(lucide_icon("search", size=13, color="#8B8B8B"), "", self.search_edit)
+        self.search_edit.addAction(self._search_icon_action, QLineEdit.ActionPosition.LeadingPosition)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.search_edit.installEventFilter(self)
         nav_bar.addWidget(self.search_edit)
 
         self.sort_combo = QComboBox()
@@ -498,12 +658,16 @@ class ExplorerPane(QWidget):
             self._history.append(resolved)
             self._history_idx = len(self._history) - 1
 
-        # Clear any stale filter from the previous folder so files are never hidden unexpectedly
+        # Cancel any running background search and clear stale filter from previous folder
+        self._cancel_search()
         if self.search_edit.text():
             self.search_edit.blockSignals(True)
             self.search_edit.clear()
             self.search_edit.blockSignals(False)
 
+        folder_label = Path(resolved).name or resolved.rstrip("\\/") or "folder"
+        self.search_edit.setPlaceholderText(f"Search {folder_label}")
+        self.search_edit.setToolTip(f"Search {folder_label} and its subfolders (Esc clears)")
         self._update_nav_buttons()
         self._rebuild_breadcrumbs(resolved)
         self.addr_stack.setCurrentIndex(0)
@@ -577,34 +741,117 @@ class ExplorerPane(QWidget):
         if str(parent) != self._current_folder and parent.is_dir():
             self.navigate_to(parent)
 
+    def _on_back_clicked(self) -> None:
+        if self._ext_nav_state is not None:
+            self.back_requested.emit()
+        else:
+            self.go_back()
+
+    def _on_fwd_clicked(self) -> None:
+        if self._ext_nav_state is not None:
+            self.forward_requested.emit()
+        else:
+            self.go_forward()
+
+    def set_nav_state(self, can_back: bool, can_forward: bool) -> None:
+        """Keep Back/Forward icons synced with MainWindow's unified history."""
+        self._ext_nav_state = (bool(can_back), bool(can_forward))
+        self._update_nav_buttons()
+
     def _update_nav_buttons(self) -> None:
-        # Navigation buttons live in the Go/View menus now; kept as hook for callers.
-        return
+        if self._ext_nav_state is not None:
+            can_back, can_fwd = self._ext_nav_state
+        else:
+            can_back = self._history_idx > 0
+            can_fwd = self._history_idx + 1 < len(self._history)
+        cur = self._current_folder
+        can_up = bool(cur and str(Path(cur).parent) != cur)
+        if hasattr(self, "back_btn"):
+            self.back_btn.setEnabled(can_back)
+        if hasattr(self, "fwd_btn"):
+            self.fwd_btn.setEnabled(can_fwd)
+        if hasattr(self, "up_btn"):
+            self.up_btn.setEnabled(can_up)
+        if hasattr(self, "refresh_btn"):
+            self.refresh_btn.setEnabled(bool(cur))
 
     def _rebuild_breadcrumbs(self, path_str: str) -> None:
+        p = Path(path_str)
+        parts = list(p.parts)
+        accum = Path(parts[0]) if parts else p
+        crumbs: list[tuple[str, str]] = []
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                accum = accum / part
+            btn_text = part.rstrip("\\/") or part
+            crumbs.append((btn_text, _norm_folder(accum)))
+        self._crumb_parts = crumbs
+        self._render_breadcrumbs_fit()
+
+    def _render_breadcrumbs_fit(self) -> None:
         while self.crumb_buttons_layout.count():
             item = self.crumb_buttons_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
-        p = Path(path_str)
-        parts = list(p.parts)
-        accum = Path(parts[0]) if parts else p
-        for idx, part in enumerate(parts):
-            if idx > 0:
-                accum = accum / part
-                sep = QLabel("›")
-                sep.setStyleSheet("color: #8B8B8B; padding: 0 1px; border: none;")
-                self.crumb_buttons_layout.addWidget(sep)
-            btn_text = part.rstrip("\\/") or part
-            btn = QPushButton(btn_text)
+        crumbs = self._crumb_parts
+        if not crumbs:
+            return
+        avail = max(48, self.crumb_widget.width() - 52) if self.crumb_widget.width() > 40 else 900
+        fm = self.fontMetrics()
+        widths = [fm.horizontalAdvance(lbl) + 14 for lbl, _t in crumbs]
+        total_w = sum(widths)
+        start_idx = 0
+        if total_w > avail and len(crumbs) > 1:
+            ellipsis_w = 28
+            used = widths[-1] + ellipsis_w
+            start_idx = len(crumbs) - 1
+            while start_idx > 0 and used + widths[start_idx - 1] <= avail:
+                start_idx -= 1
+                used += widths[start_idx]
+
+        def _add_sep() -> None:
+            sep = QLabel("›")
+            sep.setStyleSheet("color: #8B8B8B; padding: 0 2px; border: none; background: transparent;")
+            sep.setCursor(Qt.CursorShape.IBeamCursor)
+            self.crumb_buttons_layout.addWidget(sep)
+
+        if start_idx > 0:
+            hidden = crumbs[:start_idx]
+            ell_btn = QPushButton("…")
+            ell_btn.setObjectName("crumbBtn")
+            ell_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ell_btn.setToolTip("Show parent folders")
+            ell_btn.setFixedHeight(22)
+            ell_btn.setStyleSheet("padding: 1px 4px; font-size: 9pt; background: transparent;")
+            ell_btn.clicked.connect(lambda _c=False, h=hidden, b=ell_btn: self._show_hidden_crumbs_menu(h, b))
+            self.crumb_buttons_layout.addWidget(ell_btn)
+            _add_sep()
+
+        for idx in range(start_idx, len(crumbs)):
+            if idx > start_idx:
+                _add_sep()
+            btn_text, target = crumbs[idx]
+            rem_w = max(40, avail - (28 if start_idx > 0 else 0))
+            disp_text = fm.elidedText(btn_text, Qt.TextElideMode.ElideRight, rem_w) if len(crumbs) - start_idx == 1 else btn_text
+            btn = QPushButton(disp_text)
             btn.setObjectName("crumbBtn")
-            btn.setStyleSheet("padding: 1px 3px; font-size: 8.5pt;")
-            target = _norm_folder(accum)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet("padding: 1px 4px; font-size: 8.5pt; background: transparent;")
             btn.setToolTip(target)
             btn.clicked.connect(lambda checked=False, t=target: self.navigate_to(t))
             self.crumb_buttons_layout.addWidget(btn)
+
+    def _show_hidden_crumbs_menu(self, hidden: list[tuple[str, str]], anchor: QPushButton) -> None:
+        menu = QMenu(self)
+        for lbl, target in reversed(hidden):
+            act = menu.addAction(lucide_icon("folder", size=13), lbl)
+            act.setToolTip(target)
+            act.triggered.connect(lambda _c=False, t=target: self.navigate_to(t))
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
     def _show_path_editor(self) -> None:
         self.path_edit.setText(self._current_folder)
@@ -618,6 +865,72 @@ class ExplorerPane(QWidget):
             self.navigate_to(raw)
         else:
             self.addr_stack.setCurrentIndex(0)
+
+    def _search_generation(self) -> int:
+        return self._search_gen
+
+    def _cancel_search(self) -> None:
+        self._search_timer.stop()
+        self._search_gen += 1
+        if self._search_cancel is not None:
+            self._search_cancel.set()
+            self._search_cancel = None
+        self._search_pool.clear()
+        self._search_active = False
+        self._search_results = None
+
+    def _on_search_text_changed(self, text: str) -> None:
+        q = (text or "").strip()
+        if not q:
+            self._cancel_search()
+            self._apply_filter_and_sort()
+            return
+        self._search_results = None
+        self._apply_filter_and_sort()
+        self._search_timer.start()
+
+    def _start_subfolder_search(self) -> None:
+        q = self.search_edit.text().strip()
+        if not q or not self._current_folder:
+            return
+        self._cancel_search()
+        self._search_cancel = threading.Event()
+        self._search_active = True
+        self.status_message.emit(f"Searching for '{q}' in subfolders…")
+        task = _SubfolderSearchTask(
+            self._search_gen,
+            self._search_generation,
+            Path(self._current_folder),
+            q,
+            self._show_hidden_items,
+            self._search_cancel,
+            self._search_signals,
+        )
+        self._search_pool.start(task)
+
+    def _on_search_results(self, generation: int, results: list[dict], truncated: bool) -> None:
+        if generation != self._search_gen:
+            return
+        self._search_active = False
+        fpaths = [e["path"] for e in results if not e["is_dir"]]
+        try:
+            statuses = self.store.get_statuses_for_paths(fpaths)
+        except Exception:
+            statuses = {}
+        for e in results:
+            if not e["is_dir"]:
+                e["status"] = statuses.get(str(e["path"]), "unlabeled")
+        self._search_results = results
+        self._apply_filter_and_sort()
+        q = self.search_edit.text().strip()
+        suffix = " (first 500 shown)" if truncated else ""
+        self.status_message.emit(f"Found {len(results)} item(s) for '{q}'{suffix}")
+
+    def _clear_search(self) -> None:
+        self._cancel_search()
+        if self.search_edit.text():
+            self.search_edit.clear()
+        self._apply_filter_and_sort()
 
     def _on_tree_clicked(self, index) -> None:
         if self._syncing_tree:
@@ -689,7 +1002,10 @@ class ExplorerPane(QWidget):
 
     def _filtered_sorted_entries(self) -> list[dict]:
         query = self.search_edit.text().strip().lower()
-        items = [e for e in self._entries if not query or query in e["name"].lower()]
+        if query and self._search_results is not None:
+            items = list(self._search_results)
+        else:
+            items = [e for e in self._entries if not query or query in e["name"].lower()]
         sort_key, reverse = self.sort_combo.currentData() or ("name", False)
 
         def key_fn(e: dict):
@@ -748,6 +1064,9 @@ class ExplorerPane(QWidget):
 
                 name_item = QTableWidgetItem(e["name"])
                 name_item.setData(Qt.ItemDataRole.UserRole, p_str)
+                rel_p = e.get("rel_parent") or ""
+                if rel_p:
+                    name_item.setToolTip(f"{e['name']}  ·  {rel_p}")
                 if e["is_dir"]:
                     name_item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=20))
                 else:
@@ -783,8 +1102,12 @@ class ExplorerPane(QWidget):
                 item = QListWidgetItem(e["name"])
                 item.setData(Qt.ItemDataRole.UserRole, p_str)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+                rel_p = e.get("rel_parent") or ""
+                sub_tip = f"  ·  {rel_p}" if rel_p else ""
                 if not e["is_dir"]:
-                    item.setToolTip(f"{e['name']}  ·  {status_tooltip(st_key)}")
+                    item.setToolTip(f"{e['name']}{sub_tip}  ·  {status_tooltip(st_key)}")
+                elif rel_p:
+                    item.setToolTip(f"{e['name']}{sub_tip}")
                 if e["is_dir"]:
                     item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=120))
                 else:
@@ -1005,7 +1328,32 @@ class ExplorerPane(QWidget):
         return False
 
     def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+        etype = event.type()
+        if obj is getattr(self, "crumb_widget", None):
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._show_path_editor()
+                return True
+            if etype == QEvent.Type.Resize:
+                self._render_breadcrumbs_fit()
+        elif obj is getattr(self, "path_edit", None):
+            if etype == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+                event.accept()
+                return True
+            if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self.addr_stack.setCurrentIndex(0)
+                return True
+            if etype == QEvent.Type.FocusOut:
+                self.addr_stack.setCurrentIndex(0)
+        elif obj is getattr(self, "search_edit", None):
+            if etype == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+                if self.search_edit.text() or self._search_active:
+                    event.accept()
+                    return True
+            if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                if self.search_edit.text() or self._search_active:
+                    self._clear_search()
+                    return True
+        elif etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
             mods = event.modifiers()
             if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)):
                 pos = event.position().toPoint()
