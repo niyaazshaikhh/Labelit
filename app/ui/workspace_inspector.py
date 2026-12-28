@@ -77,6 +77,7 @@ class WorkspaceInspectorPane(QWidget):
 
     workspace_saved = Signal(str, str)  # (workspace_id, hh:mm:ss)
     save_prompt_requested = Signal()
+    export_requested = Signal(str)  # "references" | "resources"
     reference_clicked = Signal(str)  # item_id (file or screenshot)
     status_message = Signal(str)
 
@@ -258,19 +259,34 @@ class WorkspaceInspectorPane(QWidget):
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
-        # Single primary blue Save Prompt button pinned at bottom
+        # Two dedicated export buttons pinned at bottom (no mode radio needed inside dialog)
         footer = QWidget()
         footer.setObjectName("sidePanel")
         fl = QVBoxLayout(footer)
         fl.setContentsMargins(10, 8, 10, 10)
-        fl.setSpacing(0)
-        self.save_prompt_btn = QPushButton("Save Prompt")
-        self.save_prompt_btn.setObjectName("primaryBtn")
-        self.save_prompt_btn.setIcon(lucide_icon("save", color="#FFFFFF", size=15))
-        self.save_prompt_btn.setMinimumHeight(34)
-        self.save_prompt_btn.setToolTip("Save this workspace as a prompt folder (Ctrl+S)")
-        self.save_prompt_btn.clicked.connect(self.save_prompt_requested.emit)
-        fl.addWidget(self.save_prompt_btn)
+        fl.setSpacing(6)
+        self.export_refs_btn = QPushButton("Export with References")
+        self.export_refs_btn.setObjectName("secondaryBtn")
+        self.export_refs_btn.setIcon(lucide_icon("file-text", color="#CCCCCC", size=14))
+        self.export_refs_btn.setMinimumHeight(32)
+        self.export_refs_btn.setToolTip(
+            "Export prompt.md, report.pdf, labels.jsonl, and screenshots with original file paths (no design files copied)"
+        )
+        self.export_refs_btn.clicked.connect(lambda: self.export_requested.emit("references"))
+
+        self.export_res_btn = QPushButton("Export with Resources")
+        self.export_res_btn.setObjectName("primaryBtn")
+        self.export_res_btn.setIcon(lucide_icon("folder-output", color="#FFFFFF", size=14))
+        self.export_res_btn.setMinimumHeight(32)
+        self.export_res_btn.setToolTip(
+            "Export a portable folder with copied files in resources/ and relative paths only"
+        )
+        self.export_res_btn.clicked.connect(lambda: self.export_requested.emit("resources"))
+
+        fl.addWidget(self.export_refs_btn)
+        fl.addWidget(self.export_res_btn)
+        # Keep alias so layout/zoom/tooltip helpers stay compatible
+        self.save_prompt_btn = self.export_res_btn
         outer.addWidget(footer)
 
         self._builtin_label_widgets = {

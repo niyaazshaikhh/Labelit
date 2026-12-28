@@ -112,10 +112,19 @@ class SavePromptDialog(QDialog):
         default_name: str,
         initial_dir: str,
         parent: QWidget | None = None,
+        *,
+        fixed_mode: str | None = None,  # "references" | "resources" | None (legacy radio)
     ):
         super().__init__(parent)
         self._plan = plan
-        self.setWindowTitle("Save Prompt")
+        self._fixed_mode = fixed_mode if fixed_mode in ("references", "resources") else None
+        if self._fixed_mode == "resources":
+            title_txt = "Export with Resources"
+        elif self._fixed_mode == "references":
+            title_txt = "Export with References"
+        else:
+            title_txt = "Save Prompt"
+        self.setWindowTitle(title_txt)
         self.setMinimumWidth(520)
         self.setModal(True)
 
@@ -148,11 +157,10 @@ class SavePromptDialog(QDialog):
         self.git_warn_label.setVisible(False)
         lay.addWidget(self.git_warn_label)
 
-        # Two choices
-        lay.addWidget(QLabel("<b>Choose how to save</b>"))
-
+        # Two choices (hidden when opened via a dedicated Export button)
+        mode_hdr = QLabel("<b>Choose how to save</b>")
         self.radio_refs = QRadioButton("Save with References")
-        self.radio_refs.setChecked(True)
+        self.radio_refs.setChecked(self._fixed_mode != "resources")
         refs_desc = QLabel(
             "Saves <code>prompt.md</code> with the original file paths and an <code>images/</code> folder "
             "for pasted and marked screenshots. No design files are copied."
@@ -161,6 +169,7 @@ class SavePromptDialog(QDialog):
         refs_desc.setStyleSheet("color: #A0A0A0; font-size: 8.5pt; margin-left: 22px;")
 
         self.radio_res = QRadioButton("Save with Resources")
+        self.radio_res.setChecked(self._fixed_mode == "resources")
         res_desc = QLabel(
             "Also copies every file the prompt uses into a <code>resources/</code> folder. "
             "All saved files use relative paths only (no original paths), so the whole folder can be moved."
@@ -168,9 +177,14 @@ class SavePromptDialog(QDialog):
         res_desc.setWordWrap(True)
         res_desc.setStyleSheet("color: #A0A0A0; font-size: 8.5pt; margin-left: 22px;")
 
+        show_mode_picker = self._fixed_mode is None
+        for w in (mode_hdr, self.radio_refs, refs_desc, self.radio_res, res_desc):
+            w.setVisible(show_mode_picker)
+        lay.addWidget(mode_hdr)
         lay.addWidget(self.radio_refs)
         lay.addWidget(refs_desc)
-        lay.addSpacing(4)
+        if show_mode_picker:
+            lay.addSpacing(4)
         lay.addWidget(self.radio_res)
         lay.addWidget(res_desc)
 
@@ -201,10 +215,11 @@ class SavePromptDialog(QDialog):
         btn_row.addStretch()
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton("Save Prompt")
+        self.save_btn = QPushButton(title_txt)
         self.save_btn.setObjectName("primaryBtn")
         self.save_btn.setDefault(True)
-        self.save_btn.setIcon(lucide_icon("save", size=14, color="#FFFFFF"))
+        btn_icon = "folder-output" if self._fixed_mode == "resources" else "file-text"
+        self.save_btn.setIcon(lucide_icon(btn_icon if self._fixed_mode else "save", size=14, color="#FFFFFF"))
         self.save_btn.clicked.connect(self._on_save_clicked)
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.save_btn)

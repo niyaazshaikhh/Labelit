@@ -44,7 +44,8 @@ def test_standard_menu_bar_and_no_toolbar_or_bottom_more_settings(tmp_path: Path
     btn_texts = [b.text() for b in win.findChildren(QPushButton)]
     assert not any(t.startswith("More") for t in btn_texts)
     assert "Settings" not in btn_texts
-    assert sum(1 for t in btn_texts if "Save Prompt" in t) == 1
+    assert sum(1 for t in btn_texts if t == "Export with References") == 1
+    assert sum(1 for t in btn_texts if t == "Export with Resources") == 1
 
     # Dynamic enable/disable: Annotate tools disabled when NOT editing; context-aware zoom stays enabled
     win._update_file_menu_state()

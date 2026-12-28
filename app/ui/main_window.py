@@ -291,9 +291,10 @@ class _SelectionDismissFilter(QObject):
             gpos = global_pos if global_pos is not None else QCursor.pos()
             if zb.rect().contains(zb.mapFromGlobal(gpos)):
                 return True
-        save_btn = getattr(self.win.workspace_inspector, "save_prompt_btn", None)
-        if self._is_in(widget, save_btn):
-            return True
+        for bname in ("export_refs_btn", "export_res_btn", "save_prompt_btn"):
+            btn = getattr(self.win.workspace_inspector, bname, None)
+            if self._is_in(widget, btn):
+                return True
         cur: QWidget | None = widget
         while cur is not None:
             if isinstance(cur, (QMenu, QDialog)):
@@ -598,9 +599,10 @@ class MainWindow(QMainWindow):
         self.center_stack.addWidget(links_view)          # 3: Links
         self.center_stack.addWidget(self.shot_editor)    # 4: Screenshot / Image Editor
 
-        # RIGHT COLUMN: Workspace-owned panel (title, @-note, labels, SINGLE blue Save Prompt button)
+        # RIGHT COLUMN: Workspace-owned panel (title, @-note, labels, Export buttons)
         self.workspace_inspector = WorkspaceInspectorPane(self.store, self.thumbnails)
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
+        self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
         self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
         self.workspace_inspector.status_message.connect(self._show_temp_message)
@@ -880,9 +882,13 @@ class MainWindow(QMainWindow):
         self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_expanded())
         self.act_ws_toggle_list.triggered.connect(self.workspace.set_sidebar_visible)
         self.menu_file.addSeparator()
-        self.act_save_prompt = self.menu_file.addAction("Save Prompt")
+        self.act_export_refs = self.menu_file.addAction("Export with References…")
+        self.act_export_refs.triggered.connect(lambda: self._save_prompt_bundle("references"))
+        self.act_export_res = self.menu_file.addAction("Export with Resources…")
+        self.act_export_res.triggered.connect(lambda: self._save_prompt_bundle("resources"))
+        self.act_save_prompt = self.menu_file.addAction("Repeat Last Export")
         self.act_save_prompt.setShortcut(QKeySequence("Ctrl+S"))
-        self.act_save_prompt.triggered.connect(self._save_prompt_bundle)
+        self.act_save_prompt.triggered.connect(lambda: self._save_prompt_bundle(None))
         self.act_open_output = self.menu_file.addAction("Open Output Folder")
         self.act_open_output.triggered.connect(self._open_output_folder)
         self.menu_file.addSeparator()
@@ -1073,6 +1079,9 @@ class MainWindow(QMainWindow):
         has_ws_items = len(self.store.list_workspace_items(ws_id)) > 0
         self.act_ws_clear.setEnabled(has_ws_items)
         self.act_save_prompt.setEnabled(has_ws_items)
+        if hasattr(self, "act_export_refs"):
+            self.act_export_refs.setEnabled(has_ws_items)
+            self.act_export_res.setEnabled(has_ws_items)
         self.act_ws_undo_delete.setEnabled(self.workspace.can_undo_delete())
         self.act_ws_toggle_list.blockSignals(True)
         self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_visible())
@@ -1354,6 +1363,8 @@ class MainWindow(QMainWindow):
             (self.act_ws_undo_delete, "undo-2"),
             (self.act_ws_toggle_list, "panel-left"),
             (self.act_save_prompt, "save"),
+            (self.act_export_refs, "file-text"),
+            (self.act_export_res, "folder-output"),
             (self.act_open_output, "folder-output"),
             (self.act_backup_now, "database-backup"),
             (self.act_restore_backup, "rotate-ccw"),
@@ -2214,11 +2225,20 @@ class MainWindow(QMainWindow):
     def _jump_back(self) -> None:
         self.nav_back()
 
-    def _save_prompt_bundle(self) -> None:
+    def _save_prompt_bundle(self, mode: str | None = None) -> None:
         self.workspace_inspector.flush_save()
         self.shot_editor.flush_meta()
         self.inspector.flush_save()
         self.job_board.flush_save()
+        effective_mode = (
+            mode
+            if mode in ("references", "resources")
+            else (
+                self.config.last_export_mode
+                if self.config.last_export_mode in ("references", "resources")
+                else "references"
+            )
+        )
         ws_id = self.workspace.active_workspace_id()
         ws_name = self.workspace.active_workspace_name()
         ws_items = self.store.list_workspace_items(ws_id)
@@ -2228,7 +2248,7 @@ class MainWindow(QMainWindow):
                 "Workspace is Empty",
                 f"Workspace '{ws_name}' is empty.\n\n"
                 "Drop files into it (or press Ctrl+V to paste a screenshot) first, "
-                "then click Save Prompt.",
+                "then click Export with References or Export with Resources.",
             )
             return
 
@@ -2237,11 +2257,11 @@ class MainWindow(QMainWindow):
                 self.store, self.data_paths["media_dir"], workspace_id=ws_id
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Could Not Prepare Prompt", str(exc))
+            QMessageBox.critical(self, "Could Not Prepare Export", str(exc))
             return
 
         initial_dir = (self.config.last_prompt_export_dir or "").strip() or self.config.export_dir
-        dlg = SavePromptDialog(plan, ws_name, initial_dir, parent=self)
+        dlg = SavePromptDialog(plan, ws_name, initial_dir, parent=self, fixed_mode=effective_mode)
         if not dlg.exec():
             return
 
@@ -2251,8 +2271,9 @@ class MainWindow(QMainWindow):
         include_pdf = dlg.include_report_pdf()
         include_jsonl = dlg.include_labels_jsonl()
 
-        # Remember last save location across restarts
+        # Remember last save location AND last export mode across restarts
         self.config.last_prompt_export_dir = str(chosen_dir)
+        self.config.last_export_mode = "resources" if include_res else "references"
         self.config.save(self.data_paths["root"])
 
         status, payload = run_prompt_export_with_progress(

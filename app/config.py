@@ -33,6 +33,7 @@ class AppConfig:
     backup_dir: str = DEFAULT_BACKUP_DIR
     export_dir: str = DEFAULT_EXPORT_DIR
     last_prompt_export_dir: str = ""
+    last_export_mode: str = "references"  # "references" or "resources"
     backup_retention: int = DEFAULT_BACKUP_RETENTION
     backup_daily_days: int = DEFAULT_BACKUP_DAILY_DAYS
     auto_backup_on_close: bool = True
