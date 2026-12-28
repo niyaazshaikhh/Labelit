@@ -647,6 +647,7 @@ class MainWindow(QMainWindow):
         self.workspace_inspector = WorkspaceInspectorPane(self.store, self.thumbnails)
         self._closing = False
         self._export_check_in_flight = False
+        self._export_check_pending = False
         self._active_export_task: _ExportCheckTask | None = None
         self._last_export_check_ts = 0.0
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
@@ -1616,7 +1617,11 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
 
     def _check_exports_in_background(self, *, force: bool = False) -> None:
-        if getattr(self, "_closing", False) or getattr(self, "_export_check_in_flight", False):
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_export_check_in_flight", False):
+            if force:
+                self._export_check_pending = True
             return
         now = time.monotonic()
         if not force and (now - getattr(self, "_last_export_check_ts", 0.0)) < 3.0:
@@ -1639,23 +1644,28 @@ class MainWindow(QMainWindow):
     def _on_exports_checked(self, missing_ids: list[str]) -> None:
         self._export_check_in_flight = False
         self._active_export_task = None
-        if getattr(self, "_closing", False) or not missing_ids:
+        if getattr(self, "_closing", False):
+            self._export_check_pending = False
             return
-        try:
-            changed = self.store.reconcile_missing_exports(missing_ids)
-        except Exception as exc:
-            import logging
+        if missing_ids:
+            try:
+                changed = self.store.reconcile_missing_exports(missing_ids)
+            except Exception as exc:
+                import logging
 
-            logging.getLogger(__name__).warning("Export reconciliation failed: %s", exc)
-            return
-        total = len(changed.get("files") or []) + len(changed.get("screenshots") or [])
-        if total > 0:
-            self.workspace.refresh()
-            self.explorer.update_file_statuses()
-            self._show_temp_message(
-                f"Removed Done status from {total} item(s) whose export folder was deleted.",
-                6000,
-            )
+                logging.getLogger(__name__).warning("Export reconciliation failed: %s", exc)
+                changed = {}
+            total = len(changed.get("files") or []) + len(changed.get("screenshots") or [])
+            if total > 0:
+                self.workspace.refresh()
+                self.explorer.update_file_statuses()
+                self._show_temp_message(
+                    f"Removed Done status from {total} item(s) whose export folder was deleted.",
+                    6000,
+                )
+        if getattr(self, "_export_check_pending", False):
+            self._export_check_pending = False
+            self._check_exports_in_background(force=True)
 
     def _on_delete_tag_suggestion(self, tag: str) -> None:
         cleaned = " ".join((tag or "").split()).strip()

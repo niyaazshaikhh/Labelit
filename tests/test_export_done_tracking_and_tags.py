@@ -183,6 +183,24 @@ def test_done_depends_on_export_and_refresh_updates_ui(tmp_path: Path) -> None:
 
         row_keep = win.explorer._row_by_path[str(f_keep)]
         assert win.explorer.table.item(row_keep, 0).foreground().color().name().lower() == _STATUS_NAME_COLOR["in_progress"].lower()
+
+        # Verify forced Refresh arriving WHILE an export check is in flight queues a re-check!
+        exp3_dir = out_dir / "bundle_three"
+        exp3_dir.mkdir()
+        store.mark_exported_items_done([r_keep["id"]], [])
+        store.record_export(str(exp3_dir), "references", [r_keep["id"]], [])
+        shutil.rmtree(exp3_dir)
+        win._export_check_in_flight = True
+        win.explorer.refresh()
+        assert win._export_check_pending is True
+        win._on_exports_checked([])  # simulate prior check finishing with no missing dirs
+        QThreadPool.globalInstance().waitForDone(3000)
+        assert _pump_until(
+            app,
+            lambda: store.get_file_record(r_keep["id"])["status"] == "in_progress",
+            timeout_s=4.0,
+        )
+        assert not win._export_check_pending
     finally:
         win.close()
 
