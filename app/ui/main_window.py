@@ -830,6 +830,7 @@ class MainWindow(QMainWindow):
         self.workspace.workspace_changed.connect(self._on_workspace_changed)
         self.workspace.workspace_changed.connect(self.explorer.update_file_statuses)
         self.workspace.active_workspace_changed.connect(self._on_active_workspace_changed)
+        self.workspace.active_workspace_changed.connect(lambda _wid: self.explorer.update_file_statuses())
         self.workspace.sidebar_state_changed.connect(self._on_ws_sidebar_state_changed)
         self.workspace.status_message.connect(self._show_temp_message)
 
@@ -884,6 +885,9 @@ class MainWindow(QMainWindow):
             config.first_run_guide_shown = True
             config.save(data_paths["root"])
             QTimer.singleShot(250, self._show_quick_guide)
+        self.store.reconcile_workspace_statuses()
+        self.explorer.update_file_statuses()
+        self.workspace.refresh()
         QTimer.singleShot(800, lambda: self._check_exports_in_background(force=True))
 
     def _build_menu_bar(self) -> None:

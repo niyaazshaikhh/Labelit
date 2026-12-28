@@ -178,9 +178,17 @@ class WorkspaceInspectorPane(QWidget):
         lay.addWidget(self.note_edit, 1)
 
         # Primary built-in fields (icons beside field names, no colons)
-        # Status row uses the shaped status dot directly inside the dropdown (no "Status:" header)
+        # Clearly labeled as Workspace Status so it isn't confused with individual card dots
+        self.hdr_ws_status, self.lbl_ws_status, self.ico_ws_status = _field_header(
+            "layers",
+            "Workspace Status",
+            "Overall status for this workspace only. Individual card & file dots update from exports and workspace membership.",
+        )
+        lay.addWidget(self.hdr_ws_status)
         self.status_combo = QComboBox()
-        self.status_combo.setToolTip("Track where this workspace stands right now.")
+        self.status_combo.setToolTip(
+            "Status for the workspace itself (separate from each file or screenshot card)."
+        )
         self.status_combo.currentIndexChanged.connect(self._mark_dirty)
         lay.addWidget(self.status_combo)
 

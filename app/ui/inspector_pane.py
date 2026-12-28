@@ -1051,6 +1051,7 @@ class InspectorPane(QWidget):
 
         status_idx = max(0, self.status_combo.findData(rec.get("status") or "unlabeled"))
         self.status_combo.setCurrentIndex(status_idx)
+        self._loaded_status = str(rec.get("status") or "unlabeled")
         self.client_edit.setText(rec.get("client_brand") or "")
         self.product_combo.setCurrentText(rec.get("product") or "")
         self.design_type_combo.setCurrentText(rec.get("design_type") or "")
@@ -1139,6 +1140,7 @@ class InspectorPane(QWidget):
         if not self._dirty or not self._current_file_id or not self._current_path:
             return
         status = str(self.status_combo.currentData() or "unlabeled")
+        status_changed = status != getattr(self, "_loaded_status", status)
         canonical_note = self.note_edit.get_canonical_note()
         prod_val = self.product_combo.currentText().strip()
         dt_val = self.design_type_combo.currentText().strip()
@@ -1147,7 +1149,8 @@ class InspectorPane(QWidget):
         cf_vals = self._read_custom_fields()
         self.store.save_file_labels(
             self._current_file_id,
-            status=status,
+            status=status if status_changed else None,
+            status_is_manual=True,
             client_brand=self.client_edit.text(),
             product=prod_val,
             design_type=dt_val,
@@ -1157,6 +1160,8 @@ class InspectorPane(QWidget):
             note=canonical_note,
             custom_fields=cf_vals,
         )
+        if status_changed:
+            self._loaded_status = status
         # Remember newly typed dropdown values across sessions & Edit Label Panel
         for fk, val, combo in (
             ("product", prod_val, self.product_combo),

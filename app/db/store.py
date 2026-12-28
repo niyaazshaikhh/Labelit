@@ -88,6 +88,7 @@ class DataStore:
         self._ensure_column("groups", "client_brand", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("groups", "note", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("groups", "status", "TEXT NOT NULL DEFAULT 'in_progress'")
+        self._ensure_column("files", "status_manual", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("group_items", "step_role", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("group_items", "sort_order", "INTEGER NOT NULL DEFAULT 0")
         self.conn.execute(
@@ -320,6 +321,7 @@ class DataStore:
         file_id: str,
         *,
         status: str | None = None,
+        status_is_manual: bool = True,
         client_brand: str = "",
         product: str = "",
         design_type: str = "",
@@ -335,8 +337,8 @@ class DataStore:
             if status not in VALID_STATUSES:
                 raise ValueError(f"Invalid status: {status}")
             self.conn.execute(
-                "UPDATE files SET status = ?, updated_at = ? WHERE id = ?",
-                (status, now, file_id),
+                "UPDATE files SET status = ?, status_manual = ?, updated_at = ? WHERE id = ?",
+                (status, 1 if status_is_manual else 0, now, file_id),
             )
         custom_json = json.dumps(custom_fields or {}, ensure_ascii=False)
         self.conn.execute(
@@ -1113,7 +1115,86 @@ class DataStore:
             self.conn.execute(
                 "ALTER TABLE workspace_screenshots ADD COLUMN status TEXT NOT NULL DEFAULT 'in_progress'"
             )
+        if "status_manual" not in cols:
+            self.conn.execute(
+                "ALTER TABLE workspace_screenshots ADD COLUMN status_manual INTEGER NOT NULL DEFAULT 0"
+            )
+        self.conn.commit()
+
+    def _sync_item_status_from_membership(self, item_type: str, item_id: str) -> bool:
+        """Recompute auto-managed status for one file or screenshot after workspace changes.
+
+        Rules:
+        - Manual status set directly on the file (status_manual=1) is never overwritten.
+        - Done stays Done until its last reachable export is deleted (handled by reconcile_missing_exports).
+        - Otherwise: in_progress if in >=1 workspace, else unlabeled.
+        """
+        if not item_id or item_type not in ("file", "screenshot"):
+            return False
+        table = "files" if item_type == "file" else "workspace_screenshots"
+        row = self.conn.execute(
+            f"SELECT status, COALESCE(status_manual, 0) AS status_manual FROM {table} WHERE id = ?",
+            (item_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        cur_status = str(row["status"] or "unlabeled")
+        if int(row["status_manual"] or 0) == 1:
+            return False
+        if cur_status == "done":
+            return False
+
+        has_export = (
+            self.conn.execute(
+                "SELECT 1 FROM export_items WHERE item_type = ? AND item_id = ? LIMIT 1",
+                (item_type, item_id),
+            ).fetchone()
+            is not None
+        )
+        if has_export:
+            new_status = "done"
+        else:
+            in_ws = (
+                self.conn.execute(
+                    "SELECT 1 FROM workspace_items WHERE item_type = ? AND item_id = ? LIMIT 1",
+                    (item_type, item_id),
+                ).fetchone()
+                is not None
+            )
+            new_status = "in_progress" if in_ws else "unlabeled"
+
+        if new_status == cur_status:
+            return False
+        self.conn.execute(
+            f"UPDATE {table} SET status = ?, updated_at = ? WHERE id = ?",
+            (new_status, utc_now_iso(), item_id),
+        )
+        if item_type == "file":
+            self._update_fts_for_file(item_id)
+        return True
+
+    def reconcile_workspace_statuses(self) -> dict[str, int]:
+        """Repair any auto-managed files/screenshots stuck in the wrong workspace status.
+
+        Manual statuses and legacy Done marks (no export record) are always kept intact.
+        """
+        fixed_files = 0
+        fixed_shots = 0
+        f_rows = self.conn.execute(
+            "SELECT id FROM files WHERE COALESCE(status_manual, 0) = 0 AND status != 'done'"
+        ).fetchall()
+        for r in f_rows:
+            if self._sync_item_status_from_membership("file", str(r["id"])):
+                fixed_files += 1
+        s_rows = self.conn.execute(
+            "SELECT id FROM workspace_screenshots WHERE COALESCE(status_manual, 0) = 0 AND status != 'done'"
+        ).fetchall()
+        for r in s_rows:
+            if self._sync_item_status_from_membership("screenshot", str(r["id"])):
+                fixed_shots += 1
+        if fixed_files or fixed_shots:
             self.conn.commit()
+        return {"files": fixed_files, "screenshots": fixed_shots}
 
     # ------------------------------------------------------------------
     # Multi-workspace CRUD (saved & temporary workspaces)
@@ -1344,6 +1425,8 @@ class DataStore:
         }
         self.conn.execute("DELETE FROM workspace_items WHERE workspace_id = ?", (workspace_id,))
         self.conn.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
+        for item in raw_items:
+            self._sync_item_status_from_membership(str(item["item_type"]), str(item["item_id"]))
         self.conn.commit()
         # Keep app always pointing at a valid workspace (auto-creating Workspace 1 if none left)
         remaining = self.conn.execute(
@@ -1388,6 +1471,7 @@ class DataStore:
                     item["added_at"],
                 ),
             )
+            self._sync_item_status_from_membership(str(item["item_type"]), str(item["item_id"]))
         self.conn.commit()
         if snapshot.get("was_active", True):
             self.set_meta("active_workspace_id", ws_id)
@@ -1722,6 +1806,7 @@ class DataStore:
             return None
         snap = dict(row)
         self.conn.execute("DELETE FROM workspace_items WHERE id = ?", (workspace_id,))
+        self._sync_item_status_from_membership(str(row["item_type"]), str(row["item_id"]))
         self._touch_workspace(str(row["workspace_id"]))
         self.conn.commit()
         return snap
@@ -1743,6 +1828,7 @@ class DataStore:
                 snapshot["added_at"],
             ),
         )
+        self._sync_item_status_from_membership(str(snapshot["item_type"]), str(snapshot["item_id"]))
         self._touch_workspace(ws_id)
         self.conn.commit()
         return True
@@ -1863,7 +1949,13 @@ class DataStore:
 
     def clear_workspace(self, workspace_id: str | None = None) -> None:
         target_ws = workspace_id or self.get_active_workspace_id()
+        affected = self.conn.execute(
+            "SELECT DISTINCT item_type, item_id FROM workspace_items WHERE workspace_id = ?",
+            (target_ws,),
+        ).fetchall()
         self.conn.execute("DELETE FROM workspace_items WHERE workspace_id = ?", (target_ws,))
+        for r in affected:
+            self._sync_item_status_from_membership(str(r["item_type"]), str(r["item_id"]))
         self._touch_workspace(target_ws)
         self.conn.commit()
 
