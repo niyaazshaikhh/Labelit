@@ -939,6 +939,36 @@ class ExplorerPane(QWidget):
         if path and Path(path).is_dir():
             self.navigate_to(path)
 
+    def update_file_statuses(self) -> None:
+        """Fast in-place status icon refresh without rescanning the folder."""
+        if not self._entries:
+            return
+        file_paths = [e["path"] for e in self._entries if not e["is_dir"]]
+        if not file_paths:
+            return
+        try:
+            statuses = self.store.get_statuses_for_paths(file_paths)
+        except Exception:
+            return
+        for e in self._entries:
+            if e["is_dir"]:
+                continue
+            p_str = str(e["path"])
+            new_st = statuses.get(p_str, "unlabeled")
+            e["status"] = new_st
+            if p_str in self._row_by_path:
+                st_item = self.table.item(self._row_by_path[p_str], 4)
+                if st_item is not None:
+                    st_item.setIcon(status_shape_icon(new_st, size=14))
+                    st_item.setToolTip(status_tooltip(new_st))
+                    st_item.setData(Qt.ItemDataRole.UserRole, new_st)
+            if p_str in self._grid_by_path:
+                git = self._grid_by_path[p_str]
+                rel_p = e.get("rel_parent") or ""
+                sub_tip = f"  ·  {rel_p}" if rel_p else ""
+                git.setToolTip(f"{e['name']}{sub_tip}  ·  {status_tooltip(new_st)}")
+                git.setForeground(QBrush(QColor(_STATUS_COLOR.get(new_st, "#CCCCCC"))))
+
     def refresh(self) -> None:
         if not self._current_folder:
             return

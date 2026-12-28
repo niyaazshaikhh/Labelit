@@ -273,15 +273,14 @@ class _WorkspaceCard(QFrame):
         self.set_preview_pixmap(pixmap, fallback_text)
         lay.addWidget(self.thumb)
 
-        # Top-left status shape dot overlaid on preview tile (files only; never colour alone)
-        if item_type == "file":
-            st_dot = QLabel(self.thumb)
-            st_dot.setPixmap(status_shape_pixmap(status, size=12))
-            st_dot.setFixedSize(18, 18)
-            st_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            st_dot.move(3, 3)
-            st_dot.setStyleSheet("background: rgba(24,24,24,0.78); border-radius: 9px;")
-            st_dot.setToolTip(f"Status: {status_tooltip(status)}")
+        # Top-left status shape dot overlaid on preview tile (files & screenshots; never colour alone)
+        st_dot = QLabel(self.thumb)
+        st_dot.setPixmap(status_shape_pixmap(status, size=12))
+        st_dot.setFixedSize(18, 18)
+        st_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        st_dot.move(3, 3)
+        st_dot.setStyleSheet("background: rgba(24,24,24,0.78); border-radius: 9px;")
+        st_dot.setToolTip(f"Status: {status_tooltip(status)}")
 
         # Top-right compact X remove icon overlaid on preview tile
         rem_btn = QPushButton(self.thumb)
@@ -961,6 +960,7 @@ class WorkspacePane(QWidget):
                 fallback = "Image missing"
                 subtitle = "Pasted image"
                 title = rec.get("title") or "Screenshot"
+                st_key = str(rec.get("status") or "in_progress")
                 try:
                     marks_cnt = len(self.store.get_image_marks("screenshot", iid))
                 except Exception as exc:

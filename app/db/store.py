@@ -1055,9 +1055,16 @@ class DataStore:
             "width_px INTEGER NOT NULL DEFAULT 0, "
             "height_px INTEGER NOT NULL DEFAULT 0, "
             "note TEXT NOT NULL DEFAULT '', "
+            "status TEXT NOT NULL DEFAULT 'in_progress', "
             "created_at TEXT NOT NULL, "
             "updated_at TEXT NOT NULL)"
         )
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(workspace_screenshots)").fetchall()}
+        if "status" not in cols:
+            self.conn.execute(
+                "ALTER TABLE workspace_screenshots ADD COLUMN status TEXT NOT NULL DEFAULT 'in_progress'"
+            )
+            self.conn.commit()
 
     # ------------------------------------------------------------------
     # Multi-workspace CRUD (saved & temporary workspaces)
@@ -1352,6 +1359,15 @@ class DataStore:
             (target_ws, rec["id"]),
         ).fetchone()
         if existing:
+            # Re-adding must never downgrade done; promote only unlabeled -> in_progress
+            if str(rec.get("status") or "unlabeled") in ("", "unlabeled"):
+                self.conn.execute(
+                    "UPDATE files SET status = 'in_progress', updated_at = ? WHERE id = ? AND status IN ('', 'unlabeled')",
+                    (now, rec["id"]),
+                )
+                self._update_fts_for_file(rec["id"])
+                self.conn.commit()
+                rec = self.get_file_record(rec["id"]) or rec
             return {
                 "workspace_id": existing["id"],
                 "ws_id": target_ws,
@@ -1372,14 +1388,23 @@ class DataStore:
             "VALUES (?, ?, 'file', ?, ?, ?)",
             (wid, target_ws, rec["id"], max_ord + 1, now),
         )
+        # Mark unlabeled files as in_progress when added to a workspace (never downgrade done!)
+        cur_status = str(rec.get("status") or "unlabeled")
+        if cur_status in ("", "unlabeled"):
+            self.conn.execute(
+                "UPDATE files SET status = 'in_progress', updated_at = ? WHERE id = ? AND status IN ('', 'unlabeled')",
+                (now, rec["id"]),
+            )
+            self._update_fts_for_file(rec["id"])
         self._touch_workspace(target_ws)
         self.conn.commit()
+        refreshed = self.get_file_record(rec["id"]) or rec
         return {
             "workspace_id": wid,
             "ws_id": target_ws,
             "item_type": "file",
             "item_id": rec["id"],
-            "record": rec,
+            "record": refreshed,
             "already_present": False,
         }
 
@@ -1413,8 +1438,8 @@ class DataStore:
         now = utc_now_iso()
         self.conn.execute(
             "INSERT INTO workspace_screenshots("
-            "id, title, source_kind, image_relpath, sha256, width_px, height_px, note, created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "id, title, source_kind, image_relpath, sha256, width_px, height_px, note, status, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?, ?)",
             (sid, title.strip(), source_kind, rel, sha, width_px, height_px, note, now, now),
         )
         max_ord = int(
@@ -1439,6 +1464,30 @@ class DataStore:
             "item_id": sid,
             "record": rec,
         }
+
+    def mark_exported_items_done(
+        self, file_ids: list[str], screenshot_ids: list[str]
+    ) -> int:
+        """Mark successfully exported workspace files and screenshots as 'done'."""
+        now = utc_now_iso()
+        updated = 0
+        for fid in dict.fromkeys(f for f in file_ids if f):
+            cur = self.conn.execute(
+                "UPDATE files SET status = 'done', updated_at = ? WHERE id = ? AND status != 'done'",
+                (now, fid),
+            )
+            if cur.rowcount:
+                self._update_fts_for_file(fid)
+                updated += cur.rowcount
+        for sid in dict.fromkeys(s for s in screenshot_ids if s):
+            cur = self.conn.execute(
+                "UPDATE workspace_screenshots SET status = 'done', updated_at = ? WHERE id = ? AND status != 'done'",
+                (now, sid),
+            )
+            updated += cur.rowcount
+        if updated:
+            self.conn.commit()
+        return updated
 
     def get_workspace_screenshot(self, screenshot_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(

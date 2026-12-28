@@ -776,6 +776,7 @@ class MainWindow(QMainWindow):
         self.workspace.item_edit_requested.connect(self._open_image_editor)
         self.workspace.item_note_requested.connect(self._open_item_note_dialog)
         self.workspace.workspace_changed.connect(self._on_workspace_changed)
+        self.workspace.workspace_changed.connect(self.explorer.update_file_statuses)
         self.workspace.active_workspace_changed.connect(self._on_active_workspace_changed)
         self.workspace.sidebar_state_changed.connect(self._on_ws_sidebar_state_changed)
         self.workspace.status_message.connect(self._show_temp_message)
@@ -2271,6 +2272,31 @@ class MainWindow(QMainWindow):
             return
 
         res = payload
+        ver = res.verification or {}
+        # Mark ONLY successfully exported, verified, non-missing, non-failed items as Done
+        if ver.get("ok"):
+            bad_file_ids = {f.get("id") for f in (res.failed_files or []) if f.get("id")}
+            bad_file_names = {m.get("name") for m in (res.missing_files or []) if m.get("name")}
+            ok_file_ids = [
+                frec["id"]
+                for frec in (plan.get("file_recs") or [])
+                if frec.get("id")
+                and frec["id"] not in bad_file_ids
+                and frec.get("name") not in bad_file_names
+                and plan.get("resource_map", {}).get(frec["id"], {}).get("exists", True)
+            ]
+            missing_shot_names = set(res.missing_screenshots or [])
+            ok_shot_ids = [
+                sh["record"]["id"]
+                for sh in (plan.get("shot_items") or [])
+                if sh.get("exists")
+                and sh.get("record", {}).get("id")
+                and sh["record"].get("title") not in missing_shot_names
+            ]
+            if ok_file_ids or ok_shot_ids:
+                self.store.mark_exported_items_done(ok_file_ids, ok_shot_ids)
+                self.workspace.refresh()
+                self.explorer.update_file_statuses()
         self._show_temp_message(f"Saved prompt folder: {res.bundle_dir}", 8000)
 
         included_outputs = ["prompt.md"]
