@@ -83,6 +83,10 @@ _LIGHT = {
     "tooltip_bg": "#FFFFFF",
     "tooltip_fg": "#0F172A",
     "tooltip_border": "#94A3B8",
+    "scroll_track": "#F4F6F9",
+    "scroll_thumb": "#C1C1C1",
+    "scroll_thumb_hover": "#A6A6A6",
+    "scroll_thumb_active": "#8C8C8C",
 }
 
 # Exact VS Code "Dark Modern" palette
@@ -103,6 +107,10 @@ _DARK = {
     "sel_bg": "#04395E",
     "sel_text": "#FFFFFF",
     "primary": "#0078D4",
+    "scroll_track": "#181818",
+    "scroll_thumb": "#424242",
+    "scroll_thumb_hover": "#5A5A5A",
+    "scroll_thumb_active": "#6E6E6E",
     "primary_hover": "#1A86DB",
     "badge_ok_bg": "#1E2D24",
     "badge_ok_fg": "#73C991",
@@ -621,6 +629,69 @@ QRadioButton::indicator:checked {{
 }}
 QMessageBox {{
     background-color: {c["side"]};
+}}
+/* VS Code-style scrollbars everywhere: plain dark track, solid handle, no dots or arrows */
+QScrollBar:vertical {{
+    background: {c["scroll_track"]};
+    width: 11px;
+    margin: 0px;
+    border: none;
+}}
+QScrollBar::handle:vertical {{
+    background: {c["scroll_thumb"]};
+    min-height: 28px;
+    margin: 2px;
+    border-radius: 3px;
+    border: none;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {c["scroll_thumb_hover"]};
+}}
+QScrollBar::handle:vertical:pressed {{
+    background: {c["scroll_thumb_active"]};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+    width: 0px;
+    border: none;
+    background: none;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: none;
+    border: none;
+}}
+QScrollBar:horizontal {{
+    background: {c["scroll_track"]};
+    height: 11px;
+    margin: 0px;
+    border: none;
+}}
+QScrollBar::handle:horizontal {{
+    background: {c["scroll_thumb"]};
+    min-width: 28px;
+    margin: 2px;
+    border-radius: 3px;
+    border: none;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {c["scroll_thumb_hover"]};
+}}
+QScrollBar::handle:horizontal:pressed {{
+    background: {c["scroll_thumb_active"]};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0px;
+    height: 0px;
+    border: none;
+    background: none;
+}}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: none;
+    border: none;
+}}
+QAbstractScrollArea::corner {{
+    background: {c["scroll_track"]};
+    border: none;
 }}
 """
 
