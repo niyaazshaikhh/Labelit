@@ -1,0 +1,574 @@
+"""Right panel belonging to the current Workspace (title, @-note, labels, Save Prompt)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDateEdit,
+    QDoubleSpinBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.db.store import DataStore
+from app.services.thumbnails import ThumbnailService
+from app.ui.widgets import CollapsibleSection
+from app.ui.icons import lucide_icon, lucide_pixmap
+from app.ui.note_editor import RichNoteEditor
+from app.ui.tag_chips import TagChipsEditor
+from app.ui.visuals import ICON_HAS_NOTE, ICON_TEMP, ICON_WORKSPACE, pill_stylesheet, status_shape_icon
+
+
+def _field_header(icon_name: str, text: str, help_text: str = "") -> tuple[QWidget, QLabel, QLabel]:
+    """Create a compact icon + label row with no trailing colon and icon hover help."""
+    wrap = QWidget()
+    hl = QHBoxLayout(wrap)
+    hl.setContentsMargins(0, 2, 0, 0)
+    hl.setSpacing(5)
+    ico = QLabel()
+    ico.setPixmap(lucide_pixmap(icon_name, color="#8B8B8B", size=12))
+    ico.setFixedSize(14, 14)
+    ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    if help_text:
+        ico.setToolTip(help_text)
+        wrap.setToolTip(help_text)
+    hl.addWidget(ico)
+    lbl = QLabel(text)
+    lbl.setObjectName("mutedLabel")
+    lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
+    hl.addWidget(lbl)
+    hl.addStretch(1)
+    return wrap, lbl, ico
+
+
+def _make_editable_combo(placeholder: str = "") -> QComboBox:
+    combo = QComboBox()
+    combo.setEditable(True)
+    combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    if combo.lineEdit() is not None and placeholder:
+        combo.lineEdit().setPlaceholderText(placeholder)
+    return combo
+
+
+def _ensure_combo_option(combo: QComboBox, value: str) -> None:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return
+    for i in range(combo.count()):
+        if combo.itemText(i).strip().lower() == cleaned.lower():
+            return
+    combo.addItem(cleaned)
+
+
+class WorkspaceInspectorPane(QWidget):
+    """Single workspace-scoped right panel: clicking files/cards never changes it."""
+
+    workspace_saved = Signal(str, str)  # (workspace_id, hh:mm:ss)
+    save_prompt_requested = Signal()
+    reference_clicked = Signal(str)  # item_id (file or screenshot)
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        store: DataStore,
+        thumbnails: ThumbnailService,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.store = store
+        self.thumbnails = thumbnails
+        self._workspace_id: str = ""
+        self._loading = False
+        self._dirty = False
+        self._custom_widgets: dict[str, tuple[str, QWidget]] = {}
+        self._builtin_label_widgets: dict[str, QLabel] = {}
+        self._builtin_icon_widgets: dict[str, QLabel] = {}
+        self._builtin_header_widgets: dict[str, QWidget] = {}
+        self._builtin_field_widgets: dict[str, QWidget] = {}
+
+        self._autosave = QTimer(self)
+        self._autosave.setSingleShot(True)
+        self._autosave.setInterval(450)
+        self._autosave.timeout.connect(self.flush_save)
+
+        self._build_ui()
+        self.reload_field_schema(reload_current=False)
+
+    def set_store(self, store: DataStore) -> None:
+        self.store = store
+        self.note_edit.set_store(store)
+        self.reload_field_schema(reload_current=False)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(10, 8, 10, 6)
+        lay.setSpacing(5)
+
+        # Compact header row: workspace icon + title + count badge (no repeated headings)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        self.ws_kind_icon = QLabel()
+        self.ws_kind_icon.setPixmap(lucide_pixmap(ICON_WORKSPACE, color="#4FC1FF", size=15))
+        self.ws_kind_icon.setFixedSize(18, 18)
+        self.ws_kind_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ws_kind_icon.setToolTip("Current workspace")
+        title_row.addWidget(self.ws_kind_icon)
+
+        self.title_edit = QLineEdit()
+        self.title_edit.setPlaceholderText("Workspace name…")
+        self.title_edit.setToolTip("Workspace title (saved automatically)")
+        self.title_edit.textChanged.connect(self._mark_dirty)
+        title_row.addWidget(self.title_edit, 1)
+
+        self.meta_label = QLabel("0")
+        self.meta_label.setStyleSheet(pill_stylesheet("#CCCCCC", font_pt=7.5))
+        self.meta_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.meta_label.setFixedHeight(20)
+        self.meta_label.setMinimumWidth(22)
+        title_row.addWidget(self.meta_label)
+        lay.addLayout(title_row)
+
+        # Compact Note header with visual "@ link" pill
+        note_hdr = QHBoxLayout()
+        note_hdr.setSpacing(4)
+        self.note_ico = QLabel()
+        self.note_ico.setPixmap(lucide_pixmap(ICON_HAS_NOTE, color="#8B8B8B", size=12))
+        self.note_ico.setToolTip("Notes or instructions for the design agent. Type @ to link an item.")
+        note_hdr.addWidget(self.note_ico)
+        self.note_lbl = QLabel("Note")
+        self.note_lbl.setObjectName("mutedLabel")
+        self.note_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
+        note_hdr.addWidget(self.note_lbl)
+        note_hdr.addStretch(1)
+        at_pill = QLabel("@ link")
+        at_pill.setStyleSheet(pill_stylesheet("#4FC1FF", font_pt=7.0))
+        at_pill.setToolTip("Type @ to mention items in this workspace")
+        note_hdr.addWidget(at_pill)
+        lay.addLayout(note_hdr)
+
+        self.note_edit = RichNoteEditor(self.store, self.thumbnails)
+        self.note_edit.setMinimumHeight(130)
+        self.note_edit.setPlaceholderText("e.g. Keep foil margin 2 mm clear")
+        self.note_edit.note_changed.connect(self._mark_dirty)
+        self.note_edit.reference_clicked.connect(self.reference_clicked.emit)
+        lay.addWidget(self.note_edit, 1)
+
+        # Primary built-in fields (icons beside field names, no colons)
+        # Status row uses the shaped status dot directly inside the dropdown (no "Status:" header)
+        self.status_combo = QComboBox()
+        self.status_combo.setToolTip("Track where this workspace stands right now.")
+        self.status_combo.currentIndexChanged.connect(self._mark_dirty)
+        lay.addWidget(self.status_combo)
+
+        self.hdr_client, self.lbl_client, self.ico_client = _field_header(
+            "briefcase", "Client / Brand", "The customer or brand name this design belongs to."
+        )
+        self.client_edit = QLineEdit()
+        self.client_edit.setPlaceholderText("e.g. Demo Studio")
+        self.client_edit.textChanged.connect(self._mark_dirty)
+        lay.addWidget(self.hdr_client)
+        lay.addWidget(self.client_edit)
+
+        # Primary custom fields container
+        self.primary_custom_host = QVBoxLayout()
+        self.primary_custom_host.setSpacing(4)
+        lay.addLayout(self.primary_custom_host)
+
+        # Collapsible More fields section (closed by default, remembers user's choice)
+        self.more_details = CollapsibleSection("More fields (tags, step)", expanded=False)
+        md_lay = QVBoxLayout()
+        md_lay.setContentsMargins(0, 4, 0, 0)
+        md_lay.setSpacing(4)
+
+        self.hdr_product, self.lbl_product, self.ico_product = _field_header(
+            "tag", "Product", "The product or publication this design is for."
+        )
+        self.product_combo = _make_editable_combo("e.g. Notebook")
+        self.product_combo.currentTextChanged.connect(self._mark_dirty)
+
+        self.hdr_design_type, self.lbl_design_type, self.ico_design_type = _field_header(
+            "layers", "Design Type", "The type of artwork you are creating."
+        )
+        self.design_type_combo = _make_editable_combo("e.g. Cover")
+        self.design_type_combo.currentTextChanged.connect(self._mark_dirty)
+
+        self.hdr_prod_type, self.lbl_prod_type, self.ico_prod_type = _field_header(
+            "sliders-horizontal", "Production", "The printing or cutting process used in production."
+        )
+        self.prod_type_combo = _make_editable_combo("e.g. Offset")
+        self.prod_type_combo.currentTextChanged.connect(self._mark_dirty)
+
+        self.hdr_approval, self.lbl_approval, self.ico_approval = _field_header(
+            "circle-check", "Approval", "Where this design stands with the client right now."
+        )
+        self.approval_combo = _make_editable_combo("e.g. Draft")
+        self.approval_combo.currentTextChanged.connect(self._mark_dirty)
+
+        self.hdr_tags, self.lbl_tags, self.ico_tags = _field_header(
+            "hash", "Style Tags", "Short keywords to filter and find similar designs later."
+        )
+        self.tags_edit = TagChipsEditor("e.g. minimal, foil")
+        self.tags_edit.tags_changed.connect(self._mark_dirty)
+
+        for hdr_w, w in (
+            (self.hdr_product, self.product_combo),
+            (self.hdr_design_type, self.design_type_combo),
+            (self.hdr_prod_type, self.prod_type_combo),
+            (self.hdr_approval, self.approval_combo),
+            (self.hdr_tags, self.tags_edit),
+        ):
+            md_lay.addWidget(hdr_w)
+            md_lay.addWidget(w)
+
+        self.more_custom_host = QVBoxLayout()
+        self.more_custom_host.setSpacing(4)
+        md_lay.addLayout(self.more_custom_host)
+
+        md_container = QWidget()
+        md_container.setLayout(md_lay)
+        self.more_details.content_layout.addWidget(md_container)
+        lay.addWidget(self.more_details)
+
+        self.save_state_label = QLabel("")
+        self.save_state_label.setVisible(False)
+        lay.addWidget(self.save_state_label)
+
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+
+        # Single primary blue Save Prompt button pinned at bottom
+        footer = QWidget()
+        footer.setObjectName("sidePanel")
+        fl = QVBoxLayout(footer)
+        fl.setContentsMargins(10, 8, 10, 10)
+        fl.setSpacing(0)
+        self.save_prompt_btn = QPushButton("Save Prompt")
+        self.save_prompt_btn.setObjectName("primaryBtn")
+        self.save_prompt_btn.setIcon(lucide_icon("save", color="#FFFFFF", size=15))
+        self.save_prompt_btn.setMinimumHeight(34)
+        self.save_prompt_btn.setToolTip("Save this workspace as a prompt folder (Ctrl+S)")
+        self.save_prompt_btn.clicked.connect(self.save_prompt_requested.emit)
+        fl.addWidget(self.save_prompt_btn)
+        outer.addWidget(footer)
+
+        self._builtin_label_widgets = {
+            "client_brand": self.lbl_client,
+            "note": self.note_lbl,
+            "product": self.lbl_product,
+            "design_type": self.lbl_design_type,
+            "production_type": self.lbl_prod_type,
+            "approval_status": self.lbl_approval,
+            "style_tags_raw": self.lbl_tags,
+        }
+        self._builtin_icon_widgets = {
+            "client_brand": self.ico_client,
+            "note": self.note_ico,
+            "product": self.ico_product,
+            "design_type": self.ico_design_type,
+            "production_type": self.ico_prod_type,
+            "approval_status": self.ico_approval,
+            "style_tags_raw": self.ico_tags,
+        }
+        self._builtin_header_widgets = {
+            "client_brand": self.hdr_client,
+            "product": self.hdr_product,
+            "design_type": self.hdr_design_type,
+            "production_type": self.hdr_prod_type,
+            "approval_status": self.hdr_approval,
+            "style_tags_raw": self.hdr_tags,
+        }
+        self._builtin_field_widgets = {
+            "client_brand": self.client_edit,
+            "note": self.note_edit,
+            "product": self.product_combo,
+            "design_type": self.design_type_combo,
+            "production_type": self.prod_type_combo,
+            "approval_status": self.approval_combo,
+            "style_tags_raw": self.tags_edit,
+        }
+
+    def reload_field_schema(self, *, reload_current: bool = True) -> None:
+        """Rebuild dropdown choices, built-in labels/visibility, and custom fields."""
+        cur_status = str(self.status_combo.currentData() or "unlabeled")
+        self.status_combo.blockSignals(True)
+        self.status_combo.clear()
+        for row in self.store.list_choice_items("status", active_only=True):
+            self.status_combo.addItem(
+                status_shape_icon(row["item_key"], size=13),
+                row["label"],
+                row["item_key"],
+            )
+        idx = self.status_combo.findData(cur_status)
+        self.status_combo.setCurrentIndex(max(0, idx))
+        self.status_combo.blockSignals(False)
+
+        # Clear custom hosts
+        for host in (self.primary_custom_host, self.more_custom_host):
+            while host.count():
+                item = host.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+        self._custom_widgets.clear()
+
+        for fdef in self.store.list_label_fields(visible_only=False):
+            fk = fdef["field_key"]
+            vis = bool(fdef.get("visible", fdef.get("is_visible", 1)))
+            if fdef.get("is_builtin"):
+                lbl_w = self._builtin_label_widgets.get(fk)
+                ico_w = self._builtin_icon_widgets.get(fk)
+                hdr_w = self._builtin_header_widgets.get(fk)
+                fld_w = self._builtin_field_widgets.get(fk)
+                ph = str(fdef.get("placeholder") or "")
+                ht = str(fdef.get("help_text") or "")
+                if lbl_w is not None:
+                    lbl_w.setText(fdef["label"])
+                if ico_w is not None:
+                    ico_w.setToolTip(ht)
+                if hdr_w is not None:
+                    hdr_w.setToolTip(ht)
+                    hdr_w.setVisible(vis)
+                elif lbl_w is not None:
+                    lbl_w.setToolTip(ht)
+                    lbl_w.setVisible(vis)
+                if fld_w is not None:
+                    fld_w.setVisible(vis)
+                    if isinstance(fld_w, QComboBox):
+                        if fdef.get("options") is not None:
+                            prev = fld_w.currentText()
+                            fld_w.blockSignals(True)
+                            fld_w.clear()
+                            fld_w.addItem("")
+                            for opt in fdef.get("options") or []:
+                                fld_w.addItem(str(opt))
+                            fld_w.setCurrentText(prev)
+                            fld_w.blockSignals(False)
+                        if fld_w.lineEdit() is not None and ph:
+                            fld_w.lineEdit().setPlaceholderText(ph)
+                    elif hasattr(fld_w, "setPlaceholderText") and ph:
+                        fld_w.setPlaceholderText(ph)
+                continue
+            if not vis:
+                continue
+            ftype = fdef.get("field_type") or "short_text"
+            host = self.more_custom_host if fdef.get("in_more_details") or fdef.get("is_advanced") else self.primary_custom_host
+            c_ico_map = {
+                "long_text": "file-text",
+                "dropdown": "list",
+                "multi_select": "layers",
+                "number": "hash",
+                "date": "clock",
+                "tags": "tag",
+            }
+            ph = str(fdef.get("placeholder") or "")
+            ht = str(fdef.get("help_text") or "")
+            hdr_w, _lbl, _ico = _field_header(c_ico_map.get(ftype, "tag"), fdef["label"], ht)
+            host.addWidget(hdr_w)
+            if ftype == "long_text":
+                cw: QWidget = QPlainTextEdit()
+                cw.setMaximumHeight(68)
+                if ph:
+                    cw.setPlaceholderText(ph)
+                cw.textChanged.connect(self._mark_dirty)
+            elif ftype == "dropdown":
+                cw = _make_editable_combo(ph)
+                cw.addItem("")
+                for opt in fdef.get("options") or []:
+                    cw.addItem(str(opt))
+                cw.currentTextChanged.connect(self._mark_dirty)
+            elif ftype == "tags":
+                cw = TagChipsEditor(ph or "e.g. tag 1, tag 2")
+                cw.set_suggestions(self.store.list_all_tags())
+                cw.tags_changed.connect(self._mark_dirty)
+            elif ftype == "checkbox":
+                cw = QCheckBox(fdef["label"])
+                hdr_w.setVisible(False)
+                if ht:
+                    cw.setToolTip(ht)
+                cw.toggled.connect(self._mark_dirty)
+            elif ftype == "number":
+                cw = QDoubleSpinBox()
+                cw.setRange(-1_000_000, 1_000_000)
+                cw.setDecimals(2)
+                cw.valueChanged.connect(self._mark_dirty)
+            elif ftype == "date":
+                cw = QDateEdit()
+                cw.setCalendarPopup(True)
+                cw.dateChanged.connect(self._mark_dirty)
+            else:
+                cw = QLineEdit()
+                if ph:
+                    cw.setPlaceholderText(ph)
+                cw.textChanged.connect(self._mark_dirty)
+            host.addWidget(cw)
+            self._custom_widgets[fk] = (ftype, cw)
+
+        self.refresh_tag_suggestions()
+        if reload_current and self._workspace_id:
+            self.load_workspace(self._workspace_id)
+
+    def refresh_tag_suggestions(self) -> None:
+        tags = self.store.list_all_tags()
+        self.tags_edit.set_suggestions(tags)
+        for ftype, cw in self._custom_widgets.values():
+            if ftype == "tags" and isinstance(cw, TagChipsEditor):
+                cw.set_suggestions(tags)
+
+    def set_link_color(self, color_hex: str) -> None:
+        self.note_edit.set_link_color(color_hex)
+
+    def load_workspace(self, workspace_id: str) -> None:
+        """Load the active workspace into the right panel (flushes prior edits first)."""
+        if self._dirty and self._workspace_id and self._workspace_id != workspace_id:
+            self.flush_save()
+        ws = self.store.get_workspace(workspace_id)
+        if ws is None:
+            return
+        self._workspace_id = workspace_id
+        self._loading = True
+        self._dirty = False
+        try:
+            self.title_edit.setText(ws.get("name") or "")
+            count = int(ws.get("item_count") or 0)
+            is_temp = bool(ws.get("is_temp"))
+            kind_txt = "Temporary workspace" if is_temp else "Saved workspace"
+            self.ws_kind_icon.setPixmap(
+                lucide_pixmap(ICON_TEMP if is_temp else ICON_WORKSPACE, color="#CCA700" if is_temp else "#4FC1FF", size=15)
+            )
+            self.ws_kind_icon.setToolTip(kind_txt)
+            self.meta_label.setText(str(count))
+            self.meta_label.setToolTip(f"{kind_txt} · {count} item{'s' if count != 1 else ''}")
+            self.note_edit.set_workspace_id(workspace_id)
+            self.note_edit.set_canonical_note(ws.get("note") or "")
+            idx = self.status_combo.findData(ws.get("status") or "unlabeled")
+            self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self.client_edit.setText(ws.get("client_brand") or "")
+            self.product_combo.setCurrentText(ws.get("product") or "")
+            self.design_type_combo.setCurrentText(ws.get("design_type") or "")
+            self.prod_type_combo.setCurrentText(ws.get("production_type") or "")
+            self.approval_combo.setCurrentText(ws.get("approval_status") or "")
+            self.tags_edit.setText(ws.get("style_tags_raw") or "")
+            self.refresh_tag_suggestions()
+
+            cf = ws.get("custom_fields") or {}
+            for fk, (ftype, cw) in self._custom_widgets.items():
+                val = cf.get(fk)
+                if ftype == "long_text":
+                    cw.setPlainText(str(val or ""))
+                elif ftype == "dropdown":
+                    cw.setCurrentText(str(val or ""))
+                elif ftype == "checkbox":
+                    cw.setChecked(bool(val))
+                elif ftype == "number":
+                    try:
+                        cw.setValue(float(val or 0))
+                    except (TypeError, ValueError):
+                        cw.setValue(0.0)
+                elif ftype == "date":
+                    from PySide6.QtCore import QDate
+
+                    if val:
+                        qd = QDate.fromString(str(val), Qt.DateFormat.ISODate)
+                        if qd.isValid():
+                            cw.setDate(qd)
+                else:
+                    if isinstance(val, list):
+                        cw.setText(", ".join(str(x) for x in val))
+                    else:
+                        cw.setText(str(val or ""))
+            self.save_state_label.setText("Saved automatically")
+        finally:
+            self._loading = False
+
+    def _read_custom_values(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for fk, (ftype, cw) in self._custom_widgets.items():
+            if ftype == "long_text":
+                out[fk] = cw.toPlainText()
+            elif ftype == "dropdown":
+                out[fk] = cw.currentText().strip()
+            elif ftype == "checkbox":
+                out[fk] = bool(cw.isChecked())
+            elif ftype == "number":
+                out[fk] = cw.value()
+            elif ftype == "date":
+                out[fk] = cw.date().toString(Qt.DateFormat.ISODate)
+            elif ftype in ("multi_select", "tags"):
+                out[fk] = [p.strip() for p in cw.text().split(",") if p.strip()]
+            else:
+                out[fk] = cw.text()
+        return out
+
+    def _mark_dirty(self) -> None:
+        if self._loading or not self._workspace_id:
+            return
+        self._dirty = True
+        self.save_state_label.setText("Saving…")
+        self._autosave.start()
+
+    def flush_save(self) -> None:
+        self._autosave.stop()
+        if not self._dirty or not self._workspace_id:
+            return
+        prod_val = self.product_combo.currentText().strip()
+        dt_val = self.design_type_combo.currentText().strip()
+        pt_val = self.prod_type_combo.currentText().strip()
+        ap_val = self.approval_combo.currentText().strip()
+        tags_val = self.tags_edit.text().strip()
+        cf_vals = self._read_custom_values()
+        ws = self.store.save_workspace_labels(
+            self._workspace_id,
+            name=self.title_edit.text().strip() or None,
+            note=self.note_edit.get_canonical_note(),
+            status=str(self.status_combo.currentData() or "unlabeled"),
+            client_brand=self.client_edit.text().strip(),
+            product=prod_val,
+            design_type=dt_val,
+            production_type=pt_val,
+            approval_status=ap_val,
+            style_tags_raw=tags_val,
+            custom_fields=cf_vals,
+        )
+        # Remember newly typed dropdown choices immediately across restarts & panels
+        for fk, val, combo in (
+            ("product", prod_val, self.product_combo),
+            ("design_type", dt_val, self.design_type_combo),
+            ("production_type", pt_val, self.prod_type_combo),
+            ("approval_status", ap_val, self.approval_combo),
+        ):
+            if val and self.store.remember_field_option(fk, val):
+                _ensure_combo_option(combo, val)
+        for fk, (ftype, cw) in self._custom_widgets.items():
+            if ftype == "dropdown" and isinstance(cw, QComboBox):
+                cval = str(cf_vals.get(fk) or "").strip()
+                if cval and self.store.remember_field_option(fk, cval):
+                    _ensure_combo_option(cw, cval)
+        self.refresh_tag_suggestions()
+        self._dirty = False
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.save_state_label.setText(f"Saved {stamp}")
+        self.workspace_saved.emit(ws["id"], stamp)

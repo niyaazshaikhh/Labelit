@@ -1,0 +1,1566 @@
+"""Persistent, multi-workspace panel below the file list.
+
+Layout:
+- Left (resizable when expanded, NEVER fully hidden):
+  - Expanded: full `WORKSPACES` list with single `+` and `⋯` menu button below.
+  - Collapsed: narrow ~50px strip showing workspace initials (W1, T, T1/T2...),
+    active one highlighted, hover shows full name, click switches, drop adds
+    directly to that workspace, and `+` button below.
+  - Single collapse/expand button next to the active workspace title.
+  - Right-click on any workspace (expanded or collapsed) shows the same options
+    as the `⋯` menu.
+- Right (fills all remaining space): wrapping FlowLayout of item cards scrolling
+  ONLY up and down (no horizontal scrollbar, drop hint only when empty).
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QStackedWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.db.store import DataStore
+from app.services.thumbnails import ThumbnailService
+from app.ui.animations import anim_duration, animate_opacity, animate_splitter_sizes, cancel_animation
+from app.ui.icons import lucide_icon, lucide_pixmap
+from app.ui.visuals import (
+    ICON_HAS_NOTE,
+    ICON_PATH_ONLY,
+    ICON_SCREENSHOT,
+    ICON_TEMP,
+    ICON_WORKSPACE,
+    pill_stylesheet,
+    status_shape_pixmap,
+    status_tooltip,
+    step_badge_info,
+)
+from app.ui.widgets import FlowLayout
+
+LABELIT_PATHS_MIME = "application/x-labelit-paths"
+
+
+def compute_workspace_initials(workspaces: list[dict]) -> dict[str, str]:
+    """Compute short, collision-free initials for each workspace.
+
+    Examples:
+    - "Workspace 1" -> "W1"
+    - "Temp" -> "T"
+    - "Temp" + "Test" -> "T1", "T2"
+    - "Summer Highlights" -> "SH"
+    """
+    bases: list[tuple[str, str]] = []
+    for ws in workspaces:
+        ws_id = str(ws["id"])
+        tokens = re.findall(r"[A-Za-z0-9]+", str(ws.get("name") or ""))
+        if not tokens:
+            base = "W"
+        elif len(tokens) == 1:
+            base = tokens[0][0].upper()
+        elif tokens[1].isdigit():
+            base = (tokens[0][0].upper() + tokens[1])[:3]
+        else:
+            base = (tokens[0][0] + tokens[1][0]).upper()
+        bases.append((ws_id, base))
+
+    counts: dict[str, int] = {}
+    for _id, b in bases:
+        counts[b] = counts.get(b, 0) + 1
+
+    # Reserve non-colliding labels first so disambiguated ones never clash with them
+    used: set[str] = {b for b, c in counts.items() if c == 1}
+    out: dict[str, str] = {}
+    next_num: dict[str, int] = {}
+    for ws_id, b in bases:
+        if counts[b] == 1:
+            out[ws_id] = b
+        else:
+            root = b[:1] if b.isdigit() else b.rstrip("0123456789") or b
+            n = next_num.get(root, 1)
+            while f"{root}{n}" in used:
+                n += 1
+            label = f"{root}{n}"
+            used.add(label)
+            next_num[root] = n + 1
+            out[ws_id] = label
+    return out
+
+
+def clipboard_image_to_png() -> tuple[bytes, int, int] | None:
+    cb = QApplication.clipboard()
+    img: QImage = cb.image()
+    if img.isNull():
+        return None
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not img.save(buf, "PNG"):
+        return None
+    return bytes(buf.data()), img.width(), img.height()
+
+
+def extract_drop_paths(mime) -> list[Path]:
+    """Extract local file paths from either internal drag mime or Windows Explorer URLs."""
+    paths: list[Path] = []
+    seen: set[str] = set()
+    if mime.hasFormat(LABELIT_PATHS_MIME):
+        raw = bytes(mime.data(LABELIT_PATHS_MIME)).decode("utf-8", errors="ignore")
+        for line in raw.splitlines():
+            s = line.strip()
+            if s and s not in seen:
+                seen.add(s)
+                paths.append(Path(s))
+    if mime.hasUrls():
+        for url in mime.urls():
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if local and local not in seen:
+                    seen.add(local)
+                    paths.append(Path(local))
+    return paths
+
+
+def _can_accept_mime(mime) -> bool:
+    return bool(mime is not None and (mime.hasFormat(LABELIT_PATHS_MIME) or mime.hasUrls()))
+
+
+class _WsInitialsTile(QFrame):
+    """Compact initials tile shown in the collapsed workspace strip."""
+
+    clicked = Signal(str)  # ws_id
+    context_requested = Signal(str, QPoint)  # (ws_id, global_pos)
+    files_dropped = Signal(str, list)  # (ws_id, list[Path])
+
+    def __init__(
+        self,
+        *,
+        ws_id: str,
+        initials: str,
+        tooltip: str,
+        active: bool,
+        is_temp: bool,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.ws_id = ws_id
+        self._active = active
+        self._is_temp = is_temp
+        self._base_obj = (
+            "wsInitTileActive" if active else ("wsInitTileTemp" if is_temp else "wsInitTile")
+        )
+        self.setObjectName(self._base_obj)
+        self.setFixedSize(36, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAcceptDrops(True)
+        self.setToolTip(tooltip)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lbl = QLabel(initials)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lbl.setStyleSheet(
+            "font-weight: 700; font-size: 9pt; color: "
+            + ("#FFFFFF;" if active else ("#CCA700;" if is_temp else "#CCCCCC;"))
+        )
+        lay.addWidget(lbl)
+
+    def _set_drop_highlight(self, on: bool) -> None:
+        self.setObjectName("wsInitTileDrop" if on else self._base_obj)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.ws_id)
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self.context_requested.emit(self.ws_id, event.globalPos())
+        event.accept()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if _can_accept_mime(event.mimeData()):
+            self._set_drop_highlight(True)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if _can_accept_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_drop_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self._set_drop_highlight(False)
+        paths = extract_drop_paths(event.mimeData())
+        if paths:
+            self.files_dropped.emit(self.ws_id, paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
+
+
+class _WorkspaceCard(QFrame):
+    clicked = Signal(str, str, str)  # (workspace_item_row_id, item_type, item_id)
+    double_clicked = Signal(str, str, str)  # open image/screenshot editor
+    remove_clicked = Signal(str)
+    context_menu_requested = Signal(str, str, str, object)  # (row_id, item_type, item_id, global_pos)
+
+    def __init__(
+        self,
+        *,
+        workspace_id: str,
+        item_type: str,
+        item_id: str,
+        title: str,
+        subtitle: str = "",
+        pixmap: QPixmap | None,
+        fallback_text: str = "",
+        selected: bool = False,
+        note_preview: str = "",
+        status: str = "unlabeled",
+        mark_count: int = 0,
+        step_label: str = "",
+        scale: float = 1.0,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.workspace_id = workspace_id
+        self.item_type = item_type
+        self.item_id = item_id
+        s = max(0.6, min(1.8, float(scale)))
+        card_w = max(100, int(round(148 * s)))
+        card_h = max(80, int(round(108 * s)))
+        tile_w = card_w - 12
+        tile_h = max(40, int(round(62 * s)))
+        self._pix_box = QSize(max(32, tile_w - 8), max(28, tile_h - 6))
+        self.setObjectName("wsCardSelected" if selected else "wsCard")
+        self.setFixedSize(card_w, card_h)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(5, 5, 5, 4)
+        lay.setSpacing(3)
+
+        self.thumb = QLabel()
+        self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb.setFixedSize(tile_w, tile_h)
+        self.thumb.setStyleSheet("background-color: #181818; border-radius: 4px;")
+        self.set_preview_pixmap(pixmap, fallback_text)
+        lay.addWidget(self.thumb)
+
+        # Top-left status shape dot overlaid on preview tile (files only; never colour alone)
+        if item_type == "file":
+            st_dot = QLabel(self.thumb)
+            st_dot.setPixmap(status_shape_pixmap(status, size=12))
+            st_dot.setFixedSize(18, 18)
+            st_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            st_dot.move(3, 3)
+            st_dot.setStyleSheet("background: rgba(24,24,24,0.78); border-radius: 9px;")
+            st_dot.setToolTip(f"Status: {status_tooltip(status)}")
+
+        # Top-right compact X remove icon overlaid on preview tile
+        rem_btn = QPushButton(self.thumb)
+        rem_btn.setObjectName("cardRemoveBtn")
+        rem_btn.setIcon(lucide_icon("x", size=11, color="#CCCCCC"))
+        rem_btn.setFixedSize(18, 18)
+        rem_btn.move(max(22, tile_w - 21), 3)
+        rem_btn.setToolTip("Remove from workspace (undoable; original file untouched)")
+        rem_btn.clicked.connect(lambda: self.remove_clicked.emit(self.workspace_id))
+
+        name_lbl = QLabel(title)
+        name_lbl.setStyleSheet("font-weight: 600; font-size: 8.5pt;")
+        name_lbl.setMaximumHeight(15)
+        name_lbl.setToolTip(f"{title}  ·  {subtitle}" if subtitle else title)
+        lay.addWidget(name_lbl)
+
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(4)
+
+        # Compact visual badges only — zero dead space
+        kind_icon = QLabel()
+        if item_type == "file":
+            kind_icon.setPixmap(lucide_pixmap(ICON_PATH_ONLY, color="#8B8B8B", size=12))
+            kind_icon.setToolTip("Path only — original file is not copied")
+        else:
+            kind_icon.setPixmap(lucide_pixmap(ICON_SCREENSHOT, color="#4FC1FF", size=12))
+            kind_icon.setToolTip("Pasted screenshot (double-click to annotate)")
+        kind_icon.setFixedSize(14, 14)
+        kind_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bottom.addWidget(kind_icon)
+
+        step_info = step_badge_info(step_label)
+        if step_info is not None:
+            code, full_lbl, col_hex = step_info
+            sb = QLabel(code)
+            sb.setStyleSheet(pill_stylesheet(col_hex, font_pt=6.5))
+            sb.setFixedHeight(15)
+            sb.setToolTip(f"Step: {full_lbl}")
+            bottom.addWidget(sb)
+
+        if mark_count > 0:
+            mb = QLabel(f"✎ {mark_count}")
+            mb.setStyleSheet(pill_stylesheet("#0078D4", font_pt=6.5))
+            mb.setFixedHeight(15)
+            mb.setToolTip(f"{mark_count} annotation mark{'s' if mark_count != 1 else ''} (double-click to edit)")
+            bottom.addWidget(mb)
+
+        bottom.addStretch(1)
+
+        self.note_icon: QLabel | None = None
+        if note_preview:
+            self.note_icon = QLabel()
+            self.note_icon.setPixmap(lucide_pixmap(ICON_HAS_NOTE, color="#4FC1FF", size=12))
+            self.note_icon.setToolTip(f"Item note: {note_preview}")
+            self.note_icon.setFixedSize(14, 14)
+            self.note_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            bottom.addWidget(self.note_icon)
+
+        lay.addLayout(bottom)
+
+    def set_preview_pixmap(self, pixmap: QPixmap | None, fallback_text: str = "") -> None:
+        if pixmap is not None and not pixmap.isNull():
+            self.thumb.setPixmap(
+                pixmap.scaled(
+                    self._pix_box,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self.thumb.setText("")
+        else:
+            self.thumb.clear()
+            self.thumb.setText(fallback_text or "Missing")
+            self.thumb.setObjectName("mutedLabel")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.workspace_id, self.item_type, self.item_id)
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.context_menu_requested.emit(
+                self.workspace_id, self.item_type, self.item_id, event.globalPosition().toPoint()
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.workspace_id, self.item_type, self.item_id)
+        super().mouseDoubleClickEvent(event)
+
+
+class WorkspacePane(QWidget):
+    """Multi-workspace panel with collapsible initials strip and vertical-scroll card grid."""
+
+    item_selected = Signal(str, str)  # (item_type: 'file'|'screenshot', item_id)
+    item_edit_requested = Signal(str, str)  # (item_type, item_id)
+    item_note_requested = Signal(str, str)  # (item_type, item_id)
+    workspace_changed = Signal()
+    active_workspace_changed = Signal(str)  # workspace id
+    sidebar_state_changed = Signal(bool, int)  # (expanded, width)
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        store: DataStore,
+        media_dir: Path,
+        thumbnails: ThumbnailService,
+        get_selected_explorer_paths,
+        *,
+        initial_workspace_id: str = "",
+        sidebar_visible: bool = False,
+        sidebar_width: int = 215,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("workspacePanel")
+        self.setAcceptDrops(True)
+        self.store = store
+        self.media_dir = media_dir
+        self.thumbnails = thumbnails
+        self.thumbnails.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self._cards_by_path: dict[str, _WorkspaceCard] = {}
+        self._cards_by_row_id: dict[str, _WorkspaceCard] = {}
+        self._pending_fade_in_ids: set[str] = set()
+        self._thumb_scale: float = 1.0
+        self.get_selected_explorer_paths = get_selected_explorer_paths
+        self._selected_workspace_item_id: str = ""
+        self._deleted_stack: list[dict] = []
+        self._syncing_list: bool = False
+        self._saved_sidebar_width: int = max(200, int(sidebar_width or 215))
+        self._sidebar_expanded: bool = bool(sidebar_visible)
+        self._banner_full_msg: str = ""
+        self._banner_timer = QTimer(self)
+        self._banner_timer.setSingleShot(True)
+        self._banner_timer.timeout.connect(self._hide_undo_banner)
+
+        if initial_workspace_id and self.store.get_workspace(initial_workspace_id) is not None:
+            self.store.set_active_workspace(initial_workspace_id)
+        self._active_ws_id: str = self.store.get_active_workspace_id()
+
+        self._build_ui()
+        self.set_sidebar_visible(self._sidebar_expanded)
+        self._enable_drop_recursively(self)
+        self.refresh()
+
+    def _enable_drop_recursively(self, widget: QWidget) -> None:
+        # Initials tiles manage their own target-specific drop handling
+        if isinstance(widget, _WsInitialsTile):
+            return
+        widget.setAcceptDrops(True)
+        widget.installEventFilter(self)
+        for child in widget.findChildren(QWidget):
+            if isinstance(child, _WsInitialsTile):
+                continue
+            child.setAcceptDrops(True)
+            child.installEventFilter(self)
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            if _can_accept_mime(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+        elif etype == QEvent.Type.Drop:
+            if _can_accept_mime(event.mimeData()):
+                paths = extract_drop_paths(event.mimeData())
+                if paths:
+                    target_ws_id = None
+                    if obj is self.ws_list.viewport():
+                        hit = self.ws_list.itemAt(event.position().toPoint())
+                        if hit is not None:
+                            target_ws_id = str(hit.data(Qt.ItemDataRole.UserRole))
+                    self.add_files(paths, workspace_id=target_ws_id)
+                    event.acceptProposedAction()
+                    return True
+        elif etype == QEvent.Type.Resize and obj is self.cards_scroll.viewport():
+            self.cards_layout.invalidate()
+            self.cards_holder.updateGeometry()
+            self._elide_banner_text()
+        elif etype == QEvent.Type.Enter and obj is getattr(self, "undo_banner", None):
+            if self._banner_timer.isActive():
+                self._banner_timer.stop()
+        elif etype == QEvent.Type.Leave and obj is getattr(self, "undo_banner", None):
+            if self.undo_banner.isVisible():
+                self._banner_timer.start(3500)
+        return super().eventFilter(obj, event)
+
+    def set_store(self, store: DataStore) -> None:
+        self.store = store
+        self._selected_workspace_item_id = ""
+        self._deleted_stack.clear()
+        self._active_ws_id = self.store.get_active_workspace_id()
+        self._update_undo_banner()
+        self.refresh()
+
+    def thumb_scale(self) -> float:
+        return self._thumb_scale
+
+    def set_thumb_scale(self, scale: float) -> float:
+        s = max(0.6, min(1.8, round(float(scale), 2)))
+        if abs(s - self._thumb_scale) < 0.001:
+            return self._thumb_scale
+        self._thumb_scale = s
+        self.refresh()
+        return s
+
+    def active_workspace_id(self) -> str:
+        if not self.store.get_workspace(self._active_ws_id):
+            self._active_ws_id = self.store.get_active_workspace_id()
+        return self._active_ws_id
+
+    def active_workspace_name(self) -> str:
+        ws = self.store.get_workspace(self.active_workspace_id())
+        return ws["name"] if ws else "Workspace 1"
+
+    def can_undo_delete(self) -> bool:
+        return bool(self._deleted_stack)
+
+    def is_sidebar_visible(self) -> bool:
+        """Return True when expanded (list is never fully hidden; collapsed = narrow strip)."""
+        return self._sidebar_expanded
+
+    def is_sidebar_expanded(self) -> bool:
+        return self._sidebar_expanded
+
+    def get_sidebar_width(self) -> int:
+        if self._sidebar_expanded and self.ws_sidebar.width() >= 180:
+            self._saved_sidebar_width = self.ws_sidebar.width()
+        return self._saved_sidebar_width
+
+    def set_sidebar_visible(self, expanded: bool) -> None:
+        """Collapse to narrow initials strip (False) or expand to full list (True). Never hides."""
+        self._sidebar_expanded = bool(expanded)
+        self.ws_sidebar.setVisible(True)
+        total = max(self.ws_splitter.width(), 460)
+        can_anim = self.isVisible() and anim_duration(160, allow_in_reduced=False) > 0
+        if self._sidebar_expanded:
+            target_w = max(200, int(self._saved_sidebar_width or 215))
+            self.ws_sidebar.setMinimumWidth(48 if can_anim else 200)
+            self.ws_sidebar.setMaximumWidth(460)
+            self.ws_stack.setCurrentIndex(0)
+            if can_anim:
+                animate_splitter_sizes(
+                    self.ws_splitter,
+                    [target_w, max(280, total - target_w)],
+                    160,
+                    on_finished=lambda: self.ws_sidebar.setMinimumWidth(200) if self._sidebar_expanded else None,
+                )
+            else:
+                self.set_sidebar_width(target_w)
+        else:
+            if self.ws_sidebar.width() >= 180:
+                self._saved_sidebar_width = self.ws_sidebar.width()
+            self.ws_sidebar.setMinimumWidth(48)
+            already_collapsed = self.ws_sidebar.width() <= 52
+            self.ws_sidebar.setMaximumWidth(50 if (already_collapsed or not can_anim) else 460)
+            self.ws_stack.setCurrentIndex(1)
+            if can_anim and not already_collapsed:
+                animate_splitter_sizes(
+                    self.ws_splitter,
+                    [48, max(280, total - 48)],
+                    150,
+                    on_finished=lambda: self.ws_sidebar.setMaximumWidth(50) if not self._sidebar_expanded else None,
+                )
+            else:
+                self.ws_sidebar.setMaximumWidth(50)
+                self.ws_splitter.setSizes([48, max(280, total - 48)])
+        self.toggle_list_btn.setChecked(self._sidebar_expanded)
+        self.toggle_list_btn.setToolTip(
+            "Collapse workspace list to initials strip"
+            if self._sidebar_expanded
+            else "Expand workspace list"
+        )
+        self.sidebar_state_changed.emit(self._sidebar_expanded, self._saved_sidebar_width)
+
+    def set_sidebar_width(self, width: int) -> None:
+        w = max(200, int(width or 215))
+        self._saved_sidebar_width = w
+        if self._sidebar_expanded:
+            total = max(self.ws_splitter.width(), w + 380)
+            self.ws_splitter.setSizes([w, max(280, total - w)])
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.ws_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.ws_splitter.setChildrenCollapsible(False)
+        self.ws_splitter.splitterMoved.connect(self._on_splitter_moved)
+
+        # ---- Left sidebar: QStackedWidget (0 = expanded list, 1 = collapsed initials strip) ----
+        self.ws_sidebar = QWidget()
+        self.ws_sidebar.setObjectName("wsSidebar")
+        sb_root = QVBoxLayout(self.ws_sidebar)
+        sb_root.setContentsMargins(0, 0, 0, 0)
+        sb_root.setSpacing(0)
+        self.ws_stack = QStackedWidget()
+        sb_root.addWidget(self.ws_stack, 1)
+
+        # Page 0: Expanded workspace list
+        exp_page = QWidget()
+        sb_lay = QVBoxLayout(exp_page)
+        sb_lay.setContentsMargins(6, 6, 4, 6)
+        sb_lay.setSpacing(4)
+
+        sb_hdr = QHBoxLayout()
+        sb_hdr.setContentsMargins(2, 0, 2, 0)
+        sb_hdr.setSpacing(5)
+        sb_ico = QLabel()
+        sb_ico.setPixmap(lucide_pixmap(ICON_WORKSPACE, color="#8B8B8B", size=12))
+        sb_ico.setFixedSize(14, 14)
+        sb_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sb_hdr.addWidget(sb_ico)
+        sb_title = QLabel("WORKSPACES")
+        sb_title.setObjectName("sectionHdr")
+        sb_hdr.addWidget(sb_title)
+        sb_hdr.addStretch()
+        sb_lay.addLayout(sb_hdr)
+
+        self.ws_list = QListWidget()
+        self.ws_list.setObjectName("wsList")
+        self.ws_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.ws_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.ws_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ws_list.currentItemChanged.connect(self._on_ws_list_selection_changed)
+        self.ws_list.itemDoubleClicked.connect(lambda _it: self.rename_workspace_dialog())
+        self.ws_list.customContextMenuRequested.connect(self._show_ws_context_menu)
+        sb_lay.addWidget(self.ws_list, 1)
+
+        sb_actions = QHBoxLayout()
+        sb_actions.setSpacing(4)
+        self.sb_new_btn = QToolButton()
+        self.sb_new_btn.setObjectName("iconBtn")
+        self.sb_new_btn.setIcon(lucide_icon("plus", size=14))
+        self.sb_new_btn.setToolTip("New Workspace")
+        self.sb_new_btn.clicked.connect(lambda: self.create_workspace_dialog(is_temp=False))
+
+        self.sb_more_btn = QToolButton()
+        self.sb_more_btn.setObjectName("iconBtn")
+        self.sb_more_btn.setIcon(lucide_icon("ellipsis", size=14))
+        self.sb_more_btn.setToolTip("Workspace options (Temporary, Rename, Duplicate, Delete)")
+        self.sb_more_btn.clicked.connect(self._show_more_menu)
+
+        sb_actions.addWidget(self.sb_new_btn)
+        sb_actions.addWidget(self.sb_more_btn)
+        sb_actions.addStretch()
+        sb_lay.addLayout(sb_actions)
+        self.ws_stack.addWidget(exp_page)
+
+        # Page 1: Collapsed narrow initials strip (never fully hidden)
+        col_page = QWidget()
+        col_lay = QVBoxLayout(col_page)
+        col_lay.setContentsMargins(4, 6, 4, 6)
+        col_lay.setSpacing(4)
+        col_lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        self.strip_scroll = QScrollArea()
+        self.strip_scroll.setWidgetResizable(True)
+        self.strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.strip_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.strip_holder = QWidget()
+        self.strip_layout = QVBoxLayout(self.strip_holder)
+        self.strip_layout.setContentsMargins(0, 0, 0, 0)
+        self.strip_layout.setSpacing(4)
+        self.strip_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        self.strip_scroll.setWidget(self.strip_holder)
+        col_lay.addWidget(self.strip_scroll, 1)
+
+        self.strip_new_btn = QToolButton()
+        self.strip_new_btn.setObjectName("iconBtn")
+        self.strip_new_btn.setIcon(lucide_icon("plus", size=14))
+        self.strip_new_btn.setFixedSize(36, 28)
+        self.strip_new_btn.setToolTip("New Workspace")
+        self.strip_new_btn.clicked.connect(lambda: self.create_workspace_dialog(is_temp=False))
+        col_lay.addWidget(self.strip_new_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.ws_stack.addWidget(col_page)
+
+        # ---- Right side: active workspace wrapping cards (vertical scroll only) ----
+        self.ws_content = QWidget()
+        outer = QVBoxLayout(self.ws_content)
+        outer.setContentsMargins(7, 5, 7, 5)
+        outer.setSpacing(4)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        self.toggle_list_btn = QToolButton()
+        self.toggle_list_btn.setObjectName("iconBtn")
+        self.toggle_list_btn.setIcon(lucide_icon("panel-left", size=14))
+        self.toggle_list_btn.setCheckable(True)
+        self.toggle_list_btn.setChecked(self._sidebar_expanded)
+        self.toggle_list_btn.setToolTip("Expand workspace list" if not self._sidebar_expanded else "Collapse workspace list to initials strip")
+        self.toggle_list_btn.clicked.connect(self.set_sidebar_visible)
+        hdr.addWidget(self.toggle_list_btn)
+
+        self.header_label = QLabel("WORKSPACE")
+        self.header_label.setObjectName("sectionHdr")
+        hdr.addWidget(self.header_label)
+
+        self.count_pill = QLabel("0")
+        self.count_pill.setStyleSheet(pill_stylesheet("#CCCCCC", font_pt=7.0))
+        self.count_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.count_pill.setFixedHeight(18)
+        self.count_pill.setMinimumWidth(20)
+        hdr.addWidget(self.count_pill)
+
+        self.temp_badge = QLabel()
+        self.temp_badge.setPixmap(lucide_pixmap(ICON_TEMP, color="#CCA700", size=13))
+        self.temp_badge.setToolTip("Temporary workspace — saves automatically until deleted")
+        self.temp_badge.setVisible(False)
+        hdr.addWidget(self.temp_badge)
+
+        hdr.addStretch(1)
+
+        # Compact inline notification / undo toast right-aligned beside workspace header
+        self.undo_banner = QFrame()
+        self.undo_banner.setObjectName("wsUndoBanner")
+        self.undo_banner.setFixedHeight(26)
+        self.undo_banner.setVisible(False)
+        ub_lay = QHBoxLayout(self.undo_banner)
+        ub_lay.setContentsMargins(8, 2, 4, 2)
+        ub_lay.setSpacing(6)
+        self.undo_banner_label = QLabel("")
+        self.undo_banner_label.setStyleSheet("font-size: 7.5pt; color: #E6F2FB;")
+        ub_lay.addWidget(self.undo_banner_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        undo_now_btn = QPushButton("Undo")
+        undo_now_btn.setIcon(lucide_icon("undo-2", size=11))
+        undo_now_btn.setObjectName("smallSideBtn")
+        undo_now_btn.setStyleSheet(
+            "QPushButton { padding: 0px 6px; font-size: 7.5pt; min-height: 18px; max-height: 20px; }"
+        )
+        undo_now_btn.setFixedHeight(20)
+        undo_now_btn.setToolTip("Undo last action")
+        undo_now_btn.clicked.connect(self.undo_last_removal)
+        ub_lay.addWidget(undo_now_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        dismiss_btn = QToolButton()
+        dismiss_btn.setIcon(lucide_icon("x", size=11, color="#CCCCCC"))
+        dismiss_btn.setFixedSize(18, 18)
+        dismiss_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; border-radius: 3px; "
+            "min-width: 18px; min-height: 18px; max-width: 18px; max-height: 18px; padding: 0px; }"
+            "QToolButton:hover { background: rgba(255,255,255,0.14); }"
+        )
+        dismiss_btn.setToolTip("Dismiss")
+        dismiss_btn.clicked.connect(self._hide_undo_banner)
+        ub_lay.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.undo_banner.installEventFilter(self)
+        hdr.addWidget(self.undo_banner, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        outer.addLayout(hdr)
+
+        # Scroll ONLY vertically, wrap cards into rows to fill ALL remaining space
+        self.cards_scroll = QScrollArea()
+        self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.cards_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.cards_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.cards_scroll.setMinimumHeight(140)
+        self.cards_scroll.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.cards_scroll.customContextMenuRequested.connect(self._show_content_context_menu)
+
+        self.cards_holder = QWidget()
+        self.cards_holder.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.cards_holder.customContextMenuRequested.connect(self._show_content_context_menu)
+        self.cards_layout = FlowLayout(self.cards_holder, margin=1, h_spacing=6, v_spacing=6)
+        self.cards_scroll.setWidget(self.cards_holder)
+        outer.addWidget(self.cards_scroll, 1)
+
+        self.ws_splitter.addWidget(self.ws_sidebar)
+        self.ws_splitter.addWidget(self.ws_content)
+        self.ws_splitter.setCollapsible(0, False)
+        self.ws_splitter.setCollapsible(1, False)
+        self.ws_splitter.setStretchFactor(0, 0)
+        self.ws_splitter.setStretchFactor(1, 1)
+        root.addWidget(self.ws_splitter, 1)
+
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        # Never animate while the user drags a divider manually
+        cancel_animation(self.ws_splitter, "splitter")
+        if self._sidebar_expanded and self.ws_sidebar.width() >= 180:
+            self._saved_sidebar_width = self.ws_sidebar.width()
+            self.sidebar_state_changed.emit(True, self._saved_sidebar_width)
+        self.cards_layout.invalidate()
+        self.cards_holder.updateGeometry()
+
+    def _refresh_sidebar_list(self) -> None:
+        workspaces = self.store.list_workspaces()
+        active_id = self.active_workspace_id()
+        initials_map = compute_workspace_initials(workspaces)
+
+        self._syncing_list = True
+        try:
+            # Expanded list with icon + name + count pill badge (no "(N)" text)
+            self.ws_list.clear()
+            selected_row = 0
+            for idx, ws in enumerate(workspaces):
+                ws_id = str(ws["id"])
+                count = int(ws.get("item_count", 0))
+                is_temp = bool(ws.get("is_temp", 0))
+                is_active = ws_id == active_id
+                item = QListWidgetItem()
+                item.setSizeHint(QSize(0, 28))
+                item.setData(Qt.ItemDataRole.UserRole, ws_id)
+                item.setToolTip(
+                    f"{ws['name']} — {count} item{'s' if count != 1 else ''}"
+                    + (" (Temporary workspace)" if is_temp else "")
+                )
+
+                row_w = QWidget()
+                row_w.setStyleSheet("background: transparent;")
+                row_w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(6, 2, 6, 2)
+                rl.setSpacing(6)
+
+                ico_lbl = QLabel()
+                ico_col = "#CCA700" if is_temp else ("#4FC1FF" if is_active else "#8B8B8B")
+                ico_lbl.setPixmap(lucide_pixmap(ICON_TEMP if is_temp else ICON_WORKSPACE, color=ico_col, size=13))
+                ico_lbl.setFixedSize(15, 15)
+                ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                rl.addWidget(ico_lbl)
+
+                name_lbl = QLabel(ws["name"])
+                name_lbl.setStyleSheet(
+                    f"color: {'#FFFFFF' if is_active else '#CCCCCC'}; "
+                    f"font-weight: {'600' if is_active else '400'}; font-size: 8.5pt;"
+                )
+                rl.addWidget(name_lbl, 1)
+
+                pill = QLabel(str(count))
+                pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                pill.setFixedHeight(17)
+                pill.setMinimumWidth(20)
+                pill.setStyleSheet(
+                    pill_stylesheet("#4FC1FF" if is_active else "#8B8B8B", font_pt=6.8)
+                )
+                rl.addWidget(pill)
+
+                self.ws_list.addItem(item)
+                self.ws_list.setItemWidget(item, row_w)
+                if is_active:
+                    selected_row = idx
+            if self.ws_list.count() > 0:
+                self.ws_list.setCurrentRow(selected_row)
+
+            # Collapsed initials strip
+            while self.strip_layout.count():
+                ch = self.strip_layout.takeAt(0)
+                w = ch.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            for ws in workspaces:
+                ws_id = str(ws["id"])
+                count = int(ws.get("item_count", 0))
+                is_temp = bool(ws.get("is_temp", 0))
+                tip = f"{ws['name']} ({count})" + (" — Temporary" if is_temp else "")
+                tile = _WsInitialsTile(
+                    ws_id=ws_id,
+                    initials=initials_map.get(ws_id, "W"),
+                    tooltip=tip,
+                    active=(ws_id == active_id),
+                    is_temp=is_temp,
+                )
+                tile.clicked.connect(self.switch_workspace)
+                tile.context_requested.connect(self._show_ws_menu_at)
+                tile.files_dropped.connect(self._on_files_dropped_on_tile)
+                self.strip_layout.addWidget(tile)
+        finally:
+            self._syncing_list = False
+
+    def _on_files_dropped_on_tile(self, target_ws_id: str, paths: list[Path]) -> None:
+        self.add_files(paths, workspace_id=target_ws_id)
+
+    def refresh(self) -> None:
+        self._refresh_sidebar_list()
+        for old_c in self._cards_by_row_id.values():
+            try:
+                cancel_animation(old_c, "opacity")
+            except RuntimeError:
+                pass
+        self._cards_by_path.clear()
+        self._cards_by_row_id.clear()
+        fade_ids = self._pending_fade_in_ids if len(self._pending_fade_in_ids) <= 20 else set()
+        self._pending_fade_in_ids = set()
+
+        while self.cards_layout.count():
+            child = self.cards_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        ws_id = self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        ws_name = ws["name"] if ws else "Workspace 1"
+        is_temp = bool(ws.get("is_temp", 0)) if ws else False
+        items = self.store.list_workspace_items(ws_id)
+
+        self.header_label.setText(ws_name.upper())
+        self.header_label.setToolTip(f"{ws_name} — {len(items)} item{'s' if len(items) != 1 else ''}")
+        self.count_pill.setText(str(len(items)))
+        self.count_pill.setToolTip(f"{len(items)} item{'s' if len(items) != 1 else ''}")
+        self.temp_badge.setVisible(is_temp)
+
+        for item in items:
+            wid = item["workspace_id"]
+            itype = item["item_type"]
+            iid = item["item_id"]
+            rec = item["record"]
+            st_key = "unlabeled"
+            marks_cnt = 0
+            if itype == "file":
+                path = Path(rec["resolved_path"])
+                pix = self.thumbnails.cached_or_win_icon_pixmap(path, QSize(128, 56))
+                fallback = "Missing file"
+                subtitle = "Path only"
+                title = rec["name"]
+                st_key = str(rec.get("status") or "unlabeled")
+            else:
+                img_path = self.media_dir / Path(*rec["image_relpath"].split("/"))
+                pix = QPixmap(str(img_path)) if img_path.is_file() else None
+                fallback = "Image missing"
+                subtitle = "Pasted image"
+                title = rec.get("title") or "Screenshot"
+                try:
+                    marks_cnt = len(self.store.get_image_marks("screenshot", iid))
+                except Exception as exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning("Failed to count marks for screenshot %s: %s", iid, exc)
+                    marks_cnt = 0
+
+            note_raw = (rec.get("note") or "").strip()
+            note_preview = note_raw.replace("\n", " ")[:120] if note_raw else ""
+
+            card = _WorkspaceCard(
+                workspace_id=wid,
+                item_type=itype,
+                item_id=iid,
+                title=title,
+                subtitle=subtitle,
+                pixmap=pix,
+                fallback_text=fallback,
+                selected=(wid == self._selected_workspace_item_id),
+                note_preview=note_preview,
+                status=st_key,
+                mark_count=marks_cnt,
+                scale=self._thumb_scale,
+            )
+            if itype == "file":
+                self._cards_by_path[str(Path(rec["resolved_path"]))] = card
+            self._cards_by_row_id[wid] = card
+            card.clicked.connect(self._on_card_clicked)
+            card.double_clicked.connect(self._on_card_double_clicked)
+            card.remove_clicked.connect(self._on_remove_clicked)
+            card.context_menu_requested.connect(self._on_card_context_menu)
+            card.setAcceptDrops(True)
+            card.installEventFilter(self)
+            self.cards_layout.addWidget(card)
+            if wid in fade_ids and self.isVisible():
+                animate_opacity(card, 0.0, 1.0, 150)
+
+        self.drop_slot = QFrame()
+        self.drop_slot.setObjectName("dropSlot")
+        self.drop_slot.setFixedSize(148, 108)
+        dl = QVBoxLayout(self.drop_slot)
+        dl.setContentsMargins(4, 4, 4, 4)
+        dl.setSpacing(3)
+        dl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        d_ico = QLabel()
+        d_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        d_ico.setPixmap(lucide_pixmap("image-plus", color="#8B8B8B", size=20))
+        dl.addWidget(d_ico)
+        d_lbl = QLabel("Drop or paste")
+        d_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        d_lbl.setObjectName("mutedLabel")
+        self.drop_slot.setToolTip("Drag files from Explorer or press Ctrl+V to add files or screenshots")
+        dl.addWidget(d_lbl)
+        self.drop_slot.setAcceptDrops(True)
+        self.drop_slot.installEventFilter(self)
+        self.drop_slot.setVisible(len(items) == 0)
+        self.cards_layout.addWidget(self.drop_slot)
+        self.cards_layout.invalidate()
+        self.cards_holder.updateGeometry()
+
+    def _on_thumbnail_ready(self, path_str: str, _cdr_format: str, icon) -> None:
+        card = self._cards_by_path.get(path_str)
+        if card is not None:
+            try:
+                card.set_preview_pixmap(icon.pixmap(QSize(128, 56)))
+            except RuntimeError:
+                self._cards_by_path.pop(path_str, None)
+
+    def _on_ws_list_selection_changed(
+        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+    ) -> None:
+        if self._syncing_list or current is None:
+            return
+        ws_id = current.data(Qt.ItemDataRole.UserRole)
+        if ws_id and ws_id != self._active_ws_id:
+            self.switch_workspace(str(ws_id))
+
+    def switch_workspace(self, workspace_id: str) -> None:
+        ws = self.store.set_active_workspace(workspace_id)
+        self._active_ws_id = ws["id"]
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.active_workspace_changed.emit(ws["id"])
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Switched to workspace: {ws['name']}")
+
+    def create_workspace_dialog(self, *, is_temp: bool = False) -> dict | None:
+        suggested = self.store.next_workspace_name(is_temp=is_temp)
+        title = "New Temporary Workspace" if is_temp else "New Workspace"
+        prompt = "Name for this temporary workspace:" if is_temp else "Name for the new workspace:"
+        name, ok = QInputDialog.getText(self, title, prompt, text=suggested)
+        if not ok or not name.strip():
+            return None
+        ws = self.store.create_workspace(name.strip(), is_temp=is_temp, activate=True)
+        self._active_ws_id = ws["id"]
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.active_workspace_changed.emit(ws["id"])
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Created workspace: {ws['name']}")
+        return ws
+
+    def create_temporary_workspace(self) -> dict:
+        name = self.store.next_workspace_name(is_temp=True)
+        ws = self.store.create_workspace(name, is_temp=True, activate=True)
+        self._active_ws_id = ws["id"]
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.active_workspace_changed.emit(ws["id"])
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Created temporary workspace: {ws['name']}")
+        return ws
+
+    def rename_workspace_dialog(self, workspace_id: str | None = None) -> dict | None:
+        ws_id = workspace_id or self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is None:
+            return None
+        new_name, ok = QInputDialog.getText(self, "Rename Workspace", "New name:", text=ws["name"])
+        if not ok or not new_name.strip() or new_name.strip() == ws["name"]:
+            return None
+        updated = self.store.rename_workspace(ws_id, new_name.strip())
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Renamed workspace to: {updated['name']}")
+        return updated
+
+    def duplicate_workspace(self, workspace_id: str | None = None) -> dict | None:
+        ws_id = workspace_id or self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is None:
+            return None
+        dup = self.store.duplicate_workspace(ws_id, activate=True)
+        self._active_ws_id = dup["id"]
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.active_workspace_changed.emit(dup["id"])
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Duplicated workspace as: {dup['name']}")
+        return dup
+
+    def toggle_workspace_temp(self, workspace_id: str | None = None) -> None:
+        ws_id = workspace_id or self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is None:
+            return
+        new_flag = not bool(ws.get("is_temp", 0))
+        updated = self.store.set_workspace_temp(ws_id, new_flag)
+        self.refresh()
+        self.status_message.emit(
+            f"Marked '{updated['name']}' as {'temporary' if new_flag else 'saved'} workspace"
+        )
+
+    def delete_workspace_with_confirm(self, workspace_id: str | None = None) -> bool:
+        ws_id = workspace_id or self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is None:
+            return False
+        count = int(ws.get("item_count", 0))
+        reply = QMessageBox.question(
+            self,
+            "Delete Workspace",
+            f"Delete workspace '{ws['name']}' ({count} item{'s' if count != 1 else ''})?\n\n"
+            "Your real design files and saved file labels will NOT be deleted.\n"
+            "You can undo this afterwards.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+        snap = self.store.delete_workspace(ws_id)
+        # Drop any pending per-item undo entries belonging to the deleted workspace
+        self._deleted_stack = [
+            e for e in self._deleted_stack if not (e.get("kind") == "added_items" and e.get("ws_id") == ws_id)
+        ]
+        self._deleted_stack.append({"kind": "workspace", "snapshot": snap, "label": ws["name"]})
+        self._active_ws_id = self.store.get_active_workspace_id()
+        self._selected_workspace_item_id = ""
+        self._update_undo_banner()
+        self.refresh()
+        self.active_workspace_changed.emit(self._active_ws_id)
+        self.workspace_changed.emit()
+        self.status_message.emit(
+            f"Deleted workspace '{ws['name']}' — click Undo or use File > Workspace > Undo"
+        )
+        return True
+
+    def undo_delete_workspace(self) -> dict | None:
+        entry = self.undo_last_removal()
+        return entry if isinstance(entry, dict) and "name" in entry else None
+
+    def undo_last_removal(self) -> dict | bool | None:
+        if not self._deleted_stack:
+            return None
+        entry = self._deleted_stack.pop()
+        kind = entry.get("kind", "workspace")
+        if kind == "added_items":
+            removed = 0
+            for rid in entry.get("row_ids") or []:
+                if self.store.remove_workspace_item(rid) is not None:
+                    removed += 1
+            if self._selected_workspace_item_id in (entry.get("row_ids") or []):
+                self._selected_workspace_item_id = ""
+            self._update_undo_banner()
+            self.refresh()
+            self.workspace_changed.emit()
+            if removed:
+                self.status_message.emit(
+                    f"Undid adding {entry.get('label', f'{removed} file(s)')} (originals untouched)"
+                )
+            return removed > 0
+        if kind == "item":
+            ok = self.store.restore_workspace_item_snapshot(entry["snapshot"])
+            self._update_undo_banner()
+            self.refresh()
+            self.workspace_changed.emit()
+            if ok:
+                self.status_message.emit(f"Restored '{entry['label']}' to workspace")
+            return ok
+        snap = entry["snapshot"] if "snapshot" in entry else entry
+        restored = self.store.restore_workspace_snapshot(snap)
+        self._active_ws_id = self.store.get_active_workspace_id()
+        self._selected_workspace_item_id = ""
+        self._update_undo_banner()
+        self.refresh()
+        self.active_workspace_changed.emit(self._active_ws_id)
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Restored workspace: {restored['name']}")
+        return restored
+
+    def _hide_undo_banner(self) -> None:
+        self._banner_timer.stop()
+        self.undo_banner.setVisible(False)
+
+    def _elide_banner_text(self) -> None:
+        if not self._banner_full_msg:
+            return
+        # Reserve room for workspace header, count pill, Undo button, and X button
+        content_w = self.ws_content.width() if hasattr(self, "ws_content") else 640
+        reserved = (
+            self.toggle_list_btn.sizeHint().width()
+            + self.header_label.sizeHint().width()
+            + self.count_pill.sizeHint().width()
+            + (self.temp_badge.sizeHint().width() if self.temp_badge.isVisible() else 0)
+            + 135
+        )
+        max_lbl_w = max(90, min(420, content_w - reserved))
+        elided = self.undo_banner_label.fontMetrics().elidedText(
+            self._banner_full_msg, Qt.TextElideMode.ElideMiddle, max_lbl_w
+        )
+        self.undo_banner_label.setText(elided)
+        self.undo_banner_label.setToolTip(self._banner_full_msg)
+        self.undo_banner.setToolTip(self._banner_full_msg)
+
+    def _update_undo_banner(self) -> None:
+        if self._deleted_stack:
+            top = self._deleted_stack[-1]
+            kind = top.get("kind")
+            if kind == "added_items":
+                msg = f"Added {top.get('label', 'files')} to '{top.get('ws_name', 'workspace')}'."
+            elif kind == "item":
+                msg = f"Removed '{top['label']}'."
+            else:
+                name = top.get("label") or top["workspace"]["name"]
+                msg = f"Deleted workspace '{name}'."
+            self._banner_full_msg = msg
+            self._elide_banner_text()
+            self.undo_banner.setVisible(True)
+            # Enough time to notice, read the message, and linger a few seconds (6.5s–14s)
+            duration_ms = max(6500, min(14000, 4500 + len(msg) * 70))
+            self._banner_timer.start(duration_ms)
+        else:
+            self._banner_full_msg = ""
+            self._hide_undo_banner()
+
+    def _build_workspace_menu(self, ws_id: str) -> tuple[QMenu, dict]:
+        """Single menu definition shared by the `⋯` button AND right-click on any workspace."""
+        ws = self.store.get_workspace(ws_id)
+        menu = QMenu(self)
+        a_temp = menu.addAction(lucide_icon("clock", size=14), "New Temporary Workspace")
+        menu.addSeparator()
+        a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename…")
+        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), "Duplicate")
+        is_temp = bool(ws.get("is_temp", 0)) if ws else False
+        a_toggle = menu.addAction(
+            lucide_icon("layers" if is_temp else "clock", size=14),
+            "Convert to Saved Workspace" if is_temp else "Mark as Temporary",
+        )
+        menu.addSeparator()
+        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete…")
+        a_undo = None
+        if self._deleted_stack:
+            top = self._deleted_stack[-1]
+            lbl = top.get("label") or top.get("workspace", {}).get("name", "item")
+            prefix = "Undo Remove" if top.get("kind") == "item" else "Undo Delete"
+            menu.addSeparator()
+            a_undo = menu.addAction(lucide_icon("undo-2", size=14), f"{prefix} '{lbl}'")
+        return menu, {
+            "temp": a_temp,
+            "rename": a_ren,
+            "duplicate": a_dup,
+            "toggle": a_toggle,
+            "delete": a_del,
+            "undo": a_undo,
+        }
+
+    def _show_ws_menu_at(self, ws_id: str, global_pos: QPoint) -> None:
+        menu, acts = self._build_workspace_menu(ws_id)
+        chosen = menu.exec(global_pos)
+        if chosen is acts["temp"]:
+            self.create_temporary_workspace()
+        elif chosen is acts["rename"]:
+            self.rename_workspace_dialog(ws_id)
+        elif chosen is acts["duplicate"]:
+            self.duplicate_workspace(ws_id)
+        elif chosen is acts["toggle"]:
+            self.toggle_workspace_temp(ws_id)
+        elif chosen is acts["delete"]:
+            self.delete_workspace_with_confirm(ws_id)
+        elif acts["undo"] is not None and chosen is acts["undo"]:
+            self.undo_last_removal()
+
+    def _show_more_menu(self) -> None:
+        pos = self.sb_more_btn.mapToGlobal(QPoint(0, self.sb_more_btn.height()))
+        self._show_ws_menu_at(self.active_workspace_id(), pos)
+
+    def _show_ws_context_menu(self, pos: QPoint) -> None:
+        item = self.ws_list.itemAt(pos)
+        ws_id = str(item.data(Qt.ItemDataRole.UserRole)) if item else self.active_workspace_id()
+        self._show_ws_menu_at(ws_id, self.ws_list.mapToGlobal(pos))
+
+    def _show_content_context_menu(self, pos: QPoint) -> None:
+        sender = self.sender()
+        widget = sender if isinstance(sender, QWidget) else self.cards_scroll
+        menu = QMenu(self)
+        paste_label = "Paste (Ctrl+V)"
+        cb_mime = QApplication.clipboard().mimeData()
+        if cb_mime is not None:
+            cb_paths = [p for p in extract_drop_paths(cb_mime) if p.is_file()]
+            if cb_paths:
+                n = len(cb_paths)
+                paste_label = f"Paste {n} File{'s' if n != 1 else ''} (Ctrl+V)"
+            elif not QApplication.clipboard().image().isNull():
+                paste_label = "Paste Screenshot (Ctrl+V)"
+        a_paste = menu.addAction(lucide_icon("clipboard-paste", size=14), paste_label)
+        a_add_sel = menu.addAction(lucide_icon("plus", size=14), "Add Selected Files")
+        a_add_sel.setEnabled(bool(self.get_selected_explorer_paths()))
+        menu.addSeparator()
+        a_clear = menu.addAction(lucide_icon("trash", size=14), "Clear Workspace…")
+        a_clear.setEnabled(bool(self.store.list_workspace_items(self.active_workspace_id())))
+        a_undo = None
+        if self._deleted_stack:
+            top = self._deleted_stack[-1]
+            kind = top.get("kind")
+            lbl = top.get("label") or top.get("workspace", {}).get("name", "item")
+            if kind == "added_items":
+                undo_txt = f"Undo Add {lbl}"
+            elif kind == "item":
+                undo_txt = f"Undo Remove '{lbl}'"
+            else:
+                undo_txt = f"Undo Delete '{lbl}'"
+            menu.addSeparator()
+            a_undo = menu.addAction(lucide_icon("undo-2", size=14), undo_txt)
+        chosen = menu.exec(widget.mapToGlobal(pos))
+        if chosen is a_paste:
+            self.paste_from_clipboard()
+        elif chosen is a_add_sel:
+            self.add_current_selection()
+        elif chosen is a_clear:
+            self.clear_with_confirm()
+        elif a_undo is not None and chosen is a_undo:
+            self.undo_last_removal()
+
+    def _on_card_clicked(self, workspace_id: str, item_type: str, item_id: str) -> None:
+        self._selected_workspace_item_id = workspace_id
+        self.refresh()
+        self.item_selected.emit(item_type, item_id)
+
+    def _on_card_double_clicked(self, workspace_id: str, item_type: str, item_id: str) -> None:
+        self._selected_workspace_item_id = workspace_id
+        self.item_edit_requested.emit(item_type, item_id)
+
+    def _on_card_context_menu(self, row_id: str, item_type: str, item_id: str, global_pos) -> None:
+        from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw, open_in_default_app
+
+        menu = QMenu(self)
+        a_note = menu.addAction(lucide_icon("file-text", size=14), "Edit Item Note & Labels…")
+        a_edit = None
+        a_open = None
+        a_copy = None
+        if item_type == "screenshot":
+            a_edit = menu.addAction(lucide_icon("pencil", size=14), "Annotate Screenshot")
+        else:
+            rec = self.store.get_file_record(item_id)
+            if rec:
+                fp = Path(rec["resolved_path"])
+                if fp.suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
+                    a_edit = menu.addAction(lucide_icon("pencil", size=14), "Annotate Image")
+                a_open = menu.addAction(
+                    lucide_icon("external-link", size=14),
+                    "Open in CorelDRAW" if fp.suffix.lower() == ".cdr" else "Open in Default App",
+                )
+                a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy File")
+        menu.addSeparator()
+        a_remove = menu.addAction(lucide_icon("x", size=14), "Remove from Workspace")
+
+        chosen = menu.exec(global_pos)
+        if chosen is a_note:
+            self.item_note_requested.emit(item_type, item_id)
+        elif a_edit is not None and chosen is a_edit:
+            self.item_edit_requested.emit(item_type, item_id)
+        elif a_copy is not None and chosen is a_copy:
+            self.copy_item_to_clipboard(item_type, item_id)
+        elif a_open is not None and chosen is a_open:
+            rec = self.store.get_file_record(item_id)
+            if rec:
+                fp = Path(rec["resolved_path"])
+                _ok, msg = open_in_coreldraw(fp) if fp.suffix.lower() == ".cdr" else open_in_default_app(fp)
+                self.status_message.emit(msg)
+        elif chosen is a_remove:
+            self._on_remove_clicked(row_id)
+
+    def _on_remove_clicked(self, workspace_id: str) -> None:
+        name = "item"
+        items_now = self.store.list_workspace_items(self.active_workspace_id())
+        for it in items_now:
+            if it["workspace_id"] == workspace_id:
+                name = it["name"]
+                break
+        snap = self.store.remove_workspace_item(workspace_id)
+        if snap is not None:
+            self._deleted_stack.append({"kind": "item", "snapshot": snap, "label": name})
+        if self._selected_workspace_item_id == workspace_id:
+            self._selected_workspace_item_id = ""
+        self._update_undo_banner()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Removed '{name}' — click Undo to restore (original file untouched)")
+        # Quick non-blocking fade-out before reflow (DB & undo stack are already updated!)
+        card = self._cards_by_row_id.get(workspace_id)
+        if (
+            card is not None
+            and self.isVisible()
+            and len(items_now) <= 24
+            and anim_duration(110) > 0
+        ):
+            animate_opacity(card, 1.0, 0.0, 110, clear_effect_on_finish=False, on_finished=self.refresh)
+        else:
+            self.refresh()
+
+    def selected_file_path(self) -> Path | None:
+        if not self._selected_workspace_item_id:
+            return None
+        for it in self.store.list_workspace_items(self.active_workspace_id()):
+            if it["workspace_id"] == self._selected_workspace_item_id and it["item_type"] == "file":
+                rec = it.get("record") or {}
+                rp = rec.get("resolved_path") or ""
+                if rp:
+                    return Path(rp)
+        return None
+
+    def copy_item_to_clipboard(self, item_type: str, item_id: str, *, is_cut: bool = False) -> bool:
+        if item_type != "file":
+            return False
+        rec = self.store.get_file_record(item_id)
+        if not rec:
+            return False
+        fp = Path(rec["resolved_path"])
+        mime = QMimeData()
+        mime.setData("application/x-labelit-paths", str(fp).encode("utf-8"))
+        mime.setUrls([QUrl.fromLocalFile(str(fp))])
+        QApplication.clipboard().setMimeData(mime)
+        if is_cut:
+            self.status_message.emit(f"Cut treated as copy — '{fp.name}' path on clipboard (original untouched)")
+        else:
+            self.status_message.emit(f"Copied '{fp.name}' path to clipboard")
+        return True
+
+    def copy_selected_file_to_clipboard(self, *, is_cut: bool = False) -> bool:
+        if not self._selected_workspace_item_id:
+            return False
+        for it in self.store.list_workspace_items(self.active_workspace_id()):
+            if it["workspace_id"] == self._selected_workspace_item_id and it["item_type"] == "file":
+                return self.copy_item_to_clipboard("file", it["item_id"], is_cut=is_cut)
+        return False
+
+    def add_files(
+        self,
+        paths: list[Path],
+        *,
+        workspace_id: str | None = None,
+        record_undo: bool = True,
+    ) -> int:
+        ws_id = workspace_id or self.active_workspace_id()
+        target_ws = self.store.get_workspace(ws_id)
+        target_name = target_ws["name"] if target_ws else self.active_workspace_name()
+        added_rows: list[dict] = []
+        skipped_names: list[str] = []
+        seen_batch: set[str] = set()
+        for p in paths:
+            if not p.is_file():
+                continue
+            key = str(p).rstrip("\\/").lower()
+            if key in seen_batch:
+                skipped_names.append(p.name)
+                continue
+            seen_batch.add(key)
+            entry = self.store.add_workspace_file(p, workspace_id=ws_id)
+            if entry.get("already_present"):
+                skipped_names.append(p.name)
+            else:
+                added_rows.append(entry)
+
+        added = len(added_rows)
+        skipped = len(skipped_names)
+        if added:
+            if record_undo:
+                label = (
+                    f"'{added_rows[0]['record']['name']}'"
+                    if added == 1
+                    else f"{added} files"
+                )
+                self._deleted_stack.append(
+                    {
+                        "kind": "added_items",
+                        "ws_id": ws_id,
+                        "ws_name": target_name,
+                        "row_ids": [r["workspace_id"] for r in added_rows],
+                        "label": label,
+                    }
+                )
+                self._update_undo_banner()
+            if ws_id == self.active_workspace_id():
+                self._selected_workspace_item_id = added_rows[-1]["workspace_id"]
+                if added <= 20:
+                    self._pending_fade_in_ids = {r["workspace_id"] for r in added_rows}
+            self.refresh()
+            self.workspace_changed.emit()
+            if skipped:
+                self.status_message.emit(
+                    f"Added {added} file{'s' if added != 1 else ''} to '{target_name}' — "
+                    f"{skipped} already in workspace"
+                )
+            else:
+                self.status_message.emit(
+                    f"Added {added} file{'s' if added != 1 else ''} to '{target_name}' (paths only)"
+                )
+        elif skipped == 1:
+            self.status_message.emit(f"'{skipped_names[0]}' is already in '{target_name}'")
+        elif skipped > 1:
+            self.status_message.emit(f"All {skipped} files are already in '{target_name}'")
+        return added
+
+    def add_current_selection(self) -> None:
+        paths = self.get_selected_explorer_paths()
+        if not paths:
+            self.status_message.emit("Select one or more files in the list above first.")
+            return
+        self.add_files(paths)
+
+    def paste_from_clipboard(self) -> bool:
+        """Paste file paths (internal or Windows Explorer copy/cut) or a screenshot into the workspace.
+
+        Ignores any Windows cut/move drop effect so original files are never moved, copied, or altered.
+        """
+        cb = QApplication.clipboard()
+        mime = cb.mimeData()
+        if mime is not None:
+            raw_paths = extract_drop_paths(mime)
+            if raw_paths:
+                file_paths = [p for p in raw_paths if p.is_file()]
+                if not file_paths:
+                    self.status_message.emit(
+                        "Only files can be pasted into a workspace (folders skipped)."
+                    )
+                    return False
+                self.add_files(file_paths)
+                return True
+        if not cb.image().isNull():
+            return self.paste_screenshot_from_clipboard()
+        self.status_message.emit(
+            "Nothing to paste. Copy files (Ctrl+C) or take a screenshot (Win+Shift+S) first."
+        )
+        return False
+
+    def paste_screenshot_from_clipboard(self) -> bool:
+        data = clipboard_image_to_png()
+        if data is None:
+            self.status_message.emit("No image found on clipboard. Press Win+Shift+S first, then Ctrl+V.")
+            return False
+        png_bytes, w, h = data
+        ws_id = self.active_workspace_id()
+        entry = self.store.add_workspace_screenshot(
+            self.media_dir,
+            png_bytes,
+            width_px=w,
+            height_px=h,
+            source_kind="clipboard",
+            workspace_id=ws_id,
+        )
+        self._selected_workspace_item_id = entry["workspace_id"]
+        self._pending_fade_in_ids = {entry["workspace_id"]}
+        self.refresh()
+        self.workspace_changed.emit()
+        self.item_selected.emit("screenshot", entry["item_id"])
+        self.status_message.emit(
+            f"Pasted {entry['record']['title']} into '{self.active_workspace_name()}'"
+        )
+        return True
+
+    def clear_with_confirm(self) -> bool:
+        ws_id = self.active_workspace_id()
+        ws_name = self.active_workspace_name()
+        items = self.store.list_workspace_items(ws_id)
+        if not items:
+            self.status_message.emit(f"Workspace '{ws_name}' is already empty.")
+            return False
+        reply = QMessageBox.question(
+            self,
+            "Clear Workspace",
+            f"Remove all {len(items)} item(s) from '{ws_name}'?\n\n"
+            "Your real design files and saved labels will NOT be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+        self.store.clear_workspace(ws_id)
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Cleared workspace '{ws_name}'")
+        return True
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if _can_accept_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if _can_accept_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        paths = extract_drop_paths(event.mimeData())
+        if paths:
+            self.add_files(paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)

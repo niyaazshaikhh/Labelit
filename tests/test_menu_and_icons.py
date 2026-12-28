@@ -1,0 +1,109 @@
+"""Tests for the standard Windows menu bar, dynamic enable/disable, and no bottom More/Settings."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QPushButton, QToolBar
+
+from app.config import AppConfig, ensure_data_layout
+from app.db.store import DataStore
+from app.ui.main_window import MainWindow
+
+
+def test_standard_menu_bar_and_no_toolbar_or_bottom_more_settings(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    lib = tmp_path / "LIB"
+    lib.mkdir()
+    sample = lib / "cover.cdr"
+    sample.write_bytes(b"synthetic")
+
+    data_paths = ensure_data_layout(tmp_path / "appdata")
+    cfg = AppConfig(
+        library_root=str(lib),
+        auto_backup_on_close=False,
+        last_folder=str(lib),
+        first_run_guide_shown=True,
+    )
+    store = DataStore(data_paths["db_path"], lib)
+    win = MainWindow(cfg, data_paths, store)
+    win.show()
+    app.processEvents()
+
+    # No button toolbar anywhere
+    assert win.findChildren(QToolBar) == []
+
+    # Exact 7 standard menus (excluding the icon-only Home layout action at index 0)
+    titles = [a.text().replace("&", "") for a in win.menuBar().actions() if a.menu() is not None]
+    assert titles == ["File", "Edit", "View", "Go", "Annotate", "Tools", "Help"]
+
+    # More and Settings buttons removed from left panel; Save Prompt button stays!
+    btn_texts = [b.text() for b in win.findChildren(QPushButton)]
+    assert not any(t.startswith("More") for t in btn_texts)
+    assert "Settings" not in btn_texts
+    assert sum(1 for t in btn_texts if "Save Prompt" in t) == 1
+
+    # Dynamic enable/disable: Annotate tools disabled when NOT editing; context-aware zoom stays enabled
+    win._update_file_menu_state()
+    win._update_view_menu_state()
+    win._update_annotate_menu_state()
+    assert not win.act_save_prompt.isEnabled()  # Workspace is empty
+    assert win.act_zoom_in.isEnabled()
+    assert not win.annotate_tool_actions["arrow"].isEnabled()
+    assert not win.act_clear_crop.isEnabled()
+
+    # Check File menu Save Prompt enables once an item is in Workspace
+    store.add_workspace_file(sample)
+    win._update_file_menu_state()
+    assert win.act_save_prompt.isEnabled()
+
+    # Check panel toggle actions hide/show cleanly
+    win.act_toggle_folders.setChecked(False)
+    assert win.left_panel.isHidden()
+    win.act_toggle_folders.setChecked(True)
+    assert not win.left_panel.isHidden()
+
+    win.close()
+    app.processEvents()
+
+
+def test_bundled_lucide_icons_load_offline_and_license_present() -> None:
+    from app.ui.icons import ICONS_DIR, lucide_icon, lucide_pixmap
+
+    app = QApplication.instance() or QApplication([])
+    assert (ICONS_DIR / "LICENSE").is_file()
+    license_text = (ICONS_DIR / "LICENSE").read_text(encoding="utf-8")
+    assert "ISC" in license_text
+
+    required = [
+        "folder", "house", "layers", "file-image", "file-text", "file-code",
+        "circle", "clock", "circle-check", "save", "clipboard-paste", "trash",
+        "list", "layout-grid", "arrow-left", "arrow-right", "arrow-up", "refresh-cw",
+        "mouse-pointer-2", "hand", "square", "pentagon", "minus", "move-up-right",
+        "pen-tool", "highlighter", "hash", "type", "droplets", "crop", "palette",
+    ]
+    for name in required:
+        icon = lucide_icon(name, color="#CCCCCC", size=16)
+        assert not icon.isNull(), f"Missing/invalid Lucide icon: {name}"
+    assert not lucide_pixmap("inbox", color="#8B8B8B", size=24).isNull()
+    app.processEvents()
+
+
+def test_app_icon_assets_and_window_icon_load() -> None:
+    from PIL import Image
+
+    from app.ui.icons import APP_ICON_ICO, APP_ICON_SVG, app_window_icon
+
+    app = QApplication.instance() or QApplication([])
+    assert APP_ICON_SVG.is_file()
+    assert APP_ICON_ICO.is_file()
+    with Image.open(APP_ICON_ICO) as im:
+        sizes = im.info.get("sizes") or set()
+        assert (16, 16) in sizes and (32, 32) in sizes and (256, 256) in sizes
+    ic = app_window_icon()
+    assert not ic.isNull()
+    assert not ic.pixmap(32, 32).isNull()
+    app.processEvents()

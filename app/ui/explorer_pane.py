@@ -1,0 +1,972 @@
+"""File explorer pane: drive/folder tree, breadcrumbs, search, sort, list & grid views."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QDir, QMimeData, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor, QDrag, QIcon
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFileSystemModel,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTreeView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.db.store import DataStore
+from app.services.filesystem import format_size
+from app.services.thumbnails import ThumbnailService
+from app.services.win_icons import is_hidden_or_system
+from app.ui.icons import lucide_icon, status_icon_name_and_color
+from app.ui.visuals import status_shape_icon, status_tooltip
+
+_STATUS_LABEL = {
+    "unlabeled": "Unlabeled",
+    "in_progress": "In Progress",
+    "done": "Done",
+}
+_STATUS_COLOR = {
+    "unlabeled": "#8B8B8B",
+    "in_progress": "#CCA700",
+    "done": "#73C991",
+}
+_STATUS_BG = {
+    "unlabeled": "#00000000",
+    "in_progress": "#2A2414",
+    "done": "#18281E",
+}
+
+
+class _NumericItem(QTableWidgetItem):
+    """Table item that sorts by a stored numeric key."""
+
+    def __init__(self, text: str, sort_key: float | int):
+        super().__init__(text)
+        self._sort_key = sort_key
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumericItem):
+            return self._sort_key < other._sort_key
+        return super().__lt__(other)
+
+
+def _norm_folder(path: str | Path) -> str:
+    """Normalize a folder path consistently across Windows drive letters & Qt slashes."""
+    return os.path.normpath(str(path))
+
+
+def _norm_key(path: str | Path) -> str:
+    """Case-normalized key suitable for comparing paths on Windows."""
+    return os.path.normcase(_norm_folder(path))
+
+
+def _scan_path(folder: Path) -> str:
+    """Return a path suitable for os.scandir on Windows, supporting >260 char deep paths."""
+    s = _norm_folder(folder)
+    if os.name == "nt" and len(s) >= 240 and not s.startswith("\\\\?\\"):
+        if s.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + s[2:]
+        return "\\\\?\\" + s
+    return s
+
+
+def _strip_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _safe_format_mtime(mtime: float) -> str:
+    try:
+        return datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+class _DraggableTable(QTableWidget):
+    """QTableWidget supporting reliable real-mouse drags into Workspace."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._drag_start_pos = None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._drag_start_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+            >= 8
+        ):
+            self._drag_start_pos = None
+            self.startDrag(Qt.DropAction.CopyAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def startDrag(self, supportedActions) -> None:  # noqa: N802
+        paths: list[str] = []
+        seen: set[int] = set()
+        for item in self.selectedItems():
+            r = item.row()
+            if r in seen:
+                continue
+            seen.add(r)
+            first = self.item(r, 0)
+            if first:
+                p = Path(first.data(Qt.ItemDataRole.UserRole))
+                if p.is_file():
+                    paths.append(str(p))
+        if not paths:
+            return
+        mime = QMimeData()
+        mime.setData("application/x-labelit-paths", "\n".join(paths).encode("utf-8"))
+        mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+
+
+class _DraggableList(QListWidget):
+    """QListWidget supporting reliable real-mouse drags into Workspace (even in Static mode)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._drag_start_pos = None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._drag_start_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+            >= 8
+        ):
+            self._drag_start_pos = None
+            self.startDrag(Qt.DropAction.CopyAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def startDrag(self, supportedActions) -> None:  # noqa: N802
+        paths = [
+            str(Path(item.data(Qt.ItemDataRole.UserRole)))
+            for item in self.selectedItems()
+            if Path(item.data(Qt.ItemDataRole.UserRole)).is_file()
+        ]
+        if not paths:
+            return
+        mime = QMimeData()
+        mime.setData("application/x-labelit-paths", "\n".join(paths).encode("utf-8"))
+        mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+
+
+class ExplorerPane(QWidget):
+    """Windows-Explorer-style folder browser supporting list and thumbnail views."""
+
+    selection_changed = Signal(list)  # list[Path]
+    folder_changed = Signal(str)
+    file_activated = Signal(str)  # double-click
+    add_to_job_requested = Signal(list)  # list[Path]
+    link_files_requested = Signal(list)  # list[Path]
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        store: DataStore,
+        thumbnails: ThumbnailService,
+        initial_folder: str,
+        view_mode: str = "list",
+        detach_folder_tree: bool = False,
+        show_hidden_items: bool = False,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.store = store
+        self.thumbnails = thumbnails
+        self.thumbnails.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self.thumbnails.win_icons.path_icon_ready.connect(self._on_folder_icon_ready)
+        self._detach_folder_tree = detach_folder_tree
+        self._show_hidden_items = bool(show_hidden_items)
+
+        self._history: list[str] = []
+        self._history_idx: int = -1
+        self._current_folder: str = ""
+        self._entries: list[dict] = []  # current folder entries
+        self._row_by_path: dict[str, int] = {}
+        self._grid_by_path: dict[str, QListWidgetItem] = {}
+        self._view_mode = view_mode if view_mode in ("list", "grid") else "list"
+        self._thumb_scale: float = 1.0
+        self._syncing_tree: bool = False
+        self._pending_tree_path: str = ""
+        self._last_error: str = ""
+
+        self._build_ui()
+        self.navigate_to(initial_folder)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(3)
+
+        # Navigation & breadcrumb bar
+        nav_bar = QHBoxLayout()
+        nav_bar.setContentsMargins(3, 2, 3, 1)
+        nav_bar.setSpacing(3)
+
+        # Breadcrumb / editable address bar container
+        # Back/Forward/Up/Refresh stay on keyboard shortcuts, mouse side buttons, and Go/View menus.
+        self.addr_stack = QStackedWidget()
+        self.crumb_widget = QWidget()
+        self.crumb_widget.setObjectName("crumbBar")
+        crumb_outer = QHBoxLayout(self.crumb_widget)
+        crumb_outer.setContentsMargins(4, 1, 2, 1)
+        crumb_outer.setSpacing(1)
+
+        self.crumb_buttons_layout = QHBoxLayout()
+        self.crumb_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self.crumb_buttons_layout.setSpacing(0)
+        crumb_outer.addLayout(self.crumb_buttons_layout)
+        crumb_outer.addStretch(1)
+
+        self.edit_addr_btn = QPushButton()
+        self.edit_addr_btn.setIcon(lucide_icon("pencil", size=13))
+        self.edit_addr_btn.setObjectName("crumbBtn")
+        self.edit_addr_btn.setToolTip("Type or paste a folder path (Ctrl+L)")
+        self.edit_addr_btn.setFixedSize(24, 24)
+        self.edit_addr_btn.clicked.connect(self._show_path_editor)
+        crumb_outer.addWidget(self.edit_addr_btn)
+
+        self.path_edit = QLineEdit()
+        self.path_edit.setPlaceholderText("Enter folder path and press Enter...")
+        self.path_edit.returnPressed.connect(self._commit_path_edit)
+
+        self.addr_stack.addWidget(self.crumb_widget)
+        self.addr_stack.addWidget(self.path_edit)
+        nav_bar.addWidget(self.addr_stack, 1)
+
+        # Search + Sort + View toggle
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Filter...")
+        self.search_edit.setToolTip("Filter files in current folder")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setFixedWidth(120)
+        self.search_edit.textChanged.connect(self._apply_filter_and_sort)
+        nav_bar.addWidget(self.search_edit)
+
+        self.sort_combo = QComboBox()
+        self.sort_combo.setVisible(False)
+        self.sort_combo.addItem("Name ↑", ("name", False))
+        self.sort_combo.addItem("Name ↓", ("name", True))
+        self.sort_combo.addItem("Modified ↓", ("mtime", True))
+        self.sort_combo.addItem("Modified ↑", ("mtime", False))
+        self.sort_combo.addItem("Size ↓", ("size", True))
+        self.sort_combo.addItem("Type ↑", ("ext", False))
+        self.sort_combo.addItem("Status ↑", ("status", False))
+        self.sort_combo.currentIndexChanged.connect(self._apply_filter_and_sort)
+        self.sort_combo.currentIndexChanged.connect(self._update_sort_btn_tooltip)
+
+        self.sort_btn = QPushButton()
+        self.sort_btn.setObjectName("iconBtn")
+        self.sort_btn.setIcon(lucide_icon("arrow-up-down", size=14))
+        self.sort_btn.setFixedSize(26, 26)
+        self.sort_btn.clicked.connect(self._show_sort_menu)
+        nav_bar.addWidget(self.sort_btn)
+        self._update_sort_btn_tooltip()
+
+        self.list_view_btn = QPushButton()
+        self.list_view_btn.setObjectName("iconBtn")
+        self.list_view_btn.setIcon(lucide_icon("list", size=14))
+        self.list_view_btn.setToolTip("List view")
+        self.list_view_btn.setFixedSize(26, 26)
+        self.list_view_btn.setCheckable(True)
+        self.list_view_btn.clicked.connect(lambda: self.set_view_mode("list"))
+        self.grid_view_btn = QPushButton()
+        self.grid_view_btn.setObjectName("iconBtn")
+        self.grid_view_btn.setIcon(lucide_icon("layout-grid", size=14))
+        self.grid_view_btn.setToolTip("Thumbnails view")
+        self.grid_view_btn.setFixedSize(26, 26)
+        self.grid_view_btn.setCheckable(True)
+        self.grid_view_btn.clicked.connect(lambda: self.set_view_mode("grid"))
+        nav_bar.addWidget(self.list_view_btn)
+        nav_bar.addWidget(self.grid_view_btn)
+
+        outer.addLayout(nav_bar)
+
+        # Splitter: Left folder tree + Right list/grid stack
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.dir_model = QFileSystemModel(self)
+        self._apply_dir_model_filter()
+        self.dir_model.setRootPath("")
+        self.dir_model.directoryLoaded.connect(self._on_dir_model_loaded)
+
+        self.folder_tree = QTreeView()
+        self.folder_tree.setModel(self.dir_model)
+        self.folder_tree.setHeaderHidden(True)
+        for col in (1, 2, 3):
+            self.folder_tree.setColumnHidden(col, True)
+        self.folder_tree.setMinimumWidth(190)
+        self.folder_tree.clicked.connect(self._on_tree_clicked)
+        self.folder_tree.activated.connect(self._on_tree_clicked)
+        if not self._detach_folder_tree:
+            splitter.addWidget(self.folder_tree)
+
+        self.view_stack = QStackedWidget()
+
+        # List view (table) — draggable into Workspace
+        self.table = _DraggableTable(0, 5)
+        self.table.setDragEnabled(True)
+        self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.table.setHorizontalHeaderLabels(["Name", "Type", "Size", "Modified", ""])
+        status_hdr = self.table.horizontalHeaderItem(4)
+        if status_hdr is not None:
+            status_hdr.setIcon(lucide_icon("circle-check", size=13, color="#8B8B8B"))
+            status_hdr.setToolTip("Status: ○ Unlabeled · ◐ In Progress · ✓ Done")
+            status_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setIconSize(QSize(24, 24))
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(25)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(3, 118)
+        self.table.setColumnWidth(4, 38)
+        self.table.itemSelectionChanged.connect(self._on_list_selection_changed)
+        self.table.itemDoubleClicked.connect(self._on_list_double_clicked)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_list_context_menu)
+        self.view_stack.addWidget(self.table)
+
+        # Thumbnail grid view — draggable into Workspace
+        self.grid = _DraggableList()
+        self.grid.setDragEnabled(True)
+        self.grid.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.grid.setViewMode(QListWidget.ViewMode.IconMode)
+        self.grid.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.grid.setMovement(QListWidget.Movement.Static)
+        self.grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.grid.setIconSize(QSize(120, 120))
+        self.grid.setGridSize(QSize(152, 168))
+        self.grid.setWordWrap(True)
+        self.grid.setSpacing(6)
+        self.grid.itemSelectionChanged.connect(self._on_grid_selection_changed)
+        self.grid.itemDoubleClicked.connect(self._on_grid_double_clicked)
+        self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.grid.customContextMenuRequested.connect(self._show_grid_context_menu)
+        self.view_stack.addWidget(self.grid)
+
+        self.empty_label = QLabel(
+            "This folder is empty — or clear the filter box above to see all files."
+        )
+        self.empty_label.setObjectName("mutedLabel")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setVisible(False)
+        self.view_stack.addWidget(self.empty_label)
+
+        if self._detach_folder_tree:
+            outer.addWidget(self.view_stack, 1)
+        else:
+            splitter.addWidget(self.view_stack)
+            splitter.setStretchFactor(0, 1)
+            splitter.setStretchFactor(1, 3)
+            splitter.setSizes([230, 680])
+            outer.addWidget(splitter, 1)
+
+        self.set_view_mode(self._view_mode)
+
+    @property
+    def current_folder(self) -> str:
+        return self._current_folder
+
+    @property
+    def view_mode(self) -> str:
+        return self._view_mode
+
+    def _apply_dir_model_filter(self) -> None:
+        base = QDir.Filter.AllDirs | QDir.Filter.NoDotAndDotDot | QDir.Filter.Drives
+        if self._show_hidden_items:
+            base |= QDir.Filter.Hidden | QDir.Filter.System
+        self.dir_model.setFilter(base)
+
+    def show_hidden_items(self) -> bool:
+        return self._show_hidden_items
+
+    def set_show_hidden_items(self, show: bool) -> None:
+        self._show_hidden_items = bool(show)
+        self._apply_dir_model_filter()
+        self.refresh()
+
+    def thumb_scale(self) -> float:
+        return self._thumb_scale
+
+    def set_thumb_scale(self, scale: float) -> float:
+        """Resize thumbnails/rows in-place without rescanning the folder."""
+        s = max(0.6, min(2.0, round(float(scale), 2)))
+        self._thumb_scale = s
+        grid_icon = max(64, int(round(120 * s)))
+        grid_w = max(88, int(round(152 * s)))
+        grid_h = max(106, int(round(168 * s)))
+        self.grid.setIconSize(QSize(grid_icon, grid_icon))
+        self.grid.setGridSize(QSize(grid_w, grid_h))
+        list_icon = max(16, int(round(24 * min(1.8, s))))
+        row_h = max(20, int(round(25 * min(1.8, s))))
+        self.table.setIconSize(QSize(list_icon, list_icon))
+        self.table.verticalHeader().setDefaultSectionSize(row_h)
+        self.grid.doItemsLayout()
+        self.table.viewport().update()
+        return s
+
+    def set_view_mode(self, mode: str) -> None:
+        self._view_mode = "grid" if mode == "grid" else "list"
+        self.list_view_btn.setChecked(self._view_mode == "list")
+        self.grid_view_btn.setChecked(self._view_mode == "grid")
+        self.view_stack.setCurrentIndex(1 if self._view_mode == "grid" else 0)
+        self._populate_views()
+
+    def navigate_to(self, folder: str | Path, *, push_history: bool = True) -> None:
+        raw_target = Path(_strip_extended_prefix(str(folder)))
+        if not raw_target.is_dir():
+            # Fall back to nearest existing parent or home cleanly
+            candidate = raw_target
+            while not candidate.is_dir() and candidate.parent != candidate:
+                candidate = candidate.parent
+            raw_target = candidate if candidate.is_dir() else Path.home()
+
+        resolved = _norm_folder(raw_target)
+        if _norm_key(resolved) == _norm_key(self._current_folder) and self._current_folder and push_history:
+            self._sync_tree_to(resolved)
+            return
+
+        self._current_folder = resolved
+        if push_history:
+            self._history = self._history[: self._history_idx + 1]
+            self._history.append(resolved)
+            self._history_idx = len(self._history) - 1
+
+        # Clear any stale filter from the previous folder so files are never hidden unexpectedly
+        if self.search_edit.text():
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+
+        self._update_nav_buttons()
+        self._rebuild_breadcrumbs(resolved)
+        self.addr_stack.setCurrentIndex(0)
+        # Refresh file list FIRST so it never lags behind the address bar even on slow SMB drives
+        self.refresh()
+        self._sync_tree_to(resolved)
+        self.selection_changed.emit([])
+        self.folder_changed.emit(resolved)
+
+    def _sync_tree_to(self, path_str: str) -> None:
+        """Expand ancestors and highlight `path_str` in the left folder tree.
+
+        Handles lazy QFileSystemModel loading on Windows mapped network drives.
+        """
+        target_norm = _norm_folder(path_str)
+        self._pending_tree_path = target_norm
+        p = Path(target_norm)
+        ancestors: list[Path] = []
+        cur = p
+        while True:
+            ancestors.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        ancestors.reverse()
+
+        self._syncing_tree = True
+        try:
+            all_loaded = True
+            for anc in ancestors:
+                anc_str = _norm_folder(anc)
+                idx = self.dir_model.index(anc_str)
+                if not idx.isValid():
+                    all_loaded = False
+                    break
+                if self.dir_model.canFetchMore(idx):
+                    self.dir_model.fetchMore(idx)
+                if anc != p:
+                    self.folder_tree.expand(idx)
+            target_idx = self.dir_model.index(target_norm)
+            if target_idx.isValid():
+                self.folder_tree.setCurrentIndex(target_idx)
+                self.folder_tree.scrollTo(target_idx)
+                if all_loaded:
+                    self._pending_tree_path = ""
+        finally:
+            self._syncing_tree = False
+
+    def _on_dir_model_loaded(self, loaded_path: str) -> None:
+        if not self._pending_tree_path:
+            return
+        loaded_key = _norm_key(loaded_path)
+        pending_key = _norm_key(self._pending_tree_path)
+        if pending_key == loaded_key or pending_key.startswith(loaded_key.rstrip("\\/") + os.sep):
+            self._sync_tree_to(self._pending_tree_path)
+
+    def go_back(self) -> None:
+        if self._history_idx > 0:
+            self._history_idx -= 1
+            self.navigate_to(self._history[self._history_idx], push_history=False)
+
+    def go_forward(self) -> None:
+        if self._history_idx + 1 < len(self._history):
+            self._history_idx += 1
+            self.navigate_to(self._history[self._history_idx], push_history=False)
+
+    def go_up(self) -> None:
+        if not self._current_folder:
+            return
+        parent = Path(self._current_folder).parent
+        if str(parent) != self._current_folder and parent.is_dir():
+            self.navigate_to(parent)
+
+    def _update_nav_buttons(self) -> None:
+        # Navigation buttons live in the Go/View menus now; kept as hook for callers.
+        return
+
+    def _rebuild_breadcrumbs(self, path_str: str) -> None:
+        while self.crumb_buttons_layout.count():
+            item = self.crumb_buttons_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        p = Path(path_str)
+        parts = list(p.parts)
+        accum = Path(parts[0]) if parts else p
+        for idx, part in enumerate(parts):
+            if idx > 0:
+                accum = accum / part
+                sep = QLabel("›")
+                sep.setStyleSheet("color: #8B8B8B; padding: 0 1px; border: none;")
+                self.crumb_buttons_layout.addWidget(sep)
+            btn_text = part.rstrip("\\/") or part
+            btn = QPushButton(btn_text)
+            btn.setObjectName("crumbBtn")
+            btn.setStyleSheet("padding: 1px 3px; font-size: 8.5pt;")
+            target = _norm_folder(accum)
+            btn.setToolTip(target)
+            btn.clicked.connect(lambda checked=False, t=target: self.navigate_to(t))
+            self.crumb_buttons_layout.addWidget(btn)
+
+    def _show_path_editor(self) -> None:
+        self.path_edit.setText(self._current_folder)
+        self.addr_stack.setCurrentIndex(1)
+        self.path_edit.setFocus()
+        self.path_edit.selectAll()
+
+    def _commit_path_edit(self) -> None:
+        raw = self.path_edit.text().strip().strip('"')
+        if raw and Path(raw).is_dir():
+            self.navigate_to(raw)
+        else:
+            self.addr_stack.setCurrentIndex(0)
+
+    def _on_tree_clicked(self, index) -> None:
+        if self._syncing_tree:
+            return
+        path = self.dir_model.filePath(index)
+        if path and Path(path).is_dir():
+            self.navigate_to(path)
+
+    def refresh(self) -> None:
+        if not self._current_folder:
+            return
+        self.thumbnails.clear_pending()
+        folder = Path(self._current_folder)
+        raw_entries: list[dict] = []
+        file_paths: list[Path] = []
+        self._last_error = ""
+        try:
+            with os.scandir(_scan_path(folder)) as it:
+                for entry in it:
+                    entry_clean = _strip_extended_prefix(entry.path)
+                    p = Path(entry_clean)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        st = entry.stat(follow_symlinks=False)
+                        if not self._show_hidden_items and is_hidden_or_system(entry.name, st):
+                            continue
+                        size_val = 0 if is_dir else st.st_size
+                        mtime_val = st.st_mtime
+                    except OSError:
+                        if not self._show_hidden_items and is_hidden_or_system(entry.name, None):
+                            continue
+                        # Retry once via Path/stat without hiding valid files on SMB quirks
+                        try:
+                            is_dir = p.is_dir()
+                            size_val = 0
+                            mtime_val = 0.0
+                        except OSError:
+                            continue
+                    if not is_dir:
+                        file_paths.append(p)
+                    raw_entries.append(
+                        {
+                            "path": p,
+                            "name": entry.name,
+                            "is_dir": is_dir,
+                            "ext": "" if is_dir else p.suffix.lower(),
+                            "size": size_val,
+                            "mtime": mtime_val,
+                            "status": "" if is_dir else "unlabeled",
+                        }
+                    )
+        except OSError as exc:
+            self._last_error = str(exc)
+            raw_entries = []
+
+        try:
+            statuses = self.store.get_statuses_for_paths(file_paths)
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("Failed to load file statuses: %s", exc)
+            statuses = {}
+        for item in raw_entries:
+            if not item["is_dir"]:
+                item["status"] = statuses.get(str(item["path"]), "unlabeled")
+
+        self._entries = raw_entries
+        self._apply_filter_and_sort()
+
+    def _filtered_sorted_entries(self) -> list[dict]:
+        query = self.search_edit.text().strip().lower()
+        items = [e for e in self._entries if not query or query in e["name"].lower()]
+        sort_key, reverse = self.sort_combo.currentData() or ("name", False)
+
+        def key_fn(e: dict):
+            if sort_key == "size":
+                return (e["size"], e["name"].lower())
+            if sort_key == "mtime":
+                return (e["mtime"], e["name"].lower())
+            if sort_key == "ext":
+                return (e["ext"], e["name"].lower())
+            if sort_key == "status":
+                return (e["status"], e["name"].lower())
+            return e["name"].lower()
+
+        dirs = sorted([e for e in items if e["is_dir"]], key=lambda e: e["name"].lower())
+        files = sorted([e for e in items if not e["is_dir"]], key=key_fn, reverse=reverse)
+        return dirs + files
+
+    def _apply_filter_and_sort(self) -> None:
+        self._populate_views()
+
+    def _populate_views(self) -> None:
+        entries = self._filtered_sorted_entries()
+        self._row_by_path.clear()
+        self._grid_by_path.clear()
+
+        self.empty_label.setVisible(len(entries) == 0)
+        if len(entries) == 0:
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            self.table.setRowCount(0)
+            self.table.blockSignals(False)
+            self.grid.blockSignals(True)
+            self.grid.clearSelection()
+            self.grid.clear()
+            self.grid.blockSignals(False)
+            if self._last_error:
+                self.empty_label.setText(f"Could not read this folder:\n{self._last_error}")
+            elif self.search_edit.text().strip():
+                self.empty_label.setText(
+                    f"No files match '{self.search_edit.text().strip()}'. Clear the filter box to see everything."
+                )
+            else:
+                self.empty_label.setText("This folder is empty. Choose another folder on the left.")
+            self.view_stack.setCurrentIndex(2)
+            return
+        self.view_stack.setCurrentIndex(1 if self._view_mode == "grid" else 0)
+        if self._view_mode == "list":
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            self.table.setRowCount(0)
+            self.table.setRowCount(len(entries))
+            for row_idx, e in enumerate(entries):
+                p: Path = e["path"]
+                p_str = str(p)
+                self._row_by_path[p_str] = row_idx
+
+                name_item = QTableWidgetItem(e["name"])
+                name_item.setData(Qt.ItemDataRole.UserRole, p_str)
+                if e["is_dir"]:
+                    name_item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=20))
+                else:
+                    name_item.setIcon(self.thumbnails.win_icons.file_type_icon(e["ext"], size=20))
+                self.table.setItem(row_idx, 0, name_item)
+
+                type_text = "Folder" if e["is_dir"] else (e["ext"].lstrip(".").upper() or "FILE")
+                self.table.setItem(row_idx, 1, QTableWidgetItem(type_text))
+
+                size_text = "" if e["is_dir"] else format_size(e["size"])
+                self.table.setItem(row_idx, 2, _NumericItem(size_text, e["size"]))
+
+                dt = _safe_format_mtime(e["mtime"]) if e["mtime"] else ""
+                self.table.setItem(row_idx, 3, _NumericItem(dt, e["mtime"]))
+
+                status_item = QTableWidgetItem("")
+                status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if not e["is_dir"]:
+                    st_key = e["status"] or "unlabeled"
+                    status_item.setIcon(status_shape_icon(st_key, size=14))
+                    status_item.setToolTip(status_tooltip(st_key))
+                    status_item.setData(Qt.ItemDataRole.UserRole, st_key)
+                self.table.setItem(row_idx, 4, status_item)
+            self.table.blockSignals(False)
+        else:
+            self.grid.blockSignals(True)
+            self.grid.clearSelection()
+            self.grid.clear()
+            for e in entries:
+                p = e["path"]
+                p_str = str(p)
+                st_key = e["status"] or "unlabeled"
+                item = QListWidgetItem(e["name"])
+                item.setData(Qt.ItemDataRole.UserRole, p_str)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+                if not e["is_dir"]:
+                    item.setToolTip(f"{e['name']}  ·  {status_tooltip(st_key)}")
+                if e["is_dir"]:
+                    item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=120))
+                else:
+                    item.setIcon(self.thumbnails.icon_for(p, size=120))
+                    item.setForeground(QBrush(QColor(_STATUS_COLOR.get(e["status"], "#CCCCCC"))))
+                self.grid.addItem(item)
+                self._grid_by_path[p_str] = item
+            self.grid.blockSignals(False)
+
+    def _on_folder_icon_ready(self, path_str: str, icon: QIcon) -> None:
+        if path_str in self._row_by_path:
+            item = self.table.item(self._row_by_path[path_str], 0)
+            if item is not None:
+                item.setIcon(icon)
+        if path_str in self._grid_by_path:
+            self._grid_by_path[path_str].setIcon(icon)
+
+    def _on_thumbnail_ready(self, path_str: str, cdr_format: str, icon: QIcon) -> None:
+        if cdr_format:
+            try:
+                rec = self.store.get_file_by_path(path_str)
+                if rec and rec.get("cdr_format") != cdr_format:
+                    self.store.set_cdr_format(rec["id"], cdr_format)
+            except Exception:
+                # Ignore late background thumbnail signal arriving after DB close
+                pass
+        if path_str in self._grid_by_path:
+            self._grid_by_path[path_str].setIcon(icon)
+
+    def _on_list_selection_changed(self) -> None:
+        paths: list[Path] = []
+        seen: set[int] = set()
+        for item in self.table.selectedItems():
+            r = item.row()
+            if r in seen:
+                continue
+            seen.add(r)
+            first = self.table.item(r, 0)
+            if first:
+                p = Path(first.data(Qt.ItemDataRole.UserRole))
+                if p.is_file():
+                    paths.append(p)
+        self.selection_changed.emit(paths)
+
+    def _on_grid_selection_changed(self) -> None:
+        paths: list[Path] = []
+        for item in self.grid.selectedItems():
+            p = Path(item.data(Qt.ItemDataRole.UserRole))
+            if p.is_file():
+                paths.append(p)
+        self.selection_changed.emit(paths)
+
+    def _on_list_double_clicked(self, item: QTableWidgetItem) -> None:
+        first = self.table.item(item.row(), 0)
+        if not first:
+            return
+        p = Path(first.data(Qt.ItemDataRole.UserRole))
+        if p.is_dir():
+            self.navigate_to(p)
+        elif p.is_file():
+            self.file_activated.emit(str(p))
+
+    def _on_grid_double_clicked(self, item: QListWidgetItem) -> None:
+        p = Path(item.data(Qt.ItemDataRole.UserRole))
+        if p.is_dir():
+            self.navigate_to(p)
+        elif p.is_file():
+            self.file_activated.emit(str(p))
+
+    def update_file_status_badge(self, file_path: str, status: str) -> None:
+        for e in self._entries:
+            if str(e["path"]) == file_path:
+                e["status"] = status
+                break
+        if file_path in self._row_by_path:
+            item = self.table.item(self._row_by_path[file_path], 4)
+            if item is not None:
+                st_key = status or "unlabeled"
+                item.setText("")
+                item.setIcon(status_shape_icon(st_key, size=14))
+                item.setToolTip(status_tooltip(st_key))
+                item.setData(Qt.ItemDataRole.UserRole, st_key)
+                item.setData(Qt.ItemDataRole.BackgroundRole, None)
+        if file_path in self._grid_by_path:
+            gitem = self._grid_by_path[file_path]
+            name = Path(file_path).name
+            st_key = status or "unlabeled"
+            gitem.setText(name)
+            gitem.setToolTip(f"{name}  ·  {status_tooltip(st_key)}")
+            gitem.setForeground(QBrush(QColor(_STATUS_COLOR.get(st_key, "#CCCCCC"))))
+
+    def visible_count(self) -> int:
+        return self.table.rowCount() if self._view_mode == "list" else self.grid.count()
+
+    def selected_file_paths(self) -> list[Path]:
+        if self._view_mode == "list":
+            paths: list[Path] = []
+            seen: set[int] = set()
+            for item in self.table.selectedItems():
+                r = item.row()
+                if r in seen:
+                    continue
+                seen.add(r)
+                first = self.table.item(r, 0)
+                if first:
+                    p = Path(first.data(Qt.ItemDataRole.UserRole))
+                    if p.is_file():
+                        paths.append(p)
+            return paths
+        return [
+            Path(item.data(Qt.ItemDataRole.UserRole))
+            for item in self.grid.selectedItems()
+            if Path(item.data(Qt.ItemDataRole.UserRole)).is_file()
+        ]
+
+    def _show_list_context_menu(self, pos) -> None:
+        self._show_context_menu(self.table.viewport().mapToGlobal(pos))
+
+    def _show_grid_context_menu(self, pos) -> None:
+        self._show_context_menu(self.grid.viewport().mapToGlobal(pos))
+
+    def copy_selected_to_clipboard(self, *, is_cut: bool = False) -> int:
+        """Put selected file paths on the system clipboard as paths + file URLs (never moves files)."""
+        paths = [p for p in self.selected_file_paths() if p.is_file()]
+        if not paths:
+            self.status_message.emit("Select one or more files first.")
+            return 0
+        mime = QMimeData()
+        mime.setData("application/x-labelit-paths", "\n".join(str(p) for p in paths).encode("utf-8"))
+        mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+        QApplication.clipboard().setMimeData(mime)
+        n = len(paths)
+        if is_cut:
+            self.status_message.emit(
+                f"Cut treated as copy — {n} file path{'s' if n != 1 else ''} on clipboard (originals untouched)"
+            )
+        else:
+            self.status_message.emit(f"Copied {n} file path{'s' if n != 1 else ''} to clipboard")
+        return n
+
+    def _show_context_menu(self, global_pos) -> None:
+        paths = self.selected_file_paths()
+        if not paths:
+            return
+        menu = QMenu(self)
+        act_copy = menu.addAction(lucide_icon("copy", size=14), "Copy (Ctrl+C)")
+        act_copy.triggered.connect(lambda: self.copy_selected_to_clipboard(is_cut=False))
+        act_cut = menu.addAction(lucide_icon("scissors", size=14), "Cut (Ctrl+X)")
+        act_cut.triggered.connect(lambda: self.copy_selected_to_clipboard(is_cut=True))
+        menu.addSeparator()
+        act_job = menu.addAction(f"Add {len(paths)} file(s) to Job / Group…")
+        act_job.triggered.connect(lambda: self.add_to_job_requested.emit(paths))
+        if len(paths) >= 2:
+            act_link = menu.addAction(f"Link {len(paths)} selected files together…")
+            act_link.triggered.connect(lambda: self.link_files_requested.emit(paths))
+        menu.addSeparator()
+        if len(paths) == 1:
+            act_open = menu.addAction("Open")
+            act_open.triggered.connect(lambda: self.file_activated.emit(str(paths[0])))
+        menu.exec(global_pos)
+
+    def _update_sort_btn_tooltip(self) -> None:
+        cur_label = self.sort_combo.currentText() or "Name ↑"
+        self.sort_btn.setToolTip(f"Sort files (currently: {cur_label})")
+
+    def _show_sort_menu(self) -> None:
+        menu = QMenu(self)
+        cur_idx = self.sort_combo.currentIndex()
+        for idx in range(self.sort_combo.count()):
+            label = self.sort_combo.itemText(idx)
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(idx == cur_idx)
+            act.triggered.connect(lambda _c=False, i=idx: self.sort_combo.setCurrentIndex(i))
+        menu.exec(self.sort_btn.mapToGlobal(self.sort_btn.rect().bottomLeft()))
+
+    def select_file_path(self, file_path: Path) -> None:
+        """Navigate to file_path's folder (if needed) and select it in the active view."""
+        if not file_path.exists():
+            return
+        self.navigate_to(file_path.parent)
+        target_key = _norm_key(file_path)
+        if self._view_mode == "list":
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            for r in range(self.table.rowCount()):
+                item = self.table.item(r, 0)
+                if item and _norm_key(item.data(Qt.ItemDataRole.UserRole)) == target_key:
+                    self.table.selectRow(r)
+                    self.table.scrollToItem(item)
+                    break
+            self.table.blockSignals(False)
+        else:
+            self.grid.blockSignals(True)
+            self.grid.clearSelection()
+            for i in range(self.grid.count()):
+                item = self.grid.item(i)
+                if item and _norm_key(item.data(Qt.ItemDataRole.UserRole)) == target_key:
+                    item.setSelected(True)
+                    self.grid.scrollToItem(item)
+                    break
+            self.grid.blockSignals(False)

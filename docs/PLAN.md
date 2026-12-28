@@ -1,0 +1,207 @@
+# Labelit — Build Plan
+
+> Personal, fully offline Windows desktop app for labeling, linking, and annotating design files (`.cdr` and supporting formats) and exporting structured training data bundles.
+
+## Standing Rules
+
+### Git
+- Commit on `main` after each working feature or fix, once tests pass, with a clear message. Do not wait for the whole phase.
+- Tag each approved phase (for example `phase-1`, `phase-2`).
+- Never commit client files, the database, backups, or other personal data.
+- Do not push to any remote without asking the owner first.
+
+### UI / UX
+- **Default theme: VS Code Dark Modern**
+  - Main / workspace background: `#1F1F1F`
+  - Side panels & chrome: `#181818`
+  - Borders & splitters: `#2B2B2B`
+  - Text: `#CCCCCC` (headings `#FFFFFF`, muted `#8B8B8B`)
+  - Blue accent `#0078D4` **only** for the main action (`Save Prompt`) and focus borders
+  - Selected rows/items: `#04395E`
+  - Light and Follow system stay available in Settings / View menu.
+- **Simple main screen with persistent resizable Workspace:**
+  - Left: **Folders** (+ Library Home, clear `← Back` / `→ Forward` navigation)
+  - Middle top: **Files** (one `List` / `Thumbnails` toggle, filter, address bar)
+  - Middle bottom (separated by a resizable horizontal splitter): **Workspace**
+    - Drag & drop files from inside the app OR from Windows Explorer (paths only — never copies design files)
+    - Paste screenshots with `Ctrl+V` (each screenshot gets its own note; leaves room for drawing/annotation tools in Phase 3)
+    - Click any file or screenshot in the Workspace to label it on the right
+    - Typing `@` in a note lists **Workspace items first**
+    - Remove an item without deleting the real file
+    - Persisted in SQLite so the Workspace stays saved across restarts
+  - **Right panel belongs to the current Workspace (updated 2026-12-28):** Shows **one** workspace title, **one** workspace note (with `@` mentions of items in this workspace), and **one** set of label fields (customizable via `Edit > Edit Label Panel…`), plus the single blue `Save Prompt` button. Clicking a file or screenshot does **not** change the right panel; only switching workspace does.
+  - **Per-item notes stay separate and optional:** Right-click any Workspace card → **Edit Item Note & Labels…** to edit that file or screenshot's own note/labels without deleting or merging existing item notes or screenshot marks. Cards that have a note show a small note icon.
+  - **Save Prompt order:** Writes the **Workspace note & labels first**, then each item (jobs, files, screenshots) with its own note and marks.
+  - Top bar: **one** `Save Prompt` button (no duplicate button), `← Back to Files`, `More` menu (`Jobs`, `Links`, `Search`, `Tags`, `Command List Ctrl+K`, `Guide`, `Element Types`, `Settings & Backups`)
+- **Save Prompt folder export (updated 2026-12-28):** Clicking `Save Prompt` (button, `File > Save Prompt…`, or `Ctrl+S`) opens one dialog with a name, a save location with **Browse…** (defaults to `output/`, remembers the last used location across restarts), and two choices:
+  1. **Save with References:** saves a new non-overwriting folder `<save_dir>/<date>_<name>/` containing `prompt.md` with original file paths + `images/` for clean and marked screenshots. No design files are copied.
+  2. **Save with Resources:** also copies every file the prompt uses (Workspace files, `@`-referenced files, and annotated image sources) into `resources/`. `prompt.md` points **only** to those relative copies (`resources/...`, `images/...`) with **no original paths**, so the whole folder can be moved anywhere. Shows total size first, copies with progress + **Cancel**, keeps duplicate filenames separate (`name.cdr`, `name_2.cdr`), verifies every copy (size + SHA-256), and reports any missing files.
+  - Both modes never modify originals, never overwrite earlier output, and saved output must **never** be committed to Git wherever it is saved.
+  - Only non-empty user-entered fields are included, grouped by job/file/step.
+- **Back & Forward navigation:**
+  - **Mouse side buttons** (`BackButton` / `ForwardButton`) and **`Alt + Left` / `Alt + Right`**: fully reliable across the app.
+  - **Two-finger trackpad swipe:** Best-effort heuristic only (Windows Precision Touchpads report horizontal swipes to Qt as standard `QWheelEvent` scroll events, not distinct gesture events). Disabled whenever focused in a text box, drawing on a screenshot, or over a horizontally scrollable area; kept optional in Settings so it never hijacks sideways scrolling.
+- A beginner should be able to use the app without help, while an advanced user still has every powerful tool.
+- Provide tooltips with keyboard shortcuts, a searchable command list (`Ctrl+K`), a short first-run guide, undo, and helpful messages on empty screens.
+- Use plain words, and remember layout (splitter/window sizes) and view settings.
+- **Compact icon-first UI (standing rule added 2026-12-28):**
+  - Save space everywhere: use clear bundled Lucide icons for buttons, and tighten padding, gaps, and large help texts.
+  - On Workspace cards, replace `"Remove"` text with a small `x` icon button, and allow **undoing** any item removal (inline Undo banner + menu action).
+  - Every icon shows its **name and keyboard shortcut** when hovered for about **1 second** (`~1000 ms` wake-up delay), **including greyed-out (disabled) icons**.
+  - **Keep clear text** on `Save Prompt`, menu items, and confirmation buttons (`Yes`/`No`, `Done`, `Move Label Here`, etc.) so important actions stay unambiguous.
+  - **App icon:** present 3 original options (folded ribbon or bookmark; bold, simple, colourful, readable at small sizes, inspired by the polish of ChatGPT/Claude/CorelDRAW without copying shapes/logos) before applying one to the title bar, Windows taskbar (with explicit AppUserModelID so Python's icon never shows), and desktop shortcut.
+- **Let icons and visuals talk first (standing rule added 2026-12-28 — applies to every screen):**
+  1. Where an icon, thumbnail, colour, or shape says it clearly, use that instead of words (status as a coloured shaped dot, production step as a compact badge, `"path only"`, `"pasted image"`, `"has note"`, `"linked"`, and mark counts as small icons).
+  2. Remove repeated headings, long hints, and extra text. Empty areas show a clean icon/picture plus a few words.
+  3. Keep short plain text for `Save Prompt`, menus, delete confirmations, warnings, and field names/values where an icon could be misread.
+  4. Every icon has a tooltip with its name and shortcut (including disabled icons). **Never rely on colour alone** — always pair colour with a distinct shape or icon plus tooltip.
+  5. Use **one consistent icon per meaning** across the entire app (centralized icon map / legend).
+- **VS Code & CorelDRAW 2022 familiarity (standing rule added 2026-12-28):**
+  - App-wide, follow VS Code conventions: `Ctrl+Shift+P` Command Palette, `Ctrl+P` Quick Open (files & workspaces), `Ctrl+B` toggle left panel, `Ctrl+,` Settings, and a slim status bar.
+  - In the screenshot editor, follow CorelDRAW 2022's default shortcuts and tool arrangement: **tools on the left** (vertical toolbox), **options for the selected tool on top** (property bar), **marks and properties on the right** (docker panel).
+  - Make shortcuts **editable**, with search, conflict warnings, and reset to defaults.
+  - Keep layout flexible: resizable and hideable panels, remembered layout, and `Reset Layout`.
+  - Keep it simple: no duplicate controls, common actions first.
+- **Owner decisions recorded 2026-12-28:**
+  - Current build tagged as `checkpoint-2026-12-28`; tag `phase-2` and `phase-3` only after owner tests and approves them.
+  - Old CDR dry run folder: `D:\Projects\sample-copies` (3–5 copies, run locally before Phase 5; never load contents into agent context).
+  - When CorelDRAW is already open: **skip, queue for later, and tell the user clearly** — never touch the user's session.
+  - Keep both **Workspaces** and **Jobs**; add **"Open Job in Workspace"**.
+  - Build **Phase 4** (`report.pdf` + `labels.jsonl` + verification) **before Phase 5** (CDR page/object indexing).
+- **Smooth animations (standing rule added 2026-12-28 — never slow the user down):**
+  - Keep animations quick: **~100–200 ms**, **never more than 250 ms**.
+  - **Never block clicks or typing**; any new action immediately interrupts the running animation.
+  - **No animation while drawing, zooming, typing, or resizing dividers/windows by hand.**
+  - **Don't animate hundreds of file thumbnails at once**; keep mapped network drives and large folders instant and smooth (zero per-item animation on the Explorer file list/grid).
+  - **Settings:** `Follow Windows` (**default**, reads Windows `SPI_GETCLIENTAREAANIMATION`), `On`, `Reduced` (short fade-only), or `Off`.
+  - **No bouncing, flashing, or looping decoration** — use calm `OutCubic` / `OutQuad` easing only.
+  - Scope:
+    - Batch 1: panels & `More fields` opening/closing, Workspace sidebar expand/collapse, Workspace cards added/removed/dragged/drop targets.
+    - Batch 2: home ↔ editor switch, hover/selection & Save success tick, thumbnail loading placeholders, Large preview opening/closing.
+  - Keep the **desktop shortcut** until Phase 6 packaging.
+  - Keep **Git local** — do not push.
+
+---
+
+## Hard Rules
+
+1. **Never modify, move, rename, or re-save an original file.** All labels, links, notes, and annotations live in the app's own SQLite database.
+2. **Fully offline.** No cloud services, uploads, or telemetry. Client artwork stays on this PC.
+3. **Synthetic/sample test data only** during development. Do not load client artwork previews or text into agent context.
+4. **Keep database, media, caches, backups, compiled helpers, and all saved prompt/bundle output (including `output/` and any Resources export saved elsewhere) out of Git.** Never commit saved output to Git, wherever it is saved.
+5. **Single `main` branch.** Commit at the end of each approved phase.
+
+---
+
+## Phase 0 Findings (Verified 2026-12-28)
+
+- **Repository state:** `Labelit/` is a standalone Git repo on `main`.
+- **Environment:**
+  - CorelDRAW Graphics Suite 2022 (`24.1.360`, ProgID `CorelDRAW.Application.24`)
+  - 64-bit .NET Framework compiler `csc.exe` (`v4.0.30319`) and `Corel.Interop.VGCore.dll` PIA
+  - Python `3.15.3` and `3.14` installed globally (no GUI packages yet), plus `uv`
+  - `powershell.exe` 5.1 (`pwsh` not on `PATH`)
+- **Storage note:** Live SQLite databases (especially WAL mode) must stay on a **local fixed drive** (`%LOCALAPPDATA%\Labelit\`) to prevent locking/corruption.
+- **CorelDRAW read-only proof:** `docs/phase0_proof/Phase0CorelProof.cs` created a 2-page synthetic `.cdr`, reopened it via `OpenDocumentAsCopy`, extracted page/layer/object data and PNG previews (`900x500`), verified `StaticID` stability across two opens (`6, 5, 4, 12`), confirmed SHA-256 and UTC mtime unchanged (`841 ms` read time), and exited with zero lingering `CorelDRW` processes.
+- **CDR container finding:** CorelDRAW 2022 `.cdr` files are ZIP containers holding `previews/thumbnail.png`, `previews/page1.png`, `previews/page2.png`, `META-INF/textinfo.xml`, `META-INF/metadata.xml`, and `color/docPalette.xml`.
+
+---
+
+## Stack Decisions
+
+- **Desktop app:** Python + **PySide6 (Qt)** + **SQLite (WAL mode)** — pinned to Python 3.12 or 3.13 via `uv` inside `.venv/` if `PySide6` wheels are unavailable for 3.14/3.15.
+- **CorelDRAW 2022 automation (Phase 5):** Small compiled **C# VGCore helper** (`corel_worker.exe`), built locally with `csc.exe` against `Corel.Interop.VGCore.dll`, instead of `pywin32`. Gives strongly typed COM access, exact `HRESULT` error codes, zero Python COM wheel issues, and clean out-of-process crash isolation.
+- **CDR explorer thumbnails:** Pure-Python **file-header detection** (`PK\x03\x04` ZIP vs `RIFF...CDR` vs unknown). Never infer format from file year — ZIP-based `.cdr` dates back to ~X4 (2008). Probe multiple known thumbnail locations across versions; fall back to a clean CDR icon if absent.
+- **PDF & images:** `Pillow`, `reportlab` (PDF export in Phase 4), optional `pypdfium2` (PDF preview in Phase 6).
+
+---
+
+## Storage & Backup Architecture
+
+- **Live local storage** (`%LOCALAPPDATA%\Labelit\`):
+  - `db/labelit.sqlite` (SQLite WAL, foreign keys ON)
+  - `media/` (immutable copies of pasted/imported screenshots)
+  - `cache/thumbnails/` (regenerable disk thumbnail cache)
+  - `cache/previews/` (Phase 5 rendered Corel page previews)
+  - `config.json` (library root, backup folder, retention count, UI state)
+- **Portable file paths:** Stored **relative to a configurable library root** (default `D:\Projects`) using POSIX slashes, plus `path_kind` (`library_relative` or `external_absolute`). Changing drive letter or moving to a new PC only requires updating the library root setting.
+- **Automatic backup on app close:** Copies both the SQLite database (via consistent SQLite `backup()` API snapshot) **and** the `media/` folder into a dated directory **outside** the Git project folder (default `D:\Labelit-Backups`). Keeps the **latest 10 backups**, plus **1 backup per day for 30 days**, verifying each new backup before pruning older ones. Restore is available from the UI and verified by automated tests.
+
+---
+
+## Database Schema Overview
+
+- `app_meta`: schema version, library root, backup timestamps, crash-recovery marker
+- `files`: `id` (UUID PK), `path_kind`, `rel_path`, `abs_path_fallback`, `name`, `ext`, `size_bytes`, `mtime_ns`, `sha256`, `cdr_format`, `status` (`unlabeled|in_progress|done`), `missing`, `last_seen_at`, `created_at`, `updated_at`
+- `file_labels`: `file_id` (PK/FK), `client_brand`, `product`, `design_type`, `production_type`, `approval_status`, `style_tags_raw`, `note`, `custom_fields_json`, `updated_at`
+- `element_types`: `id`, `name` (UNIQUE NOCASE), `sort_order`, `is_active`, `created_at` — seeded with editable defaults: `logo`, `brand name`, `price`, `size`, `barcode`, `body text`, `safe margin`, `emboss area`, `foil area`
+- `tags` / `file_tags`: reusable normalized tags with autocomplete (Phase 2)
+- `groups` / `group_items`: named groups of files, pages, objects, or screenshots (Phase 2)
+- `links`: typed relationships (`same_job`, `same_brand_set`, `revision_of`, `dai_punch_sheet_of`, `approved_version_of`, `inspired_by`, `custom`) (Phase 2)
+- `cdr_indexes`: `file_id` (PK/FK), `indexed_sha256`, `indexed_at`, `corel_version`, `page_count`, `status`, `error_log` (Phase 5)
+- `cdr_pages`: `id`, `file_id`, `page_index`, `name`, `width_mm`, `height_mm`, `left_mm`, `bottom_mm`, `preview_relpath`, `label`, `note`, `status`, `review_flag` (Phase 5)
+- `cdr_layers`: `id`, `page_id`, `order_index`, `name`, `visible`, `printable`, `editable` (Phase 5)
+- `cdr_objects`: `id`, `file_id`, `page_id`, `layer_id`, `parent_object_id`, `static_id`, `name`, `shape_type`, `element_type`, `order_index`, `bbox_mm_json`, `rotation_deg`, `fill_json`, `outline_json`, `text_preview`, `font_name`, `font_size_pt`, `label`, `note`, `review_flag` (`ok|needs_review|missing_after_reindex`) (Phase 5)
+- `screenshots`: `id`, `file_id`, `page_id`, `title`, `source_kind`, `image_relpath`, `sha256`, `width_px`, `height_px`, `note`, `created_at`, `updated_at` (Phase 3)
+- `annotations`: `id`, `screenshot_id`, `kind`, `element_type`, `geometry_json`, `style_json`, `number_index`, `label`, `note`, `z_order`, `updated_at` (Phase 3)
+- `index_jobs`: batch indexing run logs, PID tracking, per-file pass/fail/timing/error codes (Phase 5)
+- `search_fts`: FTS5 virtual table for notes, labels, tags, filenames, and element types (Phase 2)
+
+See [LABELS_SCHEMA.md](LABELS_SCHEMA.md) for the draft `labels.jsonl` export contract and synthetic example.
+
+---
+
+## Screen Layout
+
+- **Top toolbar:** Back / Forward / Up, clickable/editable path breadcrumbs, search, status/type filter, List/Grid toggle, Open in CorelDRAW, Open in Default App, Settings/Backups, Element Types.
+- **Left pane:** Drive & folder tree + (Phase 2) Saved Groups.
+- **Center pane:** File Explorer (List & Thumbnail Grid views); later phases add Preview/Object Hit-Test and Annotation Canvas tabs.
+- **Right inspector:** Autosaving file status, structured fields (`client_brand`, `product`, `design_type`, `production_type`, `approval_status`, `style_tags`), free note, and quick actions; later phases add Links and Pages/Objects tabs.
+- **Status bar:** Item count, selection count, autosave timestamp, backup status, `Offline` badge.
+
+---
+
+## Phase 5 Specific Safeguards (Required)
+
+1. **PID-specific timeout termination:** Killing `corel_worker.exe` alone may leave its spawned `CorelDRW.exe` running. Record the exact child `CorelDRW.exe` process ID emitted by the worker on startup (only if `preexisting == false`). On timeout or cancel, terminate **only that recorded PID** (after verifying it is still a `CorelDRW.exe` instance we spawned).
+2. **Respect pre-existing CorelDRAW sessions:** Explicitly test launching the indexer while CorelDRAW 2022 is already open with a document. Verify the worker refuses to close, alter, or take over the user's session (either cleanly opens a separate idle hidden instance if supported, or reports `corel_busy` and leaves the user's session untouched).
+3. **Whole-file hash change invalidation:** If a file's SHA-256 changes on re-index, mark **all** of its `cdr_pages` and `cdr_objects` labels as `needs_review` — **even if `StaticID` values still match** — because pages can be reordered or artwork changed around the same IDs. Never silently drop or reattach labels.
+4. **Old-file dry run first (2019 copies):** Before building full Phase 5 UI/indexing, test `corel_worker.exe` locally on **copies** of a few old (2019) files chosen by the owner. Report **only** pass/fail, timings, and COM/error codes — **never** load previews or text from those files into agent context.
+
+---
+
+- **Phase 4 implemented (2026-12-28 — awaiting owner approval):**
+  - Extended the existing **Save Prompt** dialog (no new button) with `[x] report.pdf` and `[x] labels.jsonl` checkboxes (both ON by default).
+  - `report.pdf` is generated 100% offline via PySide6 `QPdfWriter` + `QTextDocument` (zero extra dependencies): workspace note & labels first, then jobs/files with previews, paths, custom fields, notes, and clean/marked screenshots with numbered legends.
+  - `labels.jsonl` follows updated [LABELS_SCHEMA.md](LABELS_SCHEMA.md) v0.2 (`bundle_meta`, `workspace`, `job`, `file`, `screenshot`, `annotation`, `link` including `note_mention` edges and `custom_fields`).
+  - **Resources mode** uses strictly **relative paths only** across all three outputs (`prompt.md`, `report.pdf`, `labels.jsonl`), keeping duplicate filenames separate so the entire folder can be moved anywhere.
+  - Post-write verification checks every expected file, PDF header, JSONL validity, clean/marked images, copied resource sizes & SHA-256 hashes, and asserts zero leaked absolute source paths in Resources mode. Never overwrites earlier folders.
+## Later Enhancements (Recorded 2026-12-28)
+
+- **Deduplicated backup media (Phase 3+):** Do **not** copy the same unchanged image/screenshot into every dated backup. Move to a shared content-addressed media pool (or SHA-256 hardlinks/dedup manifest) so repeated daily backups stay small as screenshots accumulate.
+- **Safe `element_type` deletion (Phase 3/5):** Do **not** delete an `element_type` that is currently referenced by any `cdr_objects` or `annotations` row without warning the user first — display the exact usage count and require explicit confirmation (or let the user reassign/cancel).
+
+---
+
+## Build Phases
+
+- **Phase 0 (Done):** Repo check, CorelDRAW 2022 read-only proof, architecture, schema, plan.
+- **Phase 1 (Done):** App shell, file explorer (tree, breadcrumbs, back/fwd/up, search, sort, list/thumbnail views), header-based CDR thumbnail detection, relative paths, file labels/notes with autosave, editable `element_types`, `labels.jsonl` schema draft, automatic DB + media backup on close to `D:\Labelit-Backups` (legacy folder migrated; latest 10 + 1/day for 30 days) with restore test, hash-based moved-file recovery prompt, and network/deep-folder sync fix.
+- **Phase 2 (Current):**
+  - **Theme:** Light, Dark, and Follow system (**default**), applied via `QPalette` + stylesheet across every screen and dialog.
+  - **Jobs & Groups:** Multi-file jobs spread across any folders, with per-file production steps (`design`, `Dai`, `Punch`, `Sheet`, `confirmed`), thumbnail gallery view, and an autosaving job-wide note.
+  - **Multi-select apply-to-all:** Tick which fields to apply across selected files, plus add/remove tags in bulk.
+  - **Reusable tags with autocomplete** and clickable tag chips.
+  - **Typed links** (`same_job`, `same_brand_set`, `revision_of`, `dai_punch_sheet_of`, `approved_version_of`, `inspired_by`, `custom`) and a panel showing everything linked to the current item.
+  - **`@` references in notes:** Typing `@` searches earlier labeled files by filename, client/brand, or note text and inserts a stable UUID-backed token `[[ref:<file_uuid>|<fallback_name>]]` so links survive rename/move. Hovering shows thumbnail + note; clicking opens the target (with a Back button to return); one-click Copy Note text; **"Mentioned in"** reverse list on the referenced file; exported in `labels.jsonl` in Phase 4.
+  - **Global search & filters:** FTS5 full-text search across filenames, brands, tags, notes, and group/job names, with filters for status, tag, production type, extension, and job/group.
+- **Phase 2.5 — VS Code Dark Modern, Persistent Workspace & Save Prompt (Current, before Phase 3):**
+  - Default **VS Code Dark Modern** palette (`#1F1F1F`, `#181818`, `#2B2B2B`, `#CCCCCC`, `#0078D4` accent, `#04395E` selection).
+  - Resizable **Workspace** panel below the file list: drag/drop files (from app or Windows Explorer, paths only), paste screenshots (`Ctrl+V`, each with its own note, room reserved for Phase 3 drawing), click any item to label on the right, `@` lists Workspace items first, remove without deleting originals, persists across app restarts.
+  - **One** `Save Prompt` button opening a single dialog with name, remembered save location + Browse, and two modes (**Save with References** / **Save with Resources**). Never modifies originals, never overwrites older output, and never commits saved output to Git.
+  - Back/Forward via `Alt+Left/Right` and mouse side buttons (plus guarded optional trackpad swipe setting).
+  - Mockup approved by owner before changing UI layout. Phase 2 tag waits until owner approves.
+- **Phase 3:** Screenshot paste (`Ctrl+V`), external image import, full editable annotation canvas with `element_type` per shape.
+- **Phase 4:** Export bundles to `output/<date>_<name>/` (`report.pdf`, `labels.jsonl`, `images/`, optional `files/` copies with size preview) + verification.
+- **Phase 5:** Old-file (2019) dry run + CorelDRAW `corel_worker.exe` with PID tracking, background page/object indexing, object overlay clicking, `needs_review` flagging on hash change.
+- **Phase 6:** Polish, keyboard shortcuts, more previews (`pypdfium2`), double-click Windows launcher.

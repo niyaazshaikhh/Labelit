@@ -1,0 +1,449 @@
+"""Jobs & Named Groups sidebar list and center Job Board view."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.db.store import JOB_STEP_ROLES, DataStore
+from app.services.thumbnails import ThumbnailService
+from app.ui.icons import lucide_icon
+from app.ui.visuals import status_shape_icon
+
+
+class GroupsListPane(QWidget):
+    """Left-pane tab listing Jobs and Named Groups."""
+
+    group_selected = Signal(str)  # group_id
+    groups_changed = Signal()
+
+    def __init__(self, store: DataStore, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.store = store
+        self._build_ui()
+        self.refresh()
+
+    def set_store(self, store: DataStore) -> None:
+        self.store = store
+        self.refresh()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        btn_row = QHBoxLayout()
+        new_job_btn = QPushButton("+ Job")
+        new_job_btn.setObjectName("primaryBtn")
+        new_job_btn.setToolTip("Create a multi-file job (design, Dai, Punch, Sheet, confirmed)")
+        new_job_btn.clicked.connect(lambda: self._create("job"))
+        new_grp_btn = QPushButton("+ Group")
+        new_grp_btn.setToolTip("Create a named group of files")
+        new_grp_btn.clicked.connect(lambda: self._create("group"))
+        btn_row.addWidget(new_job_btn)
+        btn_row.addWidget(new_grp_btn)
+        layout.addLayout(btn_row)
+
+        self.list_widget = QListWidget()
+        self.list_widget.itemClicked.connect(self._on_clicked)
+        self.list_widget.itemDoubleClicked.connect(self._on_clicked)
+        layout.addWidget(self.list_widget, 1)
+
+    def refresh(self) -> None:
+        current_id = self.selected_group_id()
+        self.list_widget.clear()
+        g_rows = self.store.list_groups()
+        if not g_rows:
+            tip = QListWidgetItem("No jobs yet.\nClick + Job above to create one.")
+            tip.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.list_widget.addItem(tip)
+            return
+        for g in g_rows:
+            kind_lbl = "Job" if g["kind"] == "job" else "Group"
+            text = f"[{kind_lbl}] {g['name']}  ({g['member_count']})"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, g["id"])
+            if g["client_brand"]:
+                item.setToolTip(f"Brand: {g['client_brand']}\nStatus: {g['status']}")
+            self.list_widget.addItem(item)
+            if g["id"] == current_id:
+                self.list_widget.setCurrentItem(item)
+
+    def selected_group_id(self) -> str | None:
+        item = self.list_widget.currentItem()
+        return str(item.data(Qt.ItemDataRole.UserRole)) if item else None
+
+    def _create(self, kind: str) -> None:
+        title = "New Job" if kind == "job" else "New Named Group"
+        name, ok = QInputDialog.getText(self, title, f"{title} name:")
+        if not ok or not name.strip():
+            return
+        try:
+            g = self.store.create_group(name.strip(), kind=kind)
+        except Exception as exc:
+            QMessageBox.warning(self, f"Could not create {kind}", str(exc))
+            return
+        self.refresh()
+        self.groups_changed.emit()
+        self.group_selected.emit(g["id"])
+
+    def _on_clicked(self, item: QListWidgetItem) -> None:
+        gid = item.data(Qt.ItemDataRole.UserRole)
+        if gid:
+            self.group_selected.emit(str(gid))
+
+
+class JobBoardPane(QWidget):
+    """Center-pane view showing all files of a Job/Group with thumbnails, steps, and job note."""
+
+    open_file_requested = Signal(str)  # file_id
+    open_in_workspace_requested = Signal(str)  # group_id
+    groups_changed = Signal()
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        store: DataStore,
+        thumbnails: ThumbnailService,
+        get_selected_explorer_paths,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.store = store
+        self.thumbnails = thumbnails
+        self.get_selected_explorer_paths = get_selected_explorer_paths
+        self._group_id: str | None = None
+        self._loading = False
+        self._dirty = False
+
+        self._autosave = QTimer(self)
+        self._autosave.setSingleShot(True)
+        self._autosave.setInterval(500)
+        self._autosave.timeout.connect(self.flush_save)
+
+        self._build_ui()
+
+    def set_store(self, store: DataStore) -> None:
+        self.store = store
+        self.refresh()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
+
+        # Header
+        hdr = QHBoxLayout()
+        self.kind_badge = QLabel("Select a job or group")
+        self.kind_badge.setObjectName("titleLabel")
+        hdr.addWidget(self.kind_badge)
+        hdr.addStretch()
+
+        self.open_ws_btn = QPushButton("Open in Workspace")
+        self.open_ws_btn.setToolTip("Open all files from this Job/Group inside a Workspace")
+        self.open_ws_btn.clicked.connect(self._open_in_workspace)
+        self.add_sel_btn = QPushButton("+ Add Selected Files")
+        self.add_sel_btn.setObjectName("primaryBtn")
+        self.add_sel_btn.clicked.connect(self._add_explorer_selection)
+        self.browse_btn = QPushButton("+ Browse Files...")
+        self.browse_btn.clicked.connect(self._browse_and_add)
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.clicked.connect(self._delete_current)
+        hdr.addWidget(self.open_ws_btn)
+        hdr.addWidget(self.add_sel_btn)
+        hdr.addWidget(self.browse_btn)
+        hdr.addWidget(self.delete_btn)
+        outer.addLayout(hdr)
+
+        # Editable metadata row
+        meta = QHBoxLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("Job / group name")
+        self.name_edit.textChanged.connect(self._mark_dirty)
+        self.brand_edit = QLineEdit()
+        self.brand_edit.setPlaceholderText("Client / brand")
+        self.brand_edit.textChanged.connect(self._mark_dirty)
+        self.status_combo = QComboBox()
+        self.status_combo.addItem(status_shape_icon("unlabeled", size=13), "Unlabeled", "unlabeled")
+        self.status_combo.addItem(status_shape_icon("in_progress", size=13), "In Progress", "in_progress")
+        self.status_combo.addItem(status_shape_icon("done", size=13), "Done", "done")
+        self.status_combo.currentIndexChanged.connect(self._mark_dirty)
+        self.save_label = QLabel("")
+        self.save_label.setObjectName("statusSaved")
+
+        meta.addWidget(QLabel("Name:"))
+        meta.addWidget(self.name_edit, 2)
+        meta.addWidget(QLabel("Brand:"))
+        meta.addWidget(self.brand_edit, 1)
+        meta.addWidget(QLabel("Status:"))
+        meta.addWidget(self.status_combo)
+        meta.addWidget(self.save_label)
+        outer.addLayout(meta)
+
+        # Job-wide note
+        outer.addWidget(QLabel("Job / Group Note (covers the whole set):"))
+        self.note_edit = QPlainTextEdit()
+        self.note_edit.setPlaceholderText("Note for the whole job (revisions, client decisions, production notes)...")
+        self.note_edit.setMaximumHeight(95)
+        self.note_edit.textChanged.connect(self._mark_dirty)
+        outer.addWidget(self.note_edit)
+
+        # Thumbnails gallery
+        outer.addWidget(QLabel("Files in this job / group:"))
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.cards_container = QWidget()
+        self.cards_grid = QGridLayout(self.cards_container)
+        self.cards_grid.setSpacing(10)
+        self.cards_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.scroll.setWidget(self.cards_container)
+        outer.addWidget(self.scroll, 1)
+
+        self._set_enabled(False)
+
+    def _set_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.name_edit,
+            self.brand_edit,
+            self.status_combo,
+            self.note_edit,
+            self.open_ws_btn,
+            self.add_sel_btn,
+            self.browse_btn,
+            self.delete_btn,
+        ):
+            w.setEnabled(enabled)
+
+    def load_group(self, group_id: str | None) -> None:
+        self.flush_save()
+        self._group_id = group_id
+        self.refresh()
+
+    def refresh(self) -> None:
+        self._clear_cards()
+        # Empty-state helper message inside Job Board
+        if not self._group_id:
+            self.kind_badge.setText("Jobs & Groups")
+            hint = QLabel(
+                "A Job groups all files from one project (design, Dai, Punch, Sheet, confirmed).\n"
+                "Click '+ Job' on the left to start one."
+            )
+            hint.setObjectName("mutedLabel")
+            hint.setWordWrap(True)
+            self.cards_grid.addWidget(hint, 0, 0)
+            self._set_enabled(False)
+            return
+        g = self.store.get_group(self._group_id)
+        if g is None:
+            self._group_id = None
+            self.kind_badge.setText("Job / group not found")
+            self._set_enabled(False)
+            return
+
+        self._loading = True
+        try:
+            kind_txt = "JOB" if g["kind"] == "job" else "GROUP"
+            self.kind_badge.setText(f"{kind_txt}: {g['name']}  ({g['member_count']} files)")
+            self.name_edit.setText(g["name"])
+            self.brand_edit.setText(g.get("client_brand") or "")
+            idx = max(0, self.status_combo.findData(g.get("status") or "in_progress"))
+            self.status_combo.setCurrentIndex(idx)
+            self.note_edit.setPlainText(g.get("note") or "")
+            self.save_label.setText("")
+            self._set_enabled(True)
+        finally:
+            self._loading = False
+
+        if g["member_count"] == 0:
+            pass
+        items = self.store.get_group_items(self._group_id)
+        if not items:
+            empty = QLabel("No files yet — add selected files or browse.")
+            empty.setObjectName("mutedLabel")
+            self.cards_grid.addWidget(empty, 0, 0)
+            return
+
+        cols = 3
+        for i, item in enumerate(items):
+            card = self._build_card(item)
+            self.cards_grid.addWidget(card, i // cols, i % cols)
+
+    def _clear_cards(self) -> None:
+        while self.cards_grid.count():
+            child = self.cards_grid.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _build_card(self, item: dict) -> QWidget:
+        card = QFrame()
+        card.setObjectName("cardWidget")
+        card.setFixedWidth(220)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        thumb = QLabel()
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setFixedSize(202, 130)
+        resolved = Path(item["resolved_path"]) if item.get("resolved_path") else None
+        if resolved and resolved.is_file():
+            _, pix = self.thumbnails.load_preview_pixmap(resolved, QSize(196, 126))
+            thumb.setPixmap(pix)
+        else:
+            thumb.setText("Missing file")
+        lay.addWidget(thumb)
+
+        name_lbl = QLabel(item.get("name") or "(unknown)")
+        name_lbl.setWordWrap(True)
+        name_lbl.setStyleSheet("font-weight: 600;")
+        lay.addWidget(name_lbl)
+
+        rel_lbl = QLabel(item.get("rel_path") or "")
+        rel_lbl.setObjectName("mutedLabel")
+        rel_lbl.setWordWrap(True)
+        lay.addWidget(rel_lbl)
+
+        step_combo = QComboBox()
+        for value, label in JOB_STEP_ROLES:
+            step_combo.addItem(label, value)
+        cur_idx = max(0, step_combo.findData(item.get("step_role") or ""))
+        step_combo.setCurrentIndex(cur_idx)
+        fid = item["entity_id"]
+        step_combo.currentIndexChanged.connect(
+            lambda _i, f=fid, cb=step_combo: self._on_step_changed(f, str(cb.currentData() or ""))
+        )
+        step_row = QHBoxLayout()
+        step_row.addWidget(QLabel("Step:"))
+        step_row.addWidget(step_combo, 1)
+        lay.addLayout(step_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        open_btn = QPushButton()
+        open_btn.setObjectName("iconBtn")
+        open_btn.setIcon(lucide_icon("external-link", size=13))
+        open_btn.setFixedSize(26, 24)
+        open_btn.setToolTip("Open file")
+        open_btn.clicked.connect(lambda _c=False, f=fid: self.open_file_requested.emit(f))
+        rem_btn = QPushButton()
+        rem_btn.setObjectName("iconBtn")
+        rem_btn.setIcon(lucide_icon("x", size=13))
+        rem_btn.setFixedSize(26, 24)
+        rem_btn.setToolTip("Remove from job / group (original file untouched)")
+        rem_btn.clicked.connect(lambda _c=False, f=fid: self._remove_file(f))
+        btn_row.addWidget(open_btn)
+        btn_row.addWidget(rem_btn)
+        lay.addLayout(btn_row)
+        return card
+
+    def _on_step_changed(self, file_id: str, step_role: str) -> None:
+        if not self._group_id:
+            return
+        self.store.set_group_item_step(self._group_id, file_id, step_role)
+        self.status_message.emit(f"Updated step to '{step_role or 'Unassigned'}'")
+
+    def _remove_file(self, file_id: str) -> None:
+        if not self._group_id:
+            return
+        self.store.remove_from_group(self._group_id, "file", file_id)
+        self.refresh()
+        self.groups_changed.emit()
+
+    def _open_in_workspace(self) -> None:
+        if self._group_id:
+            self.open_in_workspace_requested.emit(self._group_id)
+
+    def _add_explorer_selection(self) -> None:
+        if not self._group_id:
+            return
+        paths = self.get_selected_explorer_paths()
+        if not paths:
+            QMessageBox.information(
+                self, "No files selected", "Select one or more files in the Files tab first, or click '+ Browse Files...'."
+            )
+            return
+        added = self.store.add_files_to_group(self._group_id, paths)
+        self.refresh()
+        self.groups_changed.emit()
+        self.status_message.emit(f"Added {added} file(s) to job/group")
+
+    def _browse_and_add(self) -> None:
+        if not self._group_id:
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "Add Files to Job / Group")
+        if not files:
+            return
+        added = self.store.add_files_to_group(self._group_id, [Path(f) for f in files])
+        self.refresh()
+        self.groups_changed.emit()
+        self.status_message.emit(f"Added {added} file(s) to job/group")
+
+    def _delete_current(self) -> None:
+        if not self._group_id:
+            return
+        g = self.store.get_group(self._group_id)
+        if g is None:
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "Delete Job / Group",
+                f"Delete '{g['name']}'? (Original files and their individual labels are NOT deleted.)",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.store.delete_group(self._group_id)
+        self._group_id = None
+        self.refresh()
+        self.groups_changed.emit()
+
+    def _mark_dirty(self) -> None:
+        if self._loading or not self._group_id:
+            return
+        self._dirty = True
+        self.save_label.setText("Saving…")
+        self._autosave.start()
+
+    def flush_save(self) -> None:
+        self._autosave.stop()
+        if not self._dirty or not self._group_id:
+            return
+        name = self.name_edit.text().strip()
+        if not name:
+            return
+        try:
+            self.store.update_group(
+                self._group_id,
+                name=name,
+                client_brand=self.brand_edit.text(),
+                status=str(self.status_combo.currentData() or "in_progress"),
+                note=self.note_edit.toPlainText(),
+            )
+            self._dirty = False
+            self.save_label.setText(f"Saved {datetime.now().strftime('%H:%M:%S')}")
+            self.groups_changed.emit()
+        except Exception as exc:
+            self.save_label.setText("Save failed")
+            self.status_message.emit(f"Could not save job: {exc}")

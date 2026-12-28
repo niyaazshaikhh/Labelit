@@ -1,0 +1,2525 @@
+"""Minimal VS Code Dark Modern main window: no top bar, 3 columns, persistent Workspace."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QAction, QCursor, QKeySequence, QNativeGestureEvent, QShortcut, QWheelEvent
+from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QApplication,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app import __version__
+from app.config import AppConfig
+from app.db.store import LINK_TYPE_LABELS, DataStore
+from app.services.backup import create_backup, restore_backup
+from app.services.corel_preview import CorelPreviewService
+from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw, open_in_default_app
+from app.services.prompt_export import (
+    collect_workspace_prompt_plan,
+    format_bytes,
+)
+from app.ui.quick_open_dialog import QuickOpenDialog
+from app.ui.save_prompt_dialog import SavePromptDialog, run_prompt_export_with_progress
+from app.ui.shortcuts import effective_shortcut, normalize_key_seq
+from app.ui.shortcuts_dialog import KeyboardShortcutsDialog
+from app.services.thumbnails import ThumbnailService
+from app.ui.command_palette import CommandEntry, CommandPaletteDialog
+from app.ui.animations import animate_opacity, cancel_animation, set_animation_mode
+from app.ui.dialogs import ElementTypesDialog, SettingsBackupDialog
+from app.ui.explorer_pane import ExplorerPane
+from app.ui.guide_dialog import QuickGuideDialog
+from app.ui.icons import app_window_icon, clear_icon_cache, lucide_icon, lucide_pixmap, set_default_icon_color
+from app.ui.inspector_pane import InspectorPane
+from app.ui.label_editor_dialog import LabelEditorDialog
+from app.ui.jobs_pane import GroupsListPane, JobBoardPane
+from app.ui.links_pane import LinksPane
+from app.ui.nav_pane import ExplorerNavPane
+from app.ui.screenshot_editor import ScreenshotEditorPane
+from app.ui.search_pane import SearchPane
+from app.ui.theme import apply_theme, theme_colors
+from app.ui.tooltip_helper import enable_tooltips_recursively, install_tooltip_policy
+from app.ui.workspace_inspector import WorkspaceInspectorPane
+from app.ui.workspace_pane import WorkspacePane
+
+
+class _NavEventFilter(QObject):
+    """Handles mouse side buttons + guarded two-finger horizontal trackpad swipe.
+
+    - Works automatically without clicking first whenever the pointer is over the
+      left, middle (Files & Workspace), or right panel — including text boxes,
+      lists, and empty space.
+    - Does nothing over the menu bar, dialogs, pop-ups, large preview, or the
+      screenshot editor.
+    - Yields horizontal swipe when the content under the pointer can scroll
+      sideways.
+    """
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window)
+        self.win = window
+        self._horiz_accum = 0.0
+        self._last_swipe_time = 0.0
+        self._last_wheel_time = 0.0
+        self._last_wheel_ts = 0
+
+    def _resolve_target_widget(self, obj: QObject, event: QEvent) -> QWidget | None:
+        gpos_fn = getattr(event, "globalPosition", None)
+        if callable(gpos_fn):
+            w = QApplication.widgetAt(gpos_fn().toPoint())
+            if w is not None:
+                return w
+        if isinstance(obj, QWidget):
+            return obj
+        return QApplication.widgetAt(QCursor.pos())
+
+    def _can_scroll_horizontally(self, widget: QWidget | None) -> bool:
+        cur = widget
+        while cur is not None and cur is not self.win:
+            if isinstance(cur, QAbstractScrollArea):
+                sb = cur.horizontalScrollBar()
+                if sb is not None and sb.isVisible() and sb.maximum() > 0:
+                    return True
+            elif isinstance(cur, QLineEdit):
+                text = cur.text()
+                if text and cur.fontMetrics().horizontalAdvance(text) > max(12, cur.width() - 16):
+                    return True
+            cur = cur.parentWidget()
+        return False
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            btn = getattr(event, "button", lambda: None)()
+            if btn in (Qt.MouseButton.BackButton, Qt.MouseButton.ForwardButton):
+                target = self._resolve_target_widget(obj, event)
+                if not self.win.is_pointer_over_nav_panel(target):
+                    return False
+                if btn == Qt.MouseButton.BackButton:
+                    self.win.nav_back()
+                else:
+                    self.win.nav_forward()
+                return True
+
+        if etype == QEvent.Type.Wheel and getattr(self.win.config, "trackpad_swipe_nav", True):
+            target = self._resolve_target_widget(obj, event)
+            if not self.win.is_pointer_over_nav_panel(target):
+                self._horiz_accum = 0.0
+                return False
+            # Never hijack when content under pointer can genuinely scroll sideways
+            # (checked against deepest hit widget so bubbled parent events cannot bypass it)
+            if self._can_scroll_horizontally(target):
+                self._horiz_accum = 0.0
+                return False
+
+            # Dedupe the same physical OS wheel event as Qt delivers it to QWindow -> widget -> parent
+            ev_ts = int(getattr(event, "timestamp", lambda: 0)() or 0)
+            if ev_ts != 0 and ev_ts == self._last_wheel_ts:
+                return False
+            if ev_ts != 0:
+                self._last_wheel_ts = ev_ts
+
+            pd = event.pixelDelta()
+            ad = event.angleDelta()
+            if pd.x() != 0 or pd.y() != 0:
+                dx, dy = float(pd.x()), float(pd.y())
+            else:
+                dx, dy = float(ad.x()), float(ad.y())
+
+            if dx != 0 and abs(dx) > abs(dy) * 1.6:
+                now = time.monotonic()
+                if now - self._last_swipe_time < 0.65:
+                    return True
+                # Reset stale deltas or direction reversals
+                if (now - self._last_wheel_time > 0.35) or (
+                    self._horiz_accum != 0.0 and (dx > 0) != (self._horiz_accum > 0)
+                ):
+                    self._horiz_accum = 0.0
+                self._last_wheel_time = now
+                self._horiz_accum += dx
+                if self._horiz_accum >= 120.0:
+                    self._horiz_accum = 0.0
+                    self._last_swipe_time = now
+                    self.win.nav_back()
+                    return True
+                if self._horiz_accum <= -120.0:
+                    self._horiz_accum = 0.0
+                    self._last_swipe_time = now
+                    self.win.nav_forward()
+                    return True
+            elif abs(dy) > 4:
+                self._horiz_accum = 0.0
+        return False
+
+
+class _EditorShortcutFilter(QObject):
+    """Handles CorelDRAW 2022 shortcuts scoped strictly to the Screenshot Editor."""
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window)
+        self.win = window
+
+    @staticmethod
+    def _is_typing_focus(widget: QObject | None) -> bool:
+        from PySide6.QtWidgets import QDoubleSpinBox, QSpinBox
+
+        return isinstance(
+            widget, (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox)
+        )
+
+    def _event_to_seq(self, event) -> str:
+        key = event.key()
+        if key in (Qt.Key.Key_unknown, Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta):
+            return ""
+        mods = event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.ShiftModifier
+            | Qt.KeyboardModifier.AltModifier
+            | Qt.KeyboardModifier.MetaModifier
+        )
+        # Drop KeypadModifier etc. so Space/H/F5/F6 match cleanly
+        seq = QKeySequence(int(mods.value) | int(key))
+        return normalize_key_seq(seq.toString(QKeySequence.SequenceFormat.PortableText))
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        if not self.win.is_editor_active():
+            return False
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return False
+        if self._is_typing_focus(QApplication.focusWidget()):
+            return False
+
+        # Esc cancels in-progress polygon first before closing editor
+        if event.key() == Qt.Key.Key_Escape and self.win.shot_editor.canvas._polygon_pts:
+            self.win.shot_editor.canvas._polygon_pts.clear()
+            self.win.shot_editor.canvas.update()
+            return True
+
+        pressed = self._event_to_seq(event)
+        if not pressed:
+            return False
+        ov = self.win.config.shortcut_overrides or {}
+        ed = self.win.shot_editor
+
+        bindings = (
+            ("ed_tool_select", ed.toggle_select_tool),
+            ("ed_tool_pan", lambda: ed.set_tool("pan")),
+            ("ed_tool_zoom", lambda: ed.set_tool("zoom")),
+            ("ed_zoom_oneshot", ed.activate_zoom_oneshot),
+            ("ed_zoom_out", lambda: ed.canvas.set_zoom(ed.canvas._zoom / 1.2)),
+            ("ed_zoom_fit", ed.canvas.fit_to_view),
+            ("ed_tool_freehand", lambda: ed.set_tool("freehand")),
+            ("ed_tool_line", lambda: ed.set_tool("line")),
+            ("ed_tool_arrow", lambda: ed.set_tool("arrow")),
+            ("ed_tool_rect", lambda: ed.set_tool("rect")),
+            ("ed_tool_ellipse", lambda: ed.set_tool("ellipse")),
+            ("ed_tool_polygon", lambda: ed.set_tool("polygon")),
+            ("ed_tool_highlighter", lambda: ed.set_tool("highlighter")),
+            ("ed_tool_pointer", lambda: ed.set_tool("pointer")),
+            ("ed_tool_callout", lambda: ed.set_tool("callout")),
+            ("ed_tool_text", lambda: ed.set_tool("text")),
+            ("ed_tool_measure", lambda: ed.set_tool("measure")),
+            ("ed_tool_blur", lambda: ed.set_tool("blur")),
+            ("ed_tool_crop", lambda: ed.set_tool("crop")),
+            ("ed_redo_alt", ed.redo),
+        )
+        for aid, fn in bindings:
+            sc = effective_shortcut(aid, ov)
+            if sc and sc.lower() == pressed.lower():
+                fn()
+                return True
+        return False
+
+
+class _ZoomEventFilter(QObject):
+    """Global context-aware zoom handler: Ctrl++/-/=/0 (main & numpad), Ctrl+wheel, and trackpad pinch."""
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window)
+        self.win = window
+        self._pinch_accum = 0.0
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+
+        # 1) Keyboard: Ctrl + (+, =, -, 0) on both main keyboard and numpad
+        if etype == QEvent.Type.KeyPress:
+            mods = event.modifiers()
+            if not (mods & Qt.KeyboardModifier.ControlModifier):
+                return False
+            if mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+                return False
+            key = event.key()
+            overlay = getattr(self.win.inspector, "_large_overlay", None)
+            in_overlay = overlay is not None and overlay.isVisible()
+            if not in_overlay and QApplication.activeModalWidget() is not None:
+                return False
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.win.dispatch_zoom("in", use_pointer=False)
+                return True
+            if key == Qt.Key.Key_Minus:
+                self.win.dispatch_zoom("out", use_pointer=False)
+                return True
+            if key == Qt.Key.Key_0:
+                self.win.dispatch_zoom("reset", use_pointer=False)
+                return True
+            return False
+
+        # 2) Ctrl + mouse wheel (skip ScreenshotEditorCanvas & LargePreviewOverlay which anchor zoom themselves)
+        if etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+            if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                return False
+            if self.win.is_editor_active():
+                return False
+            overlay = getattr(self.win.inspector, "_large_overlay", None)
+            if overlay is not None and overlay.isVisible():
+                return False
+            if QApplication.activeModalWidget() is not None:
+                return False
+            dy = event.angleDelta().y()
+            if dy > 0:
+                self.win.dispatch_zoom("in", use_pointer=True)
+                return True
+            if dy < 0:
+                self.win.dispatch_zoom("out", use_pointer=True)
+                return True
+            return False
+
+        # 3) Trackpad pinch (ZoomNativeGesture)
+        if etype == QEvent.Type.NativeGesture and isinstance(event, QNativeGestureEvent):
+            if event.gestureType() != Qt.NativeGestureType.ZoomNativeGesture:
+                return False
+            if self.win.is_editor_active():
+                return False
+            overlay = getattr(self.win.inspector, "_large_overlay", None)
+            if overlay is not None and overlay.isVisible():
+                return False
+            self._pinch_accum += float(event.value())
+            if abs(self._pinch_accum) >= 0.08:
+                action = "in" if self._pinch_accum > 0 else "out"
+                self._pinch_accum = 0.0
+                self.win.dispatch_zoom(action, use_pointer=True)
+                return True
+            return False
+
+        return False
+
+
+class MainWindow(QMainWindow):
+    """Clean 3-column VS Code Dark Modern window with no top toolbar."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        data_paths: dict[str, Path],
+        store: DataStore,
+        *,
+        recovered_from_crash: bool = False,
+    ):
+        super().__init__()
+        self.config = config
+        set_animation_mode(getattr(config, "animation_mode", "system"))
+        self.data_paths = data_paths
+        self.store = store
+        self.thumbnails = ThumbnailService(data_paths["thumb_cache_dir"], parent=self)
+        self.corel_preview = CorelPreviewService(
+            data_paths["preview_cache_dir"],
+            data_paths["root"] / "bin",
+            parent=self,
+        )
+        self._nav_history: list[dict] = []
+        self._nav_index: int = -1
+        self._in_history_nav: bool = False
+        self._active_file_id: str = ""
+        self._pre_editor_state: dict | None = None
+
+        self.setWindowTitle(f"Labelit v{__version__}")
+        icon = app_window_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+        self.resize(max(980, config.window_width), max(650, config.window_height))
+        if config.window_maximized:
+            self.setWindowState(Qt.WindowState.WindowMaximized)
+
+        start_folder = config.last_folder or config.library_root
+        if not Path(start_folder).is_dir():
+            start_folder = str(Path.home())
+
+        # Core panes
+        self.explorer = ExplorerPane(
+            self.store,
+            self.thumbnails,
+            start_folder,
+            view_mode=config.view_mode,
+            detach_folder_tree=True,
+            show_hidden_items=config.show_hidden_items,
+        )
+        self.workspace = WorkspacePane(
+            self.store,
+            self.data_paths["media_dir"],
+            self.thumbnails,
+            get_selected_explorer_paths=self.explorer.selected_file_paths,
+            initial_workspace_id=config.active_workspace_id,
+            sidebar_visible=config.ws_list_visible,
+            sidebar_width=config.ws_list_width,
+        )
+        self.groups_list = GroupsListPane(self.store)
+        self.job_board = JobBoardPane(
+            self.store,
+            self.thumbnails,
+            get_selected_explorer_paths=self.explorer.selected_file_paths,
+        )
+        self.search_pane = SearchPane(self.store)
+        self.links_pane = LinksPane(self.store)
+        self.inspector = InspectorPane(
+            self.store,
+            self.thumbnails,
+            media_dir=self.data_paths["media_dir"],
+            corel_preview=self.corel_preview,
+            preview_height=config.preview_height,
+        )
+        self.shot_editor = ScreenshotEditorPane(self.store, recent_colors=config.recent_colors)
+
+        # LEFT COLUMN: Windows File Explorer-style navigation pane
+        self.nav_pane = ExplorerNavPane(
+            self.thumbnails.win_icons,
+            config.library_root,
+            show_hidden_items=config.show_hidden_items,
+        )
+        self.nav_pane.folder_selected.connect(self._on_nav_folder_selected)
+        self.nav_pane.status_message.connect(self._show_temp_message)
+
+        self.left_panel = QWidget()
+        self.left_panel.setObjectName("sidePanel")
+        self.left_panel.setMinimumWidth(195)
+        left_lay = QVBoxLayout(self.left_panel)
+        left_lay.setContentsMargins(6, 6, 4, 6)
+        left_lay.setSpacing(4)
+
+        f_hdr_row = QHBoxLayout()
+        f_hdr_row.setContentsMargins(2, 0, 2, 0)
+        f_hdr_row.setSpacing(5)
+        f_ico = QLabel()
+        f_ico.setPixmap(lucide_pixmap("folder", color="#8B8B8B", size=12))
+        f_ico.setFixedSize(14, 14)
+        f_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        f_hdr_row.addWidget(f_ico)
+        f_hdr = QLabel("EXPLORER")
+        f_hdr.setObjectName("sectionHdr")
+        f_hdr_row.addWidget(f_hdr)
+        f_hdr_row.addStretch()
+        left_lay.addLayout(f_hdr_row)
+        left_lay.addWidget(self.nav_pane, 1)
+
+        # MIDDLE STACK:
+        #   0: Files (top) + resizable splitter + persistent Workspace (bottom)
+        #   1: Jobs & Groups board (left groups list + right board)
+        #   2: Global Search (Ctrl+F)
+        #   3: Links & Mentions
+        self.explorer.setMinimumHeight(140)
+        self.workspace.setMinimumHeight(160)
+        self.mid_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.mid_splitter.setChildrenCollapsible(False)
+        self.mid_splitter.addWidget(self.explorer)
+        self.mid_splitter.addWidget(self.workspace)
+        self.mid_splitter.setCollapsible(0, False)
+        self.mid_splitter.setCollapsible(1, False)
+        self.mid_splitter.setStretchFactor(0, 1)
+        self.mid_splitter.setStretchFactor(1, 2)
+        self.mid_splitter.setSizes(self._sanitize_mid_sizes(config.mid_splitter_sizes))
+
+        # Wrap mid_splitter with a slim bottom restore strip shown whenever Workspace is hidden
+        self.ws_restore_strip = QFrame()
+        self.ws_restore_strip.setObjectName("sidePanel")
+        self.ws_restore_strip.setFixedHeight(26)
+        self.ws_restore_strip.setStyleSheet("QFrame#sidePanel { border-top: 1px solid #2B2B2B; }")
+        wrs_lay = QHBoxLayout(self.ws_restore_strip)
+        wrs_lay.setContentsMargins(6, 1, 6, 1)
+        wrs_lay.setSpacing(6)
+        self.ws_restore_btn = QPushButton("Workspace")
+        self.ws_restore_btn.setObjectName("iconBtn")
+        self.ws_restore_btn.setIcon(lucide_icon("panel-bottom", size=14))
+        self.ws_restore_btn.setFixedHeight(22)
+        self.ws_restore_btn.setToolTip("Show Workspace Panel")
+        self.ws_restore_btn.clicked.connect(lambda: self._toggle_workspace_panel(True))
+        wrs_lay.addWidget(self.ws_restore_btn)
+        wrs_lay.addStretch(1)
+        self.ws_restore_strip.setVisible(False)
+
+        home_mid_wrap = QWidget()
+        hmw_lay = QVBoxLayout(home_mid_wrap)
+        hmw_lay.setContentsMargins(0, 0, 0, 0)
+        hmw_lay.setSpacing(0)
+        hmw_lay.addWidget(self.mid_splitter, 1)
+        hmw_lay.addWidget(self.ws_restore_strip)
+
+        def _make_back_btn() -> QPushButton:
+            b = QPushButton("Back to Files (Esc)")
+            b.setIcon(lucide_icon("arrow-left", size=14))
+            b.setToolTip("Return to the main screen (Esc)")
+            b.clicked.connect(self.return_to_files)
+            return b
+
+        jobs_view = QWidget()
+        jv_lay = QVBoxLayout(jobs_view)
+        jv_lay.setContentsMargins(6, 6, 6, 6)
+        jv_top = QHBoxLayout()
+        jv_top.addWidget(_make_back_btn())
+        jv_top.addStretch()
+        jv_lay.addLayout(jv_top)
+        jv_split = QSplitter(Qt.Orientation.Horizontal)
+        jv_split.setChildrenCollapsible(False)
+        jv_split.addWidget(self.groups_list)
+        jv_split.addWidget(self.job_board)
+        jv_split.setSizes([230, 560])
+        jv_lay.addWidget(jv_split, 1)
+
+        search_view = QWidget()
+        sv_lay = QVBoxLayout(search_view)
+        sv_lay.setContentsMargins(6, 6, 6, 6)
+        sv_top = QHBoxLayout()
+        sv_top.addWidget(_make_back_btn())
+        sv_top.addStretch()
+        sv_lay.addLayout(sv_top)
+        sv_lay.addWidget(self.search_pane, 1)
+
+        links_view = QWidget()
+        lv_lay = QVBoxLayout(links_view)
+        lv_lay.setContentsMargins(6, 6, 6, 6)
+        lv_top = QHBoxLayout()
+        lv_top.addWidget(_make_back_btn())
+        lv_top.addStretch()
+        lv_lay.addLayout(lv_top)
+        lv_lay.addWidget(self.links_pane, 1)
+
+        self.center_stack = QStackedWidget()
+        self.center_stack.addWidget(home_mid_wrap)       # 0: Files + Workspace
+        self.center_stack.addWidget(jobs_view)           # 1: Jobs & Groups
+        self.center_stack.addWidget(search_view)         # 2: Search
+        self.center_stack.addWidget(links_view)          # 3: Links
+        self.center_stack.addWidget(self.shot_editor)    # 4: Screenshot / Image Editor
+
+        # RIGHT COLUMN: Workspace-owned panel (title, @-note, labels, SINGLE blue Save Prompt button)
+        self.workspace_inspector = WorkspaceInspectorPane(self.store, self.thumbnails)
+        self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
+        self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
+        self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
+        self.workspace_inspector.status_message.connect(self._show_temp_message)
+        self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
+
+        self.right_panel = QWidget()
+        self.right_panel.setObjectName("rightPanel")
+        self.right_panel.setMinimumWidth(320)
+        right_lay = QVBoxLayout(self.right_panel)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.addWidget(self.workspace_inspector, 1)
+
+        self.center_stack.setMinimumWidth(420)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.left_panel)
+        self.splitter.addWidget(self.center_stack)
+        self.splitter.addWidget(self.right_panel)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, False)
+        self.splitter.setCollapsible(2, False)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 3)
+        self.splitter.setStretchFactor(2, 1)
+        self.splitter.setSizes(self._sanitize_splitter_sizes(config.splitter_sizes))
+        self.splitter.splitterMoved.connect(lambda _p, _i: cancel_animation(self.splitter, "splitter"))
+        self.mid_splitter.splitterMoved.connect(lambda _p, _i: cancel_animation(self.mid_splitter, "splitter"))
+
+        # Slim vertical restore strips shown ONLY when left or right panel is hidden
+        self.left_restore_strip = QFrame()
+        self.left_restore_strip.setObjectName("sidePanel")
+        self.left_restore_strip.setFixedWidth(28)
+        self.left_restore_strip.setStyleSheet("QFrame#sidePanel { border-right: 1px solid #2B2B2B; }")
+        lrs_lay = QVBoxLayout(self.left_restore_strip)
+        lrs_lay.setContentsMargins(2, 6, 2, 6)
+        self.left_restore_btn = QPushButton()
+        self.left_restore_btn.setObjectName("iconBtn")
+        self.left_restore_btn.setIcon(lucide_icon("panel-left", size=14))
+        self.left_restore_btn.setFixedSize(24, 24)
+        self.left_restore_btn.setToolTip("Show Folders Panel (Ctrl+B)")
+        self.left_restore_btn.clicked.connect(lambda: self._toggle_folders_panel(True))
+        lrs_lay.addWidget(self.left_restore_btn)
+        lrs_lay.addStretch(1)
+        self.left_restore_strip.setVisible(False)
+
+        self.right_restore_strip = QFrame()
+        self.right_restore_strip.setObjectName("sidePanel")
+        self.right_restore_strip.setFixedWidth(28)
+        self.right_restore_strip.setStyleSheet("QFrame#sidePanel { border-left: 1px solid #2B2B2B; }")
+        rrs_lay = QVBoxLayout(self.right_restore_strip)
+        rrs_lay.setContentsMargins(2, 6, 2, 6)
+        self.right_restore_btn = QPushButton()
+        self.right_restore_btn.setObjectName("iconBtn")
+        self.right_restore_btn.setIcon(lucide_icon("panel-right", size=14))
+        self.right_restore_btn.setFixedSize(24, 24)
+        self.right_restore_btn.setToolTip("Show Labels Panel")
+        self.right_restore_btn.clicked.connect(lambda: self._toggle_labels_panel(True))
+        rrs_lay.addWidget(self.right_restore_btn)
+        rrs_lay.addStretch(1)
+        self.right_restore_strip.setVisible(False)
+
+        # Startup banner shown if the app reopens with any main panel hidden
+        self.restore_layout_banner = QFrame()
+        self.restore_layout_banner.setObjectName("wsUndoBanner")
+        self.restore_layout_banner.setFixedHeight(32)
+        self.restore_layout_banner.setVisible(False)
+        rlb_lay = QHBoxLayout(self.restore_layout_banner)
+        rlb_lay.setContentsMargins(10, 2, 8, 2)
+        rlb_lay.setSpacing(8)
+        rlb_ico = QLabel()
+        rlb_ico.setPixmap(lucide_pixmap("info", color="#4FC1FF", size=14))
+        rlb_lay.addWidget(rlb_ico)
+        self.restore_layout_label = QLabel("Some panels are hidden.")
+        rlb_lay.addWidget(self.restore_layout_label, 1)
+        self.restore_layout_btn = QPushButton("Restore layout")
+        self.restore_layout_btn.setObjectName("primaryBtn")
+        self.restore_layout_btn.setFixedHeight(23)
+        self.restore_layout_btn.setStyleSheet("padding: 1px 10px; font-size: 8pt;")
+        self.restore_layout_btn.setToolTip("Show all main panels without changing folder or workspace (Alt+Home)")
+        self.restore_layout_btn.clicked.connect(self.go_home_layout)
+        rlb_lay.addWidget(self.restore_layout_btn)
+        rlb_close = QPushButton()
+        rlb_close.setObjectName("iconBtn")
+        rlb_close.setIcon(lucide_icon("x", size=12))
+        rlb_close.setFixedSize(22, 22)
+        rlb_close.setToolTip("Dismiss")
+        rlb_close.clicked.connect(lambda: self.restore_layout_banner.setVisible(False))
+        rlb_lay.addWidget(rlb_close)
+
+        shell_row = QHBoxLayout()
+        shell_row.setContentsMargins(0, 0, 0, 0)
+        shell_row.setSpacing(0)
+        shell_row.addWidget(self.left_restore_strip)
+        shell_row.addWidget(self.splitter, 1)
+        shell_row.addWidget(self.right_restore_strip)
+
+        central = QWidget()
+        c_lay = QVBoxLayout(central)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(0)
+        c_lay.addWidget(self.restore_layout_banner)
+        c_lay.addLayout(shell_row, 1)
+        self.setCentralWidget(central)
+
+        # Apply saved panel visibility & show Restore layout banner if any main panel starts hidden
+        self._apply_panel_visibility(
+            left=bool(config.left_panel_visible),
+            workspace=bool(config.workspace_panel_visible),
+            right=bool(config.right_panel_visible),
+            persist=False,
+        )
+        hidden_on_start = [
+            name
+            for name, vis in (
+                ("Folders", bool(config.left_panel_visible)),
+                ("Workspace", bool(config.workspace_panel_visible)),
+                ("Labels", bool(config.right_panel_visible)),
+            )
+            if not vis
+        ]
+        if hidden_on_start:
+            self.restore_layout_label.setText(
+                f"Hidden panel(s): {', '.join(hidden_on_start)}. Click Restore layout to show all panels."
+            )
+            self.restore_layout_banner.setVisible(True)
+
+        self.inspector.more_details.set_expanded(config.more_details_expanded)
+        self.workspace_inspector.more_details.set_expanded(config.ws_more_details_expanded)
+        self.workspace_inspector.more_details.toggled.connect(self._on_ws_more_details_toggled)
+        self.search_pane.more_filters.set_expanded(config.more_filters_expanded)
+
+        self._build_status_bar()
+        self._build_menu_bar()
+        self._build_shortcuts()
+        self._apply_current_theme()
+
+        # Install ~1s hover tooltip delay + disabled-widget tooltip support
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            self._tooltip_filter = install_tooltip_policy(app)
+        enable_tooltips_recursively(self)
+
+        # Apply remembered thumbnail scales
+        self.explorer.set_thumb_scale(getattr(config, "explorer_thumb_scale", 1.0))
+        self.workspace.set_thumb_scale(getattr(config, "workspace_thumb_scale", 1.0))
+
+        # Install event filter for mouse side buttons + guarded trackpad swipe + context-aware zoom
+        self._nav_filter = _NavEventFilter(self)
+        self._zoom_filter = _ZoomEventFilter(self)
+        if app is not None:
+            app.installEventFilter(self._nav_filter)
+            app.installEventFilter(self._zoom_filter)
+
+        # Brief auto-hiding zoom pill in status bar
+        self._zoom_hide_timer = QTimer(self)
+        self._zoom_hide_timer.setSingleShot(True)
+        self._zoom_hide_timer.setInterval(1600)
+        self._zoom_hide_timer.timeout.connect(lambda: self.zoom_badge.setVisible(False))
+
+        # Signal wiring
+        self.explorer.selection_changed.connect(self._on_selection_changed)
+        self.explorer.folder_changed.connect(self._on_folder_changed)
+        self.explorer.file_activated.connect(self._on_file_activated)
+        self.explorer.add_to_job_requested.connect(self._add_paths_to_job_dialog)
+        self.explorer.link_files_requested.connect(self._link_selected_files_dialog)
+        self.explorer.status_message.connect(self._show_temp_message)
+
+        self.workspace.item_selected.connect(self._on_workspace_item_selected)
+        self.workspace.item_edit_requested.connect(self._open_image_editor)
+        self.workspace.item_note_requested.connect(self._open_item_note_dialog)
+        self.workspace.workspace_changed.connect(self._on_workspace_changed)
+        self.workspace.active_workspace_changed.connect(self._on_active_workspace_changed)
+        self.workspace.sidebar_state_changed.connect(self._on_ws_sidebar_state_changed)
+        self.workspace.status_message.connect(self._show_temp_message)
+
+        self.shot_editor.closed.connect(self.return_to_files)
+        self.shot_editor.state_saved.connect(lambda _k, _id: self.workspace.refresh())
+        self.shot_editor.side_panel_state_changed.connect(self._on_editor_side_state_changed)
+        self.shot_editor.status_hint.connect(self._on_editor_status_hint)
+        self.shot_editor.set_side_panel_width(config.editor_side_width)
+        self.shot_editor.set_side_panel_visible(config.editor_side_visible)
+        self._editor_sc_filter = _EditorShortcutFilter(self)
+        if app is not None:
+            app.installEventFilter(self._editor_sc_filter)
+
+        self.inspector.saved.connect(self._on_label_saved)
+        self.inspector.status_message.connect(self._show_temp_message)
+        self.inspector.file_id_changed.connect(self._on_active_file_id_changed)
+        self.inspector.reference_clicked.connect(self._jump_to_reference)
+        self.inspector.back_requested.connect(self._jump_back)
+        self.inspector.bulk_add_to_job_requested.connect(self._add_paths_to_job_dialog)
+        self.inspector.bulk_updated.connect(self._on_bulk_updated)
+        self.inspector.save_prompt_requested.connect(self._save_prompt_bundle)
+        self.inspector.screenshot_updated.connect(lambda _sid: self.workspace.refresh())
+        self.inspector.preview_height_changed.connect(self._on_preview_height_changed)
+
+        self.links_pane.open_file_requested.connect(self._jump_to_reference)
+        self.links_pane.open_group_requested.connect(self._open_group_board)
+        self.links_pane.groups_changed.connect(self._refresh_groups_everywhere)
+        self.links_pane.status_message.connect(self._show_temp_message)
+
+        self.groups_list.group_selected.connect(self._open_group_board)
+        self.groups_list.groups_changed.connect(self._refresh_groups_everywhere)
+
+        self.job_board.open_file_requested.connect(self._jump_to_reference)
+        self.job_board.open_in_workspace_requested.connect(self.open_job_in_workspace)
+        self.job_board.groups_changed.connect(self._refresh_groups_everywhere)
+        self.job_board.status_message.connect(self._show_temp_message)
+
+        self.search_pane.open_file_requested.connect(self._jump_to_reference)
+
+        self._update_counts(0)
+        if self.explorer.current_folder:
+            self._push_history({"kind": "folder", "path": self.explorer.current_folder})
+        if recovered_from_crash:
+            self._show_temp_message(
+                "Previous session did not close cleanly — database recovered automatically.",
+                8000,
+            )
+        if not config.first_run_guide_shown:
+            config.first_run_guide_shown = True
+            config.save(data_paths["root"])
+            QTimer.singleShot(250, self._show_quick_guide)
+
+    def _build_menu_bar(self) -> None:
+        """Native QMainWindow menu bar with Home icon as its first action (never uses setMenuWidget)."""
+        mb = self.menuBar()
+        mb.clear()
+
+        # Always-visible Home icon directly inside the native QMenuBar (safe with C++ QMainWindow::menuBar())
+        self.home_layout_action = mb.addAction(lucide_icon("house", size=14), "")
+        self.home_layout_action.setToolTip(
+            "Home Layout (Alt+Home) — Return to main screen with all panels (keeps current folder & workspace)"
+        )
+        self.home_layout_action.triggered.connect(self.go_home_layout)
+
+        # ---------------- FILE ----------------
+        self.menu_file = mb.addMenu("&File")
+        self.act_add_files = self.menu_file.addAction("Add Files to Workspace…")
+        self.act_add_files.triggered.connect(self._browse_add_files_to_workspace)
+        self.act_open_corel = self.menu_file.addAction("Open in CorelDRAW")
+        self.act_open_corel.triggered.connect(self._menu_open_corel)
+        self.act_open_default = self.menu_file.addAction("Open in Default App")
+        self.act_open_default.triggered.connect(self._menu_open_default)
+        self.menu_file.addSeparator()
+        self.menu_workspace = self.menu_file.addMenu("Workspace")
+        self.act_ws_new = self.menu_workspace.addAction("New Workspace…")
+        self.act_ws_new.triggered.connect(lambda: self.workspace.create_workspace_dialog(is_temp=False))
+        self.act_ws_temp = self.menu_workspace.addAction("New Temporary Workspace")
+        self.act_ws_temp.triggered.connect(self.workspace.create_temporary_workspace)
+        self.act_ws_rename = self.menu_workspace.addAction("Rename Workspace…")
+        self.act_ws_rename.triggered.connect(lambda: self.workspace.rename_workspace_dialog())
+        self.act_ws_duplicate = self.menu_workspace.addAction("Duplicate Workspace")
+        self.act_ws_duplicate.triggered.connect(lambda: self.workspace.duplicate_workspace())
+        self.menu_workspace.addSeparator()
+        self.act_ws_add_selected = self.menu_workspace.addAction("Add Selected Files")
+        self.act_ws_add_selected.triggered.connect(self.workspace.add_current_selection)
+        self.act_ws_paste_shot = self.menu_workspace.addAction("Paste Files or Screenshot")
+        self.act_ws_paste_shot.triggered.connect(self.workspace.paste_from_clipboard)
+        self.act_ws_clear = self.menu_workspace.addAction("Clear Workspace…")
+        self.act_ws_clear.triggered.connect(self.workspace.clear_with_confirm)
+        self.menu_workspace.addSeparator()
+        self.act_ws_delete = self.menu_workspace.addAction("Delete Workspace…")
+        self.act_ws_delete.triggered.connect(lambda: self.workspace.delete_workspace_with_confirm())
+        self.act_ws_undo_delete = self.menu_workspace.addAction("Undo Remove / Delete")
+        self.act_ws_undo_delete.triggered.connect(self.workspace.undo_last_removal)
+        self.menu_workspace.addSeparator()
+        self.act_ws_toggle_list = self.menu_workspace.addAction("Expand Workspace List")
+        self.act_ws_toggle_list.setCheckable(True)
+        self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_expanded())
+        self.act_ws_toggle_list.triggered.connect(self.workspace.set_sidebar_visible)
+        self.menu_file.addSeparator()
+        self.act_save_prompt = self.menu_file.addAction("Save Prompt")
+        self.act_save_prompt.setShortcut(QKeySequence("Ctrl+S"))
+        self.act_save_prompt.triggered.connect(self._save_prompt_bundle)
+        self.act_open_output = self.menu_file.addAction("Open Output Folder")
+        self.act_open_output.triggered.connect(self._open_output_folder)
+        self.menu_file.addSeparator()
+        self.act_backup_now = self.menu_file.addAction("Backup Now")
+        self.act_backup_now.triggered.connect(self._backup_now)
+        self.act_restore_backup = self.menu_file.addAction("Restore Backup…")
+        self.act_restore_backup.triggered.connect(self._open_settings_backups)
+        self.menu_file.addSeparator()
+        self.act_exit = self.menu_file.addAction("Exit")
+        self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
+        self.act_exit.triggered.connect(self.close)
+        self.menu_file.aboutToShow.connect(self._update_file_menu_state)
+
+        # ---------------- EDIT ----------------
+        self.menu_edit = mb.addMenu("&Edit")
+        self.act_undo = self.menu_edit.addAction("Undo")
+        self.act_undo.setShortcut(QKeySequence("Ctrl+Z"))
+        self.act_undo.triggered.connect(self._undo_last_edit)
+        self.act_redo = self.menu_edit.addAction("Redo")
+        self.act_redo.setShortcut(QKeySequence("Ctrl+Y"))
+        self.act_redo.triggered.connect(self._redo_last_edit)
+        self.menu_edit.addSeparator()
+        self.act_cut = self.menu_edit.addAction("Cut")
+        self.act_cut.setShortcut(QKeySequence("Ctrl+X"))
+        self.act_cut.triggered.connect(self._on_cut_action)
+        self.act_copy = self.menu_edit.addAction("Copy")
+        self.act_copy.setShortcut(QKeySequence("Ctrl+C"))
+        self.act_copy.triggered.connect(self._on_copy_shortcut)
+        self.act_paste = self.menu_edit.addAction("Paste")
+        self.act_paste.setShortcut(QKeySequence("Ctrl+V"))
+        self.act_paste.triggered.connect(self._on_paste_shortcut)
+        self.act_duplicate = self.menu_edit.addAction("Duplicate")
+        self.act_duplicate.setShortcut(QKeySequence("Ctrl+D"))
+        self.act_duplicate.triggered.connect(self._on_duplicate_action)
+        self.act_delete = self.menu_edit.addAction("Delete")
+        self.act_delete.setShortcut(QKeySequence("Delete"))
+        self.act_delete.triggered.connect(self._on_delete_action)
+        self.menu_edit.addSeparator()
+        self.act_select_all = self.menu_edit.addAction("Select All")
+        self.act_select_all.setShortcut(QKeySequence("Ctrl+A"))
+        self.act_select_all.triggered.connect(self._on_select_all_action)
+        self.act_find = self.menu_edit.addAction("Find All Files")
+        self.act_find.setShortcut(QKeySequence("Ctrl+F"))
+        self.act_find.triggered.connect(self._open_search)
+        self.menu_edit.addSeparator()
+        self.act_edit_label_panel = self.menu_edit.addAction("Edit Label Panel…")
+        self.act_edit_label_panel.triggered.connect(self._open_label_panel_editor)
+        self.menu_edit.aboutToShow.connect(self._update_edit_menu_state)
+
+        # ---------------- VIEW ----------------
+        self.menu_view = mb.addMenu("&View")
+        self.act_view_list = self.menu_view.addAction("List")
+        self.act_view_list.setCheckable(True)
+        self.act_view_list.triggered.connect(lambda: (self.return_to_files(), self.explorer.set_view_mode("list")))
+        self.act_view_thumbs = self.menu_view.addAction("Thumbnails")
+        self.act_view_thumbs.setCheckable(True)
+        self.act_view_thumbs.triggered.connect(lambda: (self.return_to_files(), self.explorer.set_view_mode("grid")))
+        self.menu_sort = self.menu_view.addMenu("Sort")
+        for idx in range(self.explorer.sort_combo.count()):
+            lbl = self.explorer.sort_combo.itemText(idx)
+            a = self.menu_sort.addAction(lbl)
+            a.triggered.connect(lambda _c=False, i=idx: self.explorer.sort_combo.setCurrentIndex(i))
+        self.act_refresh = self.menu_view.addAction("Refresh")
+        self.act_refresh.setShortcut(QKeySequence("F5"))
+        self.act_refresh.triggered.connect(self.explorer.refresh)
+        self.act_show_hidden = self.menu_view.addAction("Show Hidden Items")
+        self.act_show_hidden.setCheckable(True)
+        self.act_show_hidden.setChecked(self.config.show_hidden_items)
+        self.act_show_hidden.toggled.connect(self._toggle_show_hidden_items)
+        self.menu_view.addSeparator()
+        self.act_zoom_in = self.menu_view.addAction("Zoom In")
+        self.act_zoom_in.setShortcut(QKeySequence("Ctrl++"))
+        self.act_zoom_in.triggered.connect(lambda: self.dispatch_zoom("in", use_pointer=False))
+        self.act_zoom_out = self.menu_view.addAction("Zoom Out")
+        self.act_zoom_out.setShortcut(QKeySequence("Ctrl+-"))
+        self.act_zoom_out.triggered.connect(lambda: self.dispatch_zoom("out", use_pointer=False))
+        self.act_zoom_fit = self.menu_view.addAction("Zoom Reset / Fit")
+        self.act_zoom_fit.setShortcut(QKeySequence("Ctrl+0"))
+        self.act_zoom_fit.triggered.connect(lambda: self.dispatch_zoom("reset", use_pointer=False))
+        self.menu_view.addSeparator()
+        self.act_toggle_folders = self.menu_view.addAction("Show Folders Panel")
+        self.act_toggle_folders.setCheckable(True)
+        self.act_toggle_folders.setChecked(True)
+        self.act_toggle_folders.setShortcut(QKeySequence("Ctrl+B"))
+        self.act_toggle_folders.toggled.connect(self._toggle_folders_panel)
+        self.act_toggle_workspace = self.menu_view.addAction("Show Workspace Panel")
+        self.act_toggle_workspace.setCheckable(True)
+        self.act_toggle_workspace.setChecked(True)
+        self.act_toggle_workspace.toggled.connect(self._toggle_workspace_panel)
+        self.act_toggle_labels = self.menu_view.addAction("Show Labels Panel")
+        self.act_toggle_labels.setCheckable(True)
+        self.act_toggle_labels.setChecked(True)
+        self.act_toggle_labels.toggled.connect(self._toggle_labels_panel)
+        self.act_home_layout = self.menu_view.addAction("Home Layout (Show All Panels)")
+        self.act_home_layout.setShortcut(QKeySequence("Alt+Home"))
+        self.act_home_layout.triggered.connect(self.go_home_layout)
+        self.act_reset_layout = self.menu_view.addAction("Reset Layout")
+        self.act_reset_layout.triggered.connect(self.reset_layout)
+        self.menu_view.addSeparator()
+        self.menu_theme = self.menu_view.addMenu("Theme")
+        self.theme_actions: dict[str, QAction] = {}
+        for mode, lbl in (("dark_modern", "Dark Modern (default)"), ("system", "Follow System"), ("light", "Light")):
+            a = self.menu_theme.addAction(lbl)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _c=False, m=mode: self._set_theme(m))
+            self.theme_actions[mode] = a
+        self.act_fullscreen = self.menu_view.addAction("Full Screen")
+        self.act_fullscreen.setCheckable(True)
+        self.act_fullscreen.setShortcut(QKeySequence("F11"))
+        self.act_fullscreen.triggered.connect(self._toggle_fullscreen)
+        self.menu_view.aboutToShow.connect(self._update_view_menu_state)
+
+        # ---------------- GO ----------------
+        self.menu_go = mb.addMenu("&Go")
+        self.act_go_back = self.menu_go.addAction("Back")
+        self.act_go_back.setShortcut(QKeySequence("Alt+Left"))
+        self.act_go_back.triggered.connect(self.nav_back)
+        self.act_go_fwd = self.menu_go.addAction("Forward")
+        self.act_go_fwd.setShortcut(QKeySequence("Alt+Right"))
+        self.act_go_fwd.triggered.connect(self.nav_forward)
+        self.act_go_up = self.menu_go.addAction("Up One Folder")
+        self.act_go_up.setShortcut(QKeySequence("Alt+Up"))
+        self.act_go_up.triggered.connect(self.explorer.go_up)
+        self.menu_go.addSeparator()
+        self.act_go_home = self.menu_go.addAction("Library Home")
+        self.act_go_home.triggered.connect(self._go_library_root)
+        self.act_go_folder = self.menu_go.addAction("Go to Folder…")
+        self.act_go_folder.setShortcut(QKeySequence("Ctrl+L"))
+        self.act_go_folder.triggered.connect(self._go_to_folder_prompt)
+        self.menu_go.aboutToShow.connect(self._update_go_menu_state)
+
+        # ---------------- ANNOTATE ----------------
+        self.menu_annotate = mb.addMenu("&Annotate")
+        from app.ui.screenshot_editor import TOOLS
+
+        self.annotate_tool_actions: dict[str, QAction] = {}
+        for key, label in TOOLS:
+            a = self.menu_annotate.addAction(label)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _c=False, k=key: self.shot_editor.set_tool(k))
+            self.annotate_tool_actions[key] = a
+        self.menu_annotate.addSeparator()
+        self.act_clear_crop = self.menu_annotate.addAction("Clear Crop")
+        self.act_clear_crop.triggered.connect(self.shot_editor.clear_crop)
+        self.menu_annotate.aboutToShow.connect(self._update_annotate_menu_state)
+        # Show the Annotate menu ONLY while the Screenshot Editor is open
+        self.menu_annotate.menuAction().setVisible(False)
+
+        # ---------------- TOOLS ----------------
+        self.menu_tools = mb.addMenu("&Tools")
+        self.act_jobs = self.menu_tools.addAction("Jobs & Groups")
+        self.act_jobs.triggered.connect(lambda: self._switch_center_view(1))
+        self.act_links = self.menu_tools.addAction("Links & Mentions")
+        self.act_links.triggered.connect(lambda: (self.links_pane.refresh(), self._switch_center_view(3)))
+        self.act_tools_search = self.menu_tools.addAction("Search All Files")
+        self.act_tools_search.triggered.connect(self._open_search)
+        self.menu_tools.addSeparator()
+        self.act_elem_types = self.menu_tools.addAction("Element Types…")
+        self.act_elem_types.triggered.connect(self._open_element_types)
+        self.act_quick_open = self.menu_tools.addAction("Quick Open…")
+        self.act_quick_open.setShortcut(QKeySequence("Ctrl+P"))
+        self.act_quick_open.triggered.connect(self._open_quick_open)
+        self.act_commands = self.menu_tools.addAction("Command Palette…")
+        self.act_commands.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        self.act_commands.triggered.connect(self._open_command_palette)
+        self.menu_tools.addSeparator()
+        self.act_settings = self.menu_tools.addAction("Settings & Backups…")
+        self.act_settings.setShortcut(QKeySequence("Ctrl+,"))
+        self.act_settings.triggered.connect(self._open_settings_backups)
+
+        # ---------------- HELP ----------------
+        self.menu_help = mb.addMenu("&Help")
+        self.act_guide = self.menu_help.addAction("Quick Guide")
+        self.act_guide.triggered.connect(self._show_quick_guide)
+        self.act_shortcuts = self.menu_help.addAction("Keyboard Shortcuts")
+        self.act_shortcuts.triggered.connect(self._show_shortcuts_dialog)
+        self.menu_help.addSeparator()
+        self.act_about = self.menu_help.addAction("About")
+        self.act_about.triggered.connect(self._show_about)
+
+    def _update_file_menu_state(self) -> None:
+        sel = self.explorer.selected_file_paths()
+        has_file = len(sel) >= 1
+        ws_id = self.workspace.active_workspace_id()
+        self.act_open_corel.setEnabled(has_file)
+        self.act_open_default.setEnabled(has_file)
+        self.act_ws_add_selected.setEnabled(has_file)
+        has_ws_items = len(self.store.list_workspace_items(ws_id)) > 0
+        self.act_ws_clear.setEnabled(has_ws_items)
+        self.act_save_prompt.setEnabled(has_ws_items)
+        self.act_ws_undo_delete.setEnabled(self.workspace.can_undo_delete())
+        self.act_ws_toggle_list.blockSignals(True)
+        self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_visible())
+        self.act_ws_toggle_list.blockSignals(False)
+
+    def _update_edit_menu_state(self) -> None:
+        editing_img = self.is_editor_active()
+        focus = QApplication.focusWidget()
+        in_text = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
+        has_mark = editing_img and bool(self.shot_editor.canvas._selected_id)
+        has_files = bool(self.explorer.selected_file_paths()) or (self.workspace.selected_file_path() is not None)
+        self.act_undo.setEnabled(
+            (editing_img and bool(self.shot_editor._undo_stack))
+            or (
+                not editing_img
+                and (in_text or bool(self.inspector._undo_stack) or self.workspace.can_undo_delete())
+            )
+        )
+        self.act_redo.setEnabled(editing_img and bool(self.shot_editor._redo_stack))
+        self.act_cut.setEnabled(in_text or (not editing_img and has_files))
+        self.act_copy.setEnabled(in_text or has_mark or (not editing_img and has_files))
+        self.act_paste.setEnabled(in_text or (editing_img and self.shot_editor._clipboard_mark is not None) or True)
+        self.act_duplicate.setEnabled(has_mark)
+        self.act_delete.setEnabled(has_mark)
+        self.act_select_all.setEnabled(in_text or (self.center_stack.currentIndex() == 0))
+
+    def _update_view_menu_state(self) -> None:
+        self.act_view_list.setChecked(self.explorer.view_mode == "list")
+        self.act_view_thumbs.setChecked(self.explorer.view_mode == "grid")
+        self.act_show_hidden.blockSignals(True)
+        self.act_show_hidden.setChecked(self.explorer.show_hidden_items())
+        self.act_show_hidden.blockSignals(False)
+        editing = self.is_editor_active()
+        # Context-aware zoom stays available everywhere (image, thumbnails, or whole UI)
+        self.act_zoom_in.setEnabled(True)
+        self.act_zoom_out.setEnabled(True)
+        self.act_zoom_fit.setEnabled(True)
+        self.act_toggle_folders.blockSignals(True)
+        self.act_toggle_workspace.blockSignals(True)
+        self.act_toggle_labels.blockSignals(True)
+        self.act_toggle_folders.setChecked(self.left_panel.isVisible())
+        self.act_toggle_workspace.setChecked(self.workspace.isVisible())
+        self.act_toggle_labels.setChecked(self.right_panel.isVisible())
+        self.act_toggle_folders.setEnabled(not editing)
+        self.act_toggle_workspace.setEnabled(not editing)
+        self.act_toggle_labels.setEnabled(not editing)
+        self.act_toggle_folders.blockSignals(False)
+        self.act_toggle_workspace.blockSignals(False)
+        self.act_toggle_labels.blockSignals(False)
+        cur_theme = self.config.theme or "dark_modern"
+        for mode, act in self.theme_actions.items():
+            act.setChecked(mode == cur_theme)
+        self.act_fullscreen.setChecked(self.isFullScreen())
+
+    def _update_go_menu_state(self) -> None:
+        self.act_go_back.setEnabled(
+            self.center_stack.currentIndex() != 0 or self._nav_index > 0
+        )
+        self.act_go_fwd.setEnabled(
+            self.center_stack.currentIndex() == 0
+            and (self._nav_index + 1 < len(self._nav_history))
+        )
+        cur = self.explorer.current_folder
+        self.act_go_up.setEnabled(bool(cur and str(Path(cur).parent) != cur))
+
+    def _update_annotate_menu_state(self) -> None:
+        editing = self.is_editor_active()
+        active_tool = self.shot_editor.canvas._active_tool
+        for key, act in self.annotate_tool_actions.items():
+            act.setEnabled(editing)
+            act.setChecked(editing and key == active_tool)
+        self.act_clear_crop.setEnabled(editing and self.shot_editor._crop is not None)
+
+    def _browse_add_files_to_workspace(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "Add Files to Workspace (Paths Only)")
+        if files:
+            self.workspace.add_files([Path(f) for f in files])
+
+    def _menu_open_corel(self) -> None:
+        sel = self.explorer.selected_file_paths()
+        if sel:
+            _ok, msg = open_in_coreldraw(sel[0])
+            self._show_temp_message(msg)
+
+    def _menu_open_default(self) -> None:
+        sel = self.explorer.selected_file_paths()
+        if sel:
+            _ok, msg = open_in_default_app(sel[0])
+            self._show_temp_message(msg)
+
+    def _open_output_folder(self) -> None:
+        out = Path(self.config.export_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        _ok, msg = open_in_default_app(out)
+        self._show_temp_message(msg)
+
+    def _backup_now(self) -> None:
+        try:
+            self.inspector.flush_save()
+            self.job_board.flush_save()
+            self.store.checkpoint()
+            dest = create_backup(
+                self.data_paths["db_path"],
+                self.data_paths["media_dir"],
+                Path(self.config.backup_dir),
+                keep=self.config.backup_retention,
+                keep_daily_days=self.config.backup_daily_days,
+                label_suffix="manual",
+            )
+            self._show_temp_message(f"Backup saved: {dest}", 6000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Backup Failed", str(exc))
+
+    def _redo_last_edit(self) -> None:
+        if self.is_editor_active():
+            self.shot_editor.redo()
+
+    def _focus_in_workspace(self, focus: QWidget | None) -> bool:
+        return focus is not None and (focus is self.workspace or self.workspace.isAncestorOf(focus))
+
+    def _on_cut_action(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            if not focus.isReadOnly():
+                focus.cut()
+            return
+        if self.is_editor_active():
+            return
+        if self._focus_in_workspace(focus) and self.workspace.copy_selected_file_to_clipboard(is_cut=True):
+            return
+        if self.explorer.selected_file_paths():
+            self.explorer.copy_selected_to_clipboard(is_cut=True)
+            return
+        self.workspace.copy_selected_file_to_clipboard(is_cut=True)
+
+    def _on_duplicate_action(self) -> None:
+        if self.is_editor_active():
+            self.shot_editor.duplicate_selected_mark()
+
+    def _on_delete_action(self) -> None:
+        if self.is_editor_active():
+            self.shot_editor.delete_selected_mark()
+
+    def _on_select_all_action(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            focus.selectAll()
+            return
+        if self.center_stack.currentIndex() == 0:
+            if self.explorer.view_mode == "list":
+                self.explorer.table.selectAll()
+            else:
+                self.explorer.grid.selectAll()
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def _go_to_folder_prompt(self) -> None:
+        self.return_to_files()
+        self.explorer._show_path_editor()
+
+    def _show_shortcuts_dialog(self) -> None:
+        dlg = KeyboardShortcutsDialog(self.config.shortcut_overrides, parent=self)
+        if dlg.exec():
+            self.config.shortcut_overrides = dlg.get_overrides()
+            self.config.save(self.data_paths["root"])
+            self.apply_shortcuts()
+            self._show_temp_message("Keyboard shortcuts saved.")
+
+    def apply_shortcuts(self) -> None:
+        """Apply default + user-overridden shortcuts live to menus and screenshot editor."""
+        ov = self.config.shortcut_overrides or {}
+        action_map = (
+            ("command_palette", self.act_commands),
+            ("quick_open", self.act_quick_open),
+            ("toggle_left_panel", self.act_toggle_folders),
+            ("open_settings", self.act_settings),
+            ("save_prompt", self.act_save_prompt),
+            ("find_search", self.act_find),
+            ("go_folder", self.act_go_folder),
+            ("refresh_folder", self.act_refresh),
+            ("go_back", self.act_go_back),
+            ("go_forward", self.act_go_fwd),
+            ("go_up", self.act_go_up),
+            ("fullscreen", self.act_fullscreen),
+            ("exit_app", self.act_exit),
+            ("undo", self.act_undo),
+            ("redo", self.act_redo),
+            ("duplicate", self.act_duplicate),
+            ("delete", self.act_delete),
+            ("zoom_in", self.act_zoom_in),
+            ("zoom_out", self.act_zoom_out),
+            ("zoom_fit", self.act_zoom_fit),
+        )
+        for aid, act in action_map:
+            sc = effective_shortcut(aid, ov)
+            act.setShortcut(QKeySequence(sc) if sc else QKeySequence())
+        self.shot_editor.set_shortcut_labels(ov)
+
+    def _show_about(self) -> None:
+        QMessageBox.about(
+            self,
+            "About Labelit",
+            f"<b>Labelit v{__version__}</b><br><br>"
+            "Personal, offline Windows workspace for labeling design files, "
+            "annotating screenshots, and saving prompts without modifying originals.",
+        )
+
+    def _build_shortcuts(self) -> None:
+        # Shortcuts already on QMenu actions avoid Qt "ambiguous shortcut" conflicts;
+        # keep only non-menu shortcuts here.
+        QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+        self.apply_shortcuts()
+
+    def _build_status_bar(self) -> None:
+        from PySide6.QtWidgets import QSizePolicy
+
+        bar = QStatusBar()
+        bar.setMinimumHeight(22)
+        bar.setMaximumHeight(36)
+        bar.setSizeGripEnabled(False)
+        bar.setStyleSheet("QStatusBar { font-size: 8pt; padding: 0 4px; } QStatusBar::item { border: none; }")
+        self.setStatusBar(bar)
+        self.count_label = QLabel("")
+        self.count_label.setMinimumWidth(0)
+        self.count_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bar.messageChanged.connect(lambda msg: self.count_label.setVisible(not msg))
+        self.zoom_badge = QLabel("")
+        self.zoom_badge.setStyleSheet(
+            "color: #4FC1FF; background-color: #04395E; border: 1px solid #0078D4; "
+            "border-radius: 3px; padding: 0px 6px; font-size: 7.5pt; font-weight: 600;"
+        )
+        self.zoom_badge.setVisible(False)
+        bar.addPermanentWidget(self.zoom_badge)
+        self.autosave_label = QLabel("✓ Saved")
+        self.autosave_label.setStyleSheet("color: #73C991; padding: 0 6px;")
+        self.autosave_label.setToolTip("Changes save automatically")
+        self.offline_badge = QLabel()
+        self.offline_badge.setObjectName("offlineBadge")
+        from app.ui.icons import lucide_pixmap
+        from app.ui.visuals import ICON_OFFLINE
+
+        off_row = QWidget()
+        off_row.setObjectName("offlineBadge")
+        ol = QHBoxLayout(off_row)
+        ol.setContentsMargins(7, 1, 8, 1)
+        ol.setSpacing(4)
+        off_ico = QLabel()
+        off_ico.setPixmap(lucide_pixmap(ICON_OFFLINE, color="#73C991", size=11))
+        off_txt = QLabel("Offline")
+        off_txt.setStyleSheet("color: #73C991; font-size: 7.5pt; font-weight: 700;")
+        ol.addWidget(off_ico)
+        ol.addWidget(off_txt)
+        off_row.setToolTip("Fully offline — no cloud or telemetry. Original files are never modified.")
+        bar.addWidget(self.count_label, 1)
+        bar.addPermanentWidget(self.autosave_label)
+        bar.addPermanentWidget(off_row)
+
+    def _apply_menu_icons(self) -> None:
+        from app.ui.screenshot_editor import TOOL_ICON_MAP
+
+        # (menu icons mapped below)
+        mapping = [
+            (self.act_add_files, "folder-plus"),
+            (self.act_quick_open, "search"),
+            (self.act_open_corel, "external-link"),
+            (self.act_open_default, "file"),
+            (self.act_ws_new, "plus"),
+            (self.act_ws_temp, "clock"),
+            (self.act_ws_rename, "pencil"),
+            (self.act_ws_duplicate, "copy-plus"),
+            (self.act_ws_add_selected, "plus"),
+            (self.act_ws_paste_shot, "clipboard-paste"),
+            (self.act_ws_clear, "trash"),
+            (self.act_ws_delete, "trash"),
+            (self.act_ws_undo_delete, "undo-2"),
+            (self.act_ws_toggle_list, "panel-left"),
+            (self.act_save_prompt, "save"),
+            (self.act_open_output, "folder-output"),
+            (self.act_backup_now, "database-backup"),
+            (self.act_restore_backup, "rotate-ccw"),
+            (self.act_exit, "log-out"),
+            (self.act_undo, "undo-2"),
+            (self.act_redo, "redo-2"),
+            (self.act_cut, "scissors"),
+            (self.act_copy, "copy"),
+            (self.act_paste, "clipboard-paste"),
+            (self.act_duplicate, "copy-plus"),
+            (self.act_delete, "trash"),
+            (self.act_select_all, "square-check"),
+            (self.act_find, "search"),
+            (self.act_edit_label_panel, "sliders-horizontal"),
+            (self.act_view_list, "list"),
+            (self.act_view_thumbs, "layout-grid"),
+            (self.act_refresh, "refresh-cw"),
+            (self.act_zoom_in, "zoom-in"),
+            (self.act_zoom_out, "zoom-out"),
+            (self.act_zoom_fit, "maximize-2"),
+            (self.act_toggle_folders, "panel-left"),
+            (self.act_toggle_workspace, "panel-bottom"),
+            (self.act_toggle_labels, "panel-right"),
+            (self.act_reset_layout, "rotate-ccw"),
+            (self.act_fullscreen, "maximize-2"),
+            (self.act_go_back, "arrow-left"),
+            (self.act_go_fwd, "arrow-right"),
+            (self.act_go_up, "arrow-up"),
+            (self.act_go_home, "house"),
+            (self.act_go_folder, "folder-open"),
+            (self.act_clear_crop, "x"),
+            (self.act_jobs, "briefcase"),
+            (self.act_links, "link"),
+            (self.act_tools_search, "search"),
+            (self.act_elem_types, "tag"),
+            (self.act_commands, "terminal"),
+            (self.act_settings, "settings"),
+            (self.act_guide, "book-open"),
+            (self.act_shortcuts, "keyboard"),
+            (self.act_about, "info"),
+        ]
+        for act, icon_name in mapping:
+            act.setIcon(lucide_icon(icon_name, size=15))
+        for key, act in self.annotate_tool_actions.items():
+            act.setIcon(lucide_icon(TOOL_ICON_MAP.get(key, "square"), size=15))
+
+    def _apply_current_theme(self) -> None:
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            ui_scale = max(0.75, min(1.5, float(getattr(self.config, "ui_zoom", 1.0) or 1.0)))
+            eff = apply_theme(app, self.config.theme or "dark_modern", ui_scale=ui_scale)
+            colors = theme_colors(eff)
+            set_default_icon_color(colors["text"])
+            clear_icon_cache()
+            self.inspector.set_link_color(colors["link_fg"])
+            if hasattr(self, "workspace_inspector"):
+                self.workspace_inspector.set_link_color(colors["link_fg"])
+                self._apply_menu_icons()
+            if hasattr(self, "home_layout_action"):
+                ic_sz = max(12, int(round(14 * ui_scale)))
+                self.home_layout_action.setIcon(lucide_icon("house", size=ic_sz))
+
+    def _show_zoom_badge(self, text: str) -> None:
+        if hasattr(self, "zoom_badge"):
+            self.zoom_badge.setText(text)
+            self.zoom_badge.setVisible(True)
+            self._zoom_hide_timer.start()
+
+    def _zoom_target_at_pointer(self) -> str:
+        """Return 'overlay', 'editor', 'files', 'workspace', or 'ui' based on active view & pointer."""
+        overlay = getattr(self.inspector, "_large_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            return "overlay"
+        if self.is_editor_active():
+            return "editor"
+        w = QApplication.widgetAt(QCursor.pos())
+        if w is not None and self.center_stack.currentIndex() == 0:
+            if w is self.explorer or self.explorer.isAncestorOf(w):
+                return "files"
+            if w is self.workspace.cards_scroll or self.workspace.cards_scroll.isAncestorOf(w):
+                return "workspace"
+        return "ui"
+
+    def dispatch_zoom(self, action: str, *, use_pointer: bool = False) -> str:
+        """Context-aware zoom: overlay -> editor -> Files/Workspace thumbs (on hover) -> whole UI."""
+        target = self._zoom_target_at_pointer()
+        if target == "overlay":
+            ov = self.inspector._large_overlay
+            z = ov.zoom_in() if action == "in" else (ov.zoom_out() if action == "out" else ov.zoom_reset())
+            self._show_zoom_badge(f"Preview {int(round(z * 100))}%")
+            return target
+        if target == "editor":
+            c = self.shot_editor.canvas
+            if action == "in":
+                c.set_zoom(c._zoom * 1.2)
+            elif action == "out":
+                c.set_zoom(c._zoom / 1.2)
+            else:
+                c.fit_to_view()
+            self._show_zoom_badge(f"Image {int(round(c._zoom * 100))}%")
+            return target
+        if target == "files":
+            cur = self.explorer.thumb_scale()
+            nxt = 1.0 if action == "reset" else (cur + 0.15 if action == "in" else cur - 0.15)
+            applied = self.explorer.set_thumb_scale(nxt)
+            self.config.explorer_thumb_scale = applied
+            self.config.save(self.data_paths["root"])
+            self._show_zoom_badge(f"Files {int(round(applied * 100))}%")
+            return target
+        if target == "workspace":
+            cur = self.workspace.thumb_scale()
+            nxt = 1.0 if action == "reset" else (cur + 0.15 if action == "in" else cur - 0.15)
+            applied = self.workspace.set_thumb_scale(nxt)
+            self.config.workspace_thumb_scale = applied
+            self.config.save(self.data_paths["root"])
+            self._show_zoom_badge(f"Workspace {int(round(applied * 100))}%")
+            return target
+        cur = float(getattr(self.config, "ui_zoom", 1.0) or 1.0)
+        nxt = 1.0 if action == "reset" else round(cur + (0.1 if action == "in" else -0.1), 2)
+        applied = self.apply_ui_zoom(nxt)
+        self._show_zoom_badge(f"UI {int(round(applied * 100))}%")
+        return "ui"
+
+    def apply_ui_zoom(self, scale: float) -> float:
+        s = max(0.75, min(1.5, round(float(scale), 2)))
+        self.config.ui_zoom = s
+        self._apply_current_theme()
+        self.config.save(self.data_paths["root"])
+        return s
+
+    def _set_theme(self, mode: str) -> None:
+        self.config.theme = mode
+        self.config.save(self.data_paths["root"])
+        self._apply_current_theme()
+        self._show_temp_message(f"Theme: {mode}")
+
+    @staticmethod
+    def _sanitize_splitter_sizes(sizes: list[int] | None) -> list[int]:
+        default = [215, 835, 370]
+        if not sizes or len(sizes) != 3:
+            return default
+        left, mid, right = int(sizes[0]), int(sizes[1]), int(sizes[2])
+        if left < 160 or mid < 360 or right < 300:
+            return default
+        return [left, mid, right]
+
+    @staticmethod
+    def _sanitize_mid_sizes(sizes: list[int] | None) -> list[int]:
+        default = [310, 420]
+        if not sizes or len(sizes) != 2:
+            return default
+        top, bot = int(sizes[0]), int(sizes[1])
+        if top < 140 or bot < 160:
+            return default
+        return [top, bot]
+
+    def _ensure_panel_width(self, index: int, min_width: int) -> None:
+        sizes = self.splitter.sizes()
+        if len(sizes) != 3:
+            return
+        if sizes[index] < min_width:
+            needed = min_width - sizes[index]
+            sizes[index] = min_width
+            sizes[1] = max(360, sizes[1] - needed)
+            self.splitter.setSizes(sizes)
+
+    def _on_nav_folder_selected(self, folder: str) -> None:
+        self.return_to_files()
+        self.explorer.navigate_to(folder)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            if hasattr(self, "nav_pane"):
+                self.nav_pane.refresh_windows_lists()
+        super().changeEvent(event)
+
+    def _toggle_show_hidden_items(self, checked: bool) -> None:
+        self.config.show_hidden_items = bool(checked)
+        self.explorer.set_show_hidden_items(bool(checked))
+        self.nav_pane.set_show_hidden_items(bool(checked))
+        self.config.save(self.data_paths["root"])
+        self._update_counts(len(self.explorer.selected_file_paths()))
+        self._show_temp_message(
+            "Showing hidden and system items" if checked else "Hiding hidden and system items"
+        )
+
+    def _sync_restore_strips(self) -> None:
+        """Keep a clickable restore strip visible for any hidden main panel (except inside Editor)."""
+        editing = self.is_editor_active()
+        if editing:
+            self.left_restore_strip.setVisible(False)
+            self.ws_restore_strip.setVisible(False)
+            self.right_restore_strip.setVisible(False)
+            return
+        # Use isHidden() (explicitly hidden), NOT isVisible() (false before window.show() or on inactive stack page)
+        l_vis = not self.left_panel.isHidden()
+        w_vis = not self.workspace.isHidden()
+        r_vis = not self.right_panel.isHidden()
+        self.left_restore_strip.setVisible(not l_vis)
+        self.ws_restore_strip.setVisible(not w_vis)
+        self.right_restore_strip.setVisible(not r_vis)
+        if l_vis and w_vis and r_vis:
+            self.restore_layout_banner.setVisible(False)
+
+    def _apply_panel_visibility(
+        self,
+        *,
+        left: bool | None = None,
+        workspace: bool | None = None,
+        right: bool | None = None,
+        persist: bool = True,
+    ) -> None:
+        can_anim = self.isVisible() and not self.is_editor_active()
+        if left is not None:
+            was_hidden = self.left_panel.isHidden()
+            self.left_panel.setVisible(bool(left))
+            self.config.left_panel_visible = bool(left)
+            if left:
+                self._ensure_panel_width(0, 200)
+                if can_anim and was_hidden:
+                    animate_opacity(self.left_panel, 0.2, 1.0, 140)
+        if workspace is not None:
+            was_hidden = self.workspace.isHidden()
+            self.workspace.setVisible(bool(workspace))
+            self.config.workspace_panel_visible = bool(workspace)
+            if workspace:
+                ms = self.mid_splitter.sizes()
+                if len(ms) == 2 and ms[1] < 160:
+                    self.mid_splitter.setSizes([max(140, ms[0]), 320])
+                if can_anim and was_hidden:
+                    animate_opacity(self.workspace, 0.2, 1.0, 140)
+        if right is not None:
+            was_hidden = self.right_panel.isHidden()
+            self.right_panel.setVisible(bool(right))
+            self.config.right_panel_visible = bool(right)
+            if right:
+                self._ensure_panel_width(2, 340)
+                self.right_panel.updateGeometry()
+                if can_anim and was_hidden:
+                    animate_opacity(self.right_panel, 0.2, 1.0, 140)
+        self._sync_restore_strips()
+        if persist:
+            self.config.save(self.data_paths["root"])
+
+    def _toggle_folders_panel(self, visible: bool) -> None:
+        if self.is_editor_active():
+            return
+        self._apply_panel_visibility(left=bool(visible))
+
+    def _toggle_workspace_panel(self, visible: bool) -> None:
+        if self.is_editor_active():
+            return
+        self._apply_panel_visibility(workspace=bool(visible))
+
+    def _toggle_labels_panel(self, visible: bool) -> None:
+        if self.is_editor_active():
+            return
+        self._apply_panel_visibility(right=bool(visible))
+
+    def _switch_center_view(self, index: int) -> None:
+        """Safely transition between middle views; always restores panels when leaving Editor."""
+        cur = self.center_stack.currentIndex()
+        if cur == 4 and index != 4:
+            self.shot_editor.flush_meta()
+            self.act_refresh.setEnabled(True)
+            self.menu_annotate.menuAction().setVisible(False)
+            self.center_stack.setCurrentIndex(index)
+            self._restore_pre_editor_state()
+            self.workspace.refresh()
+            self._update_counts(len(self.explorer.selected_file_paths()))
+            return
+        self.center_stack.setCurrentIndex(index)
+        if index == 0 and self._pre_editor_state is not None:
+            self._restore_pre_editor_state()
+        self._sync_restore_strips()
+
+    def go_home_layout(self) -> None:
+        """Return to main screen with all 3 panels visible — never changes folder or workspace."""
+        overlay = getattr(self.inspector, "_large_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            overlay.close_overlay()
+        if self.center_stack.currentIndex() == 4:
+            self.shot_editor.flush_meta()
+            self.act_refresh.setEnabled(True)
+            self.menu_annotate.menuAction().setVisible(False)
+        self._pre_editor_state = None
+        self.center_stack.setCurrentIndex(0)
+        self._apply_panel_visibility(left=True, workspace=True, right=True, persist=True)
+        # Ensure healthy proportions if any splitter was squished
+        sizes = self.splitter.sizes()
+        if len(sizes) == 3 and (sizes[0] < 160 or sizes[1] < 360 or sizes[2] < 300):
+            self.splitter.setSizes(self._sanitize_splitter_sizes(None))
+        ms = self.mid_splitter.sizes()
+        if len(ms) == 2 and (ms[0] < 140 or ms[1] < 160):
+            self.mid_splitter.setSizes(self._sanitize_mid_sizes(None))
+        self.restore_layout_banner.setVisible(False)
+        self._update_counts(len(self.explorer.selected_file_paths()))
+        self._show_temp_message("Main layout restored (folder and workspace unchanged).")
+
+    def reset_layout(self) -> None:
+        """Restore all 3 panels and healthy splitter proportions immediately."""
+        if self.isFullScreen():
+            self.showNormal()
+        self.return_to_files()
+        self._pre_editor_state = None
+        self.left_panel.setVisible(True)
+        self.workspace.setVisible(True)
+        self.workspace.set_sidebar_visible(False)
+        self.workspace.set_sidebar_width(215)
+        self.right_panel.setVisible(True)
+        self.splitter.setSizes([215, 835, 370])
+        self.mid_splitter.setSizes([310, 420])
+        self.resize(1440, 860)
+        self.config.window_width = 1440
+        self.config.window_height = 860
+        self.config.window_maximized = False
+        self.config.splitter_sizes = [215, 835, 370]
+        self.config.mid_splitter_sizes = [310, 420]
+        self.config.left_panel_visible = True
+        self.config.workspace_panel_visible = True
+        self.config.right_panel_visible = True
+        self.config.ws_list_visible = False
+        self.config.ws_list_width = 215
+        self.config.editor_side_visible = True
+        self.config.editor_side_width = 256
+        self.config.ui_zoom = 1.0
+        self.config.explorer_thumb_scale = 1.0
+        self.config.workspace_thumb_scale = 1.0
+        self.explorer.set_thumb_scale(1.0)
+        self.workspace.set_thumb_scale(1.0)
+        self._apply_current_theme()
+        self.shot_editor.set_side_panel_visible(True)
+        self.shot_editor.set_side_panel_width(256)
+        self.restore_layout_banner.setVisible(False)
+        self._sync_restore_strips()
+        self.config.save(self.data_paths["root"])
+        self._show_temp_message("Layout reset to default.")
+
+    def _restore_pre_editor_state(self) -> None:
+        state = self._pre_editor_state
+        self._pre_editor_state = None
+        if state is None:
+            self._sync_restore_strips()
+            return
+        # Editor opens inside the existing app window without changing window size/state;
+        # restore only the home column visibility & splitter proportions!
+        lv = bool(state.get("left_visible", True))
+        wv = bool(state.get("workspace_visible", True))
+        rv = bool(state.get("right_visible", True))
+        # Guard against a corrupt pre-editor state hiding all three panels at once
+        if not (lv or wv or rv):
+            lv = wv = rv = True
+        self.left_panel.setVisible(lv)
+        self.workspace.setVisible(wv)
+        self.right_panel.setVisible(rv)
+        self.config.left_panel_visible = lv
+        self.config.workspace_panel_visible = wv
+        self.config.right_panel_visible = rv
+        if state.get("splitter_sizes"):
+            self.splitter.setSizes(list(state["splitter_sizes"]))
+        if state.get("mid_splitter_sizes"):
+            self.mid_splitter.setSizes(list(state["mid_splitter_sizes"]))
+        self._sync_restore_strips()
+
+    def return_to_files(self) -> None:
+        was_editor = self.center_stack.currentIndex() == 4
+        if was_editor:
+            self.shot_editor.flush_meta()
+            owner_kind = self.shot_editor._owner_kind
+            owner_id = self.shot_editor._owner_id
+            self.act_refresh.setEnabled(True)
+            self.menu_annotate.menuAction().setVisible(False)
+            self.center_stack.setCurrentIndex(0)
+            self._restore_pre_editor_state()
+            self.workspace.refresh()
+            self._update_counts(len(self.explorer.selected_file_paths()))
+            if owner_kind == "screenshot" and owner_id:
+                self.inspector.show_workspace_screenshot(owner_id)
+            elif owner_kind == "file" and owner_id:
+                rec = self.store.get_file_record(owner_id)
+                if rec:
+                    self.inspector.show_selection([Path(rec["resolved_path"])])
+            return
+        self.act_refresh.setEnabled(True)
+        self.center_stack.setCurrentIndex(0)
+        self.menu_annotate.menuAction().setVisible(False)
+        if self._pre_editor_state is not None:
+            self._restore_pre_editor_state()
+        else:
+            # Ensure returning to files restores panels if all three somehow got hidden
+            if self.left_panel.isHidden() and self.workspace.isHidden() and self.right_panel.isHidden():
+                self._apply_panel_visibility(left=True, workspace=True, right=True, persist=True)
+            else:
+                self._sync_restore_strips()
+        self._update_counts(len(self.explorer.selected_file_paths()))
+        if self.right_panel.isVisible():
+            self._ensure_panel_width(2, 340)
+
+    def is_editor_active(self) -> bool:
+        return self.center_stack.currentIndex() == 4
+
+    def _on_editor_side_state_changed(self, visible: bool, width: int) -> None:
+        self.config.editor_side_visible = bool(visible)
+        if width >= 200:
+            self.config.editor_side_width = int(width)
+
+    def _on_editor_status_hint(self, text: str) -> None:
+        if self.is_editor_active():
+            self.count_label.setText(text)
+
+    def is_pointer_over_nav_panel(self, widget: QWidget | None) -> bool:
+        """True only when pointer is over Left, Middle (Files/Workspace), or Right panel."""
+        if widget is None:
+            return False
+        if self.is_editor_active():
+            return False
+        overlay = getattr(self.inspector, "_large_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            return False
+        if QApplication.activePopupWidget() is not None:
+            return False
+        if QApplication.activeModalWidget() is not None:
+            return False
+        mb = self.menuBar()
+        chip_hover = getattr(self.inspector, "_chip_hover", None)
+        cur: QWidget | None = widget
+        while cur is not None:
+            if cur is mb or isinstance(cur, (QMenu, QDialog)):
+                return False
+            if cur is self.shot_editor:
+                return False
+            if overlay is not None and cur is overlay:
+                return False
+            if chip_hover is not None and cur is chip_hover:
+                return False
+            if cur.isWindow() and cur is not self:
+                return False
+            cur = cur.parentWidget()
+        if widget.window() is not self:
+            return False
+        if widget is self.left_panel or self.left_panel.isAncestorOf(widget):
+            return True
+        if widget is self.right_panel or self.right_panel.isAncestorOf(widget):
+            return True
+        if self.center_stack.currentIndex() == 0 and (
+            widget is self.mid_splitter or self.mid_splitter.isAncestorOf(widget)
+        ):
+            return True
+        return False
+
+    def _enter_fullscreen_editor(self) -> None:
+        """Open editor inside the existing app window (three-column home area) — never resizes/fullscreens."""
+        if self._pre_editor_state is None:
+            self._pre_editor_state = {
+                "left_visible": not self.left_panel.isHidden(),
+                "workspace_visible": not self.workspace.isHidden(),
+                "right_visible": not self.right_panel.isHidden(),
+                "splitter_sizes": self.splitter.sizes(),
+                "mid_splitter_sizes": self.mid_splitter.sizes(),
+            }
+        self.inspector.flush_save()
+        # Hide home side columns so editor fills the 3-column home area inside the SAME window
+        # (keeps title bar, menu bar, status bar, and Windows taskbar visible!)
+        self.left_panel.setVisible(False)
+        self.workspace.setVisible(False)
+        self.right_panel.setVisible(False)
+        self.left_restore_strip.setVisible(False)
+        self.ws_restore_strip.setVisible(False)
+        self.right_restore_strip.setVisible(False)
+        self.act_refresh.setEnabled(False)  # allows CorelDRAW F5 Freehand inside editor
+        self.menu_annotate.menuAction().setVisible(True)
+        self.center_stack.setCurrentIndex(4)
+        self.shot_editor._refresh_active_tool_badge()
+
+    def _open_image_editor(self, item_type: str, item_id: str) -> None:
+        if item_type == "screenshot":
+            srec = self.store.get_workspace_screenshot(item_id)
+            if not srec:
+                return
+            img_path = self.data_paths["media_dir"] / Path(*srec["image_relpath"].split("/"))
+            if not img_path.is_file():
+                QMessageBox.warning(self, "Image Missing", f"Could not find:\n{img_path}")
+                return
+            self.shot_editor.open_item("screenshot", item_id, img_path, srec.get("title") or "Screenshot")
+            self._enter_fullscreen_editor()
+            return
+        # File item: allow editing any raster image file non-destructively
+        rec = self.store.get_file_record(item_id)
+        if not rec:
+            return
+        fpath = Path(rec["resolved_path"])
+        if fpath.suffix.lower() not in RASTER_PREVIEW_EXTENSIONS:
+            self._show_temp_message("Double-click a screenshot or image file (PNG/JPG/BMP/TIFF/WEBP) to edit.")
+            return
+        if not fpath.is_file():
+            QMessageBox.warning(self, "Image Missing", f"Could not find:\n{fpath}")
+            return
+        self.shot_editor.open_item("file", item_id, fpath, rec["name"])
+        self._enter_fullscreen_editor()
+
+    def _on_escape(self) -> None:
+        if self.center_stack.currentIndex() == 4:
+            if self.shot_editor.canvas._polygon_pts:
+                self.shot_editor.canvas._polygon_pts.clear()
+                self.shot_editor.canvas.update()
+                return
+            self.shot_editor.close_editor()
+            return
+        if self.center_stack.currentIndex() != 0:
+            self.return_to_files()
+
+    def _on_paste_shortcut(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            if not focus.isReadOnly():
+                focus.paste()
+            return
+        if self.is_editor_active():
+            self.shot_editor.paste_mark()
+            return
+        self.workspace.paste_from_clipboard()
+
+    def _undo_last_edit(self) -> None:
+        if self.is_editor_active():
+            self.shot_editor.undo()
+            return
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            if not focus.isReadOnly():
+                focus.undo()
+            return
+        last_src = getattr(self, "_last_undo_source", "")
+        if last_src == "workspace" and self.workspace.can_undo_delete():
+            self.workspace.undo_last_removal()
+            return
+        if self.inspector.undo_last_change():
+            return
+        if self.workspace.can_undo_delete():
+            self.workspace.undo_last_removal()
+            return
+        self._show_temp_message("Nothing to undo.")
+
+    @staticmethod
+    def _history_entry_key(entry: dict) -> tuple:
+        kind = entry.get("kind")
+        if kind == "folder":
+            return ("folder", str(Path(entry.get("path", ""))).rstrip("\\/").lower())
+        if kind == "file":
+            return ("file", str(entry.get("file_id", "")))
+        return (str(kind), str(entry.get("item_id", "")))
+
+    def _push_history(self, entry: dict) -> None:
+        if self._in_history_nav:
+            return
+        key = self._history_entry_key(entry)
+        if 0 <= self._nav_index < len(self._nav_history):
+            if self._history_entry_key(self._nav_history[self._nav_index]) == key:
+                return
+        self._nav_history = self._nav_history[: self._nav_index + 1]
+        self._nav_history.append(dict(entry))
+        self._nav_index = len(self._nav_history) - 1
+        self.inspector.set_back_enabled(self._nav_index > 0)
+
+    def _apply_history_entry(self, entry: dict) -> None:
+        self._in_history_nav = True
+        try:
+            self.inspector.flush_save()
+            self.return_to_files()
+            kind = entry.get("kind")
+            if kind == "folder":
+                target = Path(entry.get("path", ""))
+                if target.is_dir():
+                    self.explorer.navigate_to(target, push_history=False)
+            elif kind == "file":
+                fid = entry.get("file_id", "")
+                rec = self.store.get_file_record(fid) if fid else None
+                target = Path(rec["resolved_path"]) if rec else Path(entry.get("path", ""))
+                if target.is_file():
+                    self.explorer.select_file_path(target)
+                    self.inspector.show_selection([target])
+                elif target.parent.is_dir():
+                    self.explorer.navigate_to(target.parent, push_history=False)
+            elif kind == "screenshot":
+                sid = entry.get("item_id", "")
+                if sid and self.store.get_workspace_screenshot(sid) is not None:
+                    self.inspector.show_workspace_screenshot(sid)
+        finally:
+            self._in_history_nav = False
+        self.inspector.set_back_enabled(self._nav_index > 0)
+
+    def nav_back(self) -> None:
+        if self.is_editor_active():
+            return
+        if self.center_stack.currentIndex() != 0:
+            self.return_to_files()
+            return
+        if self._nav_index > 0:
+            self._nav_index -= 1
+            self._apply_history_entry(self._nav_history[self._nav_index])
+
+    def nav_forward(self) -> None:
+        if self.is_editor_active():
+            return
+        if self.center_stack.currentIndex() == 0 and (self._nav_index + 1 < len(self._nav_history)):
+            self._nav_index += 1
+            self._apply_history_entry(self._nav_history[self._nav_index])
+
+    def _open_search(self) -> None:
+        self._switch_center_view(2)
+        self.search_pane.refresh_filter_choices()
+        self.search_pane.run_search()
+        self.search_pane.query_edit.setFocus()
+        self.search_pane.query_edit.selectAll()
+
+    def _go_library_root(self) -> None:
+        target = Path(self.config.library_root)
+        if target.is_dir():
+            self.return_to_files()
+            self.explorer.navigate_to(target)
+        else:
+            QMessageBox.information(
+                self,
+                "Library Root Unavailable",
+                f"Configured library root was not found:\n{target}\n\n"
+                "Update it in Settings.",
+            )
+
+    def _on_selection_changed(self, paths: list[Path]) -> None:
+        self.inspector.show_selection(paths)
+        self._update_counts(len(paths))
+
+    def _on_workspace_item_selected(self, item_type: str, item_id: str) -> None:
+        if item_type == "screenshot":
+            self.inspector.show_workspace_screenshot(item_id)
+        else:
+            rec = self.store.get_file_record(item_id)
+            if rec:
+                self.inspector.show_selection([Path(rec["resolved_path"])])
+
+    def _on_workspace_labels_saved(self, _ws_id: str, stamp: str) -> None:
+        self.workspace.refresh()
+        self.autosave_label.setText("✓ Saved")
+        self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
+        self._update_counts(len(self.explorer.selected_file_paths()))
+
+    def _open_item_note_dialog(self, item_type: str, item_id: str) -> None:
+        """Open optional per-item note & labels dialog from a Workspace card's right-click menu."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Item Note & Labels")
+        dlg.resize(440, 620)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(0, 0, 0, 8)
+        lay.setSpacing(6)
+
+        item_pane = InspectorPane(
+            self.store,
+            self.thumbnails,
+            media_dir=self.data_paths["media_dir"],
+            corel_preview=self.corel_preview,
+            preview_height=180,
+            parent=dlg,
+        )
+        # Keep ONLY ONE Save Prompt button in the app (in the right Workspace panel)
+        item_pane.save_prompt_btn.setVisible(False)
+        item_pane.reference_clicked.connect(lambda tid: (dlg.accept(), self._jump_to_reference(tid)))
+        item_pane.saved.connect(self._on_label_saved)
+        item_pane.screenshot_updated.connect(lambda _sid: self.workspace.refresh())
+        if item_type == "screenshot":
+            srec = self.store.get_workspace_screenshot(item_id)
+            dlg.setWindowTitle(f"Screenshot Note — {(srec or {}).get('title') or 'Screenshot'}")
+            item_pane.show_workspace_screenshot(item_id)
+        else:
+            rec = self.store.get_file_record(item_id)
+            if rec is None:
+                return
+            dlg.setWindowTitle(f"Item Note — {rec['name']}")
+            item_pane.show_selection([Path(rec["resolved_path"])])
+        lay.addWidget(item_pane, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(10, 0, 10, 0)
+        btn_row.addStretch()
+        done_btn = QPushButton("Done")
+        done_btn.setObjectName("primaryBtn")
+        done_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(done_btn)
+        lay.addLayout(btn_row)
+
+        dlg.exec()
+        item_pane.flush_save()
+        self.workspace.refresh()
+        # Keep workspace right panel strictly synced to active workspace (never replaced!)
+        self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
+
+    def _on_workspace_changed(self) -> None:
+        if self.workspace.can_undo_delete():
+            self._last_undo_source = "workspace"
+        self._update_counts(len(self.explorer.selected_file_paths()))
+        ws_id = self.workspace.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is not None:
+            count = int(ws.get("item_count") or 0)
+            kind_txt = "Temporary workspace" if ws.get("is_temp") else "Saved workspace"
+            self.workspace_inspector.meta_label.setText(str(count))
+            self.workspace_inspector.meta_label.setToolTip(
+                f"{kind_txt} · {count} item{'s' if count != 1 else ''}"
+            )
+
+    def _on_active_workspace_changed(self, workspace_id: str) -> None:
+        self.config.active_workspace_id = workspace_id
+        self.config.save(self.data_paths["root"])
+        self.workspace_inspector.load_workspace(workspace_id)
+        self._update_counts(len(self.explorer.selected_file_paths()))
+
+    def _on_preview_height_changed(self, height: int) -> None:
+        self.config.preview_height = max(110, min(520, int(height)))
+
+    def _on_ws_sidebar_state_changed(self, visible: bool, width: int) -> None:
+        self.config.ws_list_visible = visible
+        if width >= 150:
+            self.config.ws_list_width = width
+
+    def _on_active_file_id_changed(self, file_id: str) -> None:
+        self._active_file_id = file_id
+        self.links_pane.set_file(file_id or None)
+
+    def _on_folder_changed(self, folder: str) -> None:
+        self.config.last_folder = folder
+        if hasattr(self, "nav_pane"):
+            self.nav_pane.sync_to_path(folder)
+        if not self._in_history_nav:
+            self._push_history({"kind": "folder", "path": folder})
+        self._update_counts(0)
+
+    def _on_file_activated(self, path_str: str) -> None:
+        p = Path(path_str)
+        if p.suffix.lower() == ".cdr":
+            _ok, msg = open_in_coreldraw(p)
+        else:
+            _ok, msg = open_in_default_app(p)
+        self._show_temp_message(msg)
+
+    def _on_label_saved(self, path_str: str, status: str, stamp: str) -> None:
+        self._last_undo_source = "inspector"
+        self.explorer.update_file_status_badge(path_str, status)
+        self.links_pane.refresh()
+        self.search_pane.refresh_filter_choices()
+        self.workspace.refresh()
+        self.autosave_label.setText("✓ Saved")
+        self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
+
+    def _on_bulk_updated(self, updated_recs: list[dict]) -> None:
+        for rec in updated_recs:
+            self.explorer.update_file_status_badge(rec["resolved_path"], rec["status"])
+        self.search_pane.refresh_filter_choices()
+        self.workspace.refresh()
+
+    def _record_current_source_before_jump(self) -> None:
+        """Upgrade current folder entry to the active file (or push active file/shot) so Back returns to it."""
+        if self._active_file_id:
+            srec = self.store.get_file_record(self._active_file_id)
+            if srec:
+                src_path = Path(srec["resolved_path"])
+                src_entry = {
+                    "kind": "file",
+                    "file_id": self._active_file_id,
+                    "path": str(src_path),
+                }
+                if 0 <= self._nav_index < len(self._nav_history):
+                    cur = self._nav_history[self._nav_index]
+                    if cur.get("kind") == "folder":
+                        cur_key = str(Path(cur.get("path", ""))).rstrip("\\/").lower()
+                        parent_key = str(src_path.parent).rstrip("\\/").lower()
+                        if cur_key == parent_key:
+                            self._nav_history[self._nav_index] = src_entry
+                            return
+                self._push_history(src_entry)
+                return
+        cur_shot = getattr(self.inspector, "_current_screenshot_id", None)
+        if cur_shot:
+            self._push_history({"kind": "screenshot", "item_id": cur_shot})
+
+    def _jump_to_reference(self, target_id: str) -> None:
+        # Handle Workspace screenshot reference directly
+        srec = self.store.get_workspace_screenshot(target_id)
+        if srec is not None:
+            if not self._in_history_nav:
+                self._record_current_source_before_jump()
+            self.inspector.flush_save()
+            self._in_history_nav = True
+            try:
+                self.return_to_files()
+                self.inspector.show_workspace_screenshot(target_id)
+            finally:
+                self._in_history_nav = False
+            self._push_history({"kind": "screenshot", "item_id": target_id})
+            self._show_temp_message(f"Opened {srec.get('title') or 'Screenshot'}")
+            return
+        rec = self.store.get_file_record(target_id)
+        if rec is None:
+            QMessageBox.warning(self, "Item Not Found", "That referenced item is no longer in the database.")
+            return
+        resolved = Path(rec["resolved_path"])
+        if not resolved.is_file():
+            QMessageBox.warning(
+                self,
+                "File Missing on Disk",
+                f"Could not find:\n{resolved}\n\n"
+                "If it was moved or renamed, open its new folder and click it to relink.",
+            )
+            return
+        if not self._in_history_nav and self._active_file_id != target_id:
+            self._record_current_source_before_jump()
+        self.inspector.flush_save()
+        self._in_history_nav = True
+        try:
+            self.return_to_files()
+            self.explorer.select_file_path(resolved)
+            self.inspector.show_selection([resolved])
+        finally:
+            self._in_history_nav = False
+        self._push_history({"kind": "file", "file_id": target_id, "path": str(resolved)})
+        self._show_temp_message(f"Opened {rec['name']}")
+
+    def _jump_back(self) -> None:
+        self.nav_back()
+
+    def _save_prompt_bundle(self) -> None:
+        self.workspace_inspector.flush_save()
+        self.shot_editor.flush_meta()
+        self.inspector.flush_save()
+        self.job_board.flush_save()
+        ws_id = self.workspace.active_workspace_id()
+        ws_name = self.workspace.active_workspace_name()
+        ws_items = self.store.list_workspace_items(ws_id)
+        if not ws_items:
+            QMessageBox.information(
+                self,
+                "Workspace is Empty",
+                f"Workspace '{ws_name}' is empty.\n\n"
+                "Drop files into it (or press Ctrl+V to paste a screenshot) first, "
+                "then click Save Prompt.",
+            )
+            return
+
+        try:
+            plan = collect_workspace_prompt_plan(
+                self.store, self.data_paths["media_dir"], workspace_id=ws_id
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Could Not Prepare Prompt", str(exc))
+            return
+
+        initial_dir = (self.config.last_prompt_export_dir or "").strip() or self.config.export_dir
+        dlg = SavePromptDialog(plan, ws_name, initial_dir, parent=self)
+        if not dlg.exec():
+            return
+
+        chosen_dir = dlg.save_dir()
+        chosen_name = dlg.bundle_name()
+        include_res = dlg.include_resources()
+        include_pdf = dlg.include_report_pdf()
+        include_jsonl = dlg.include_labels_jsonl()
+
+        # Remember last save location across restarts
+        self.config.last_prompt_export_dir = str(chosen_dir)
+        self.config.save(self.data_paths["root"])
+
+        status, payload = run_prompt_export_with_progress(
+            self,
+            plan,
+            chosen_dir,
+            chosen_name,
+            include_res,
+            include_report_pdf=include_pdf,
+            include_labels_jsonl=include_jsonl,
+        )
+        if status == "cancelled":
+            self._show_temp_message("Save Prompt cancelled — no incomplete folder was left behind.", 6000)
+            return
+        if status == "error" or payload is None:
+            QMessageBox.critical(self, "Could Not Save Prompt", str(payload or "Unknown error"))
+            return
+
+        res = payload
+        self._show_temp_message(f"Saved prompt folder: {res.bundle_dir}", 8000)
+
+        included_outputs = ["prompt.md"]
+        if res.report_path is not None:
+            included_outputs.append("report.pdf")
+        if res.jsonl_path is not None:
+            included_outputs.append("labels.jsonl")
+        lines = [f"Saved to:\n{res.bundle_dir}", f"Files written: {', '.join(included_outputs)}"]
+        if res.mode == "resources":
+            lines.append(
+                f"\nMode: Save with Resources (portable, relative paths only)\n"
+                f"Copied & verified: {len(res.copied_files)} file(s), "
+                f"{res.screenshot_count} screenshot(s) ({format_bytes(res.total_bytes_copied)})"
+            )
+            if res.duplicate_names:
+                lines.append(
+                    f"Duplicate filenames kept separate: {', '.join(res.duplicate_names[:5])}"
+                    + (f" (+{len(res.duplicate_names) - 5} more)" if len(res.duplicate_names) > 5 else "")
+                )
+        else:
+            lines.append(
+                f"\nMode: Save with References (original paths, no design files copied)\n"
+                f"Screenshots saved: {res.screenshot_count}"
+            )
+
+        ver = res.verification or {}
+        if ver:
+            if ver.get("ok"):
+                lines.append(f"\nVerification: OK ({ver.get('checked_count', 0)} output file(s) checked)")
+            else:
+                issues = list(ver.get("missing") or []) + list(ver.get("errors") or [])
+                lines.append(f"\nVerification issues ({len(issues)}): " + "; ".join(issues[:5]))
+
+        if res.missing_files:
+            names = ", ".join(m["name"] for m in res.missing_files[:6])
+            extra = f" (+{len(res.missing_files) - 6} more)" if len(res.missing_files) > 6 else ""
+            lines.append(f"\nMissing file(s) ({len(res.missing_files)}): {names}{extra}")
+        if res.missing_screenshots:
+            lines.append(f"\nMissing screenshot(s): {len(res.missing_screenshots)}")
+        if res.failed_files:
+            errs = ", ".join(f"{f['name']} ({f['error']})" for f in res.failed_files[:3])
+            lines.append(f"\nFailed to copy ({len(res.failed_files)}): {errs}")
+
+        has_warn = bool(
+            res.missing_files or res.failed_files or res.missing_screenshots or (ver and not ver.get("ok"))
+        )
+        box = QMessageBox(
+            QMessageBox.Icon.Warning if has_warn else QMessageBox.Icon.Information,
+            "Prompt Saved",
+            "\n".join(lines),
+            parent=self,
+        )
+        open_btn = box.addButton("Open Folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            open_in_default_app(res.bundle_dir)
+
+    def _open_group_board(self, group_id: str) -> None:
+        self.groups_list.refresh()
+        self.job_board.load_group(group_id)
+        self._switch_center_view(1)
+
+    def _refresh_groups_everywhere(self) -> None:
+        self.groups_list.refresh()
+        self.links_pane.refresh()
+        self.search_pane.refresh_filter_choices()
+
+    def _add_paths_to_job_dialog(self, paths: list[Path]) -> None:
+        if not paths:
+            return
+        groups = self.store.list_groups()
+        choices = ["+ Create New Job…", "+ Create New Group…"] + [
+            f"[{'Job' if g['kind']=='job' else 'Group'}] {g['name']}" for g in groups
+        ]
+        choice, ok = QInputDialog.getItem(
+            self, "Add to Job / Group", f"Add {len(paths)} file(s) to:", choices, 0, False
+        )
+        if not ok:
+            return
+        if choice == choices[0]:
+            name, ok2 = QInputDialog.getText(self, "New Job", "Job name:")
+            if not ok2 or not name.strip():
+                return
+            target = self.store.create_group(name.strip(), kind="job")
+        elif choice == choices[1]:
+            name, ok2 = QInputDialog.getText(self, "New Group", "Group name:")
+            if not ok2 or not name.strip():
+                return
+            target = self.store.create_group(name.strip(), kind="group")
+        else:
+            target = groups[choices.index(choice) - 2]
+
+        added = self.store.add_files_to_group(target["id"], paths)
+        self._refresh_groups_everywhere()
+        self._open_group_board(target["id"])
+        self._show_temp_message(f"Added {added} file(s) to {target['name']}")
+
+    def _link_selected_files_dialog(self, paths: list[Path]) -> None:
+        if len(paths) < 2:
+            return
+        labels = list(LINK_TYPE_LABELS.values())
+        keys = list(LINK_TYPE_LABELS.keys())
+        choice, ok = QInputDialog.getItem(
+            self, "Link Selected Files", f"Link {len(paths)} files as:", labels, 0, False
+        )
+        if not ok:
+            return
+        ltype = keys[labels.index(choice)]
+        recs = [self.store.get_or_register_file(p) for p in paths]
+        anchor = recs[0]
+        for other in recs[1:]:
+            self.store.add_link("file", anchor["id"], "file", other["id"], ltype)
+        self.links_pane.refresh()
+        self._show_temp_message(f"Linked {len(paths)} files ({choice})")
+
+    def _on_copy_shortcut(self) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            focus.copy()
+            return
+        if self.is_editor_active():
+            self.shot_editor.copy_selected_mark()
+            return
+        if self._focus_in_workspace(focus) and self.workspace.copy_selected_file_to_clipboard(is_cut=False):
+            return
+        if self.explorer.selected_file_paths():
+            self.explorer.copy_selected_to_clipboard(is_cut=False)
+            return
+        self.workspace.copy_selected_file_to_clipboard(is_cut=False)
+
+    def _show_quick_guide(self) -> None:
+        QuickGuideDialog(parent=self).exec()
+
+    def _open_quick_open(self) -> None:
+        dlg = QuickOpenDialog(self.store, self.explorer.current_folder, parent=self)
+        if not dlg.exec():
+            return
+        if dlg.selected_kind == "workspace" and dlg.selected_value:
+            self.return_to_files()
+            self.workspace.switch_workspace(dlg.selected_value)
+            self._show_temp_message("Switched workspace.")
+        elif dlg.selected_kind == "file_path" and dlg.selected_value:
+            target = Path(dlg.selected_value)
+            if target.is_file():
+                self.return_to_files()
+                self.explorer.select_file_path(target)
+                self.inspector.show_selection([target])
+            else:
+                self._show_temp_message(f"File not found: {target.name}")
+
+    def open_job_in_workspace(self, group_id: str) -> None:
+        group = self.store.get_group(group_id)
+        if group is None:
+            return
+        items = self.store.get_group_items(group_id)
+        paths: list[Path] = []
+        for it in items:
+            if it.get("entity_type") != "file":
+                continue
+            rec = self.store.get_file_record(it["entity_id"])
+            if rec and rec.get("resolved_path"):
+                paths.append(Path(rec["resolved_path"]))
+        if not paths:
+            self._show_temp_message("This job has no files to open in a Workspace.")
+            return
+        ws = self.store.create_workspace(f"Job: {group['name']}", is_temp=False)
+        for p in paths:
+            if p.is_file():
+                self.store.add_workspace_file(p, workspace_id=ws["id"])
+        self.workspace.switch_workspace(ws["id"])
+        self.return_to_files()
+        self._show_temp_message(f"Opened Job '{group['name']}' in new Workspace ({len(paths)} file(s)).")
+
+    def _build_commands(self) -> list[CommandEntry]:
+        ov = self.config.shortcut_overrides or {}
+        return [
+            CommandEntry("Save Prompt (current Workspace)", "Export", effective_shortcut("save_prompt", ov), self._save_prompt_bundle),
+            CommandEntry("Quick Open (Files & Workspaces)", "Browse", effective_shortcut("quick_open", ov), self._open_quick_open),
+            CommandEntry("Toggle Left Panel", "View", effective_shortcut("toggle_left_panel", ov), lambda: self.act_toggle_folders.trigger()),
+            CommandEntry("Keyboard Shortcuts", "Help", "", self._show_shortcuts_dialog),
+            CommandEntry("Home Layout (Show All Panels)", "View", "Alt+Home", self.go_home_layout),
+            CommandEntry("Reset Layout", "View", "", self.reset_layout),
+            CommandEntry("New Workspace", "Workspace", "", lambda: self.workspace.create_workspace_dialog(is_temp=False)),
+            CommandEntry("New Temporary Workspace", "Workspace", "", self.workspace.create_temporary_workspace),
+            CommandEntry("Rename Workspace", "Workspace", "", lambda: self.workspace.rename_workspace_dialog()),
+            CommandEntry("Duplicate Workspace", "Workspace", "", lambda: self.workspace.duplicate_workspace()),
+            CommandEntry("Delete Workspace", "Workspace", "", lambda: self.workspace.delete_workspace_with_confirm()),
+            CommandEntry("Undo Delete Workspace", "Workspace", "", self.workspace.undo_delete_workspace),
+            CommandEntry("Show/Hide Workspace List", "Workspace", "", lambda: self.workspace.set_sidebar_visible(not self.workspace.is_sidebar_visible())),
+            CommandEntry("Paste Screenshot to Workspace", "Workspace", "Ctrl+V", self.workspace.paste_screenshot_from_clipboard),
+            CommandEntry("Add Selected Files to Workspace", "Workspace", "", self.workspace.add_current_selection),
+            CommandEntry("Clear Current Workspace", "Workspace", "", self.workspace.clear_with_confirm),
+            CommandEntry("Back to Files", "Browse", "Esc", self.return_to_files),
+            CommandEntry("Folder Back", "Browse", "Alt+Left", self.nav_back),
+            CommandEntry("Folder Forward", "Browse", "Alt+Right", self.nav_forward),
+            CommandEntry("Library Home", "Browse", "", self._go_library_root),
+            CommandEntry("Refresh Folder", "Browse", "F5", self.explorer.refresh),
+            CommandEntry("Search All Files", "Browse", "Ctrl+F", self._open_search),
+            CommandEntry("Jobs & Groups", "More", "", lambda: self._switch_center_view(1)),
+            CommandEntry("Links & Mentions", "More", "", lambda: (self.links_pane.refresh(), self._switch_center_view(3))),
+            CommandEntry("Undo Last Label Change", "Label", "Ctrl+Z", self._undo_last_edit),
+            CommandEntry("Theme: Dark Modern (default)", "Settings", "", lambda: self._set_theme("dark_modern")),
+            CommandEntry("Theme: Follow System", "Settings", "", lambda: self._set_theme("system")),
+            CommandEntry("Theme: Light", "Settings", "", lambda: self._set_theme("light")),
+            CommandEntry("Element Types", "Settings", "", self._open_element_types),
+            CommandEntry("Settings & Backups", "Settings", "", self._open_settings_backups),
+            CommandEntry("Quick Guide", "Help", "", self._show_quick_guide),
+        ]
+
+    def _open_command_palette(self) -> None:
+        CommandPaletteDialog(self._build_commands(), parent=self).exec()
+
+    def _open_element_types(self) -> None:
+        ElementTypesDialog(self.store, parent=self).exec()
+
+    def _open_label_panel_editor(self) -> None:
+        self.workspace_inspector.flush_save()
+        self.inspector.flush_save()
+        LabelEditorDialog(self.store, parent=self).exec()
+        self.inspector.reload_field_schema(reload_current=True)
+        self.workspace_inspector.reload_field_schema(reload_current=True)
+        self._show_temp_message("Label panel updated.")
+
+    def _open_settings_backups(self) -> None:
+        old_root = self.config.library_root
+        old_theme = self.config.theme
+        dlg = SettingsBackupDialog(
+            self.config,
+            self.data_paths,
+            on_restore_callback=self._perform_restore,
+            parent=self,
+        )
+        if dlg.exec():
+            set_animation_mode(getattr(self.config, "animation_mode", "system"))
+            self.config.save(self.data_paths["root"])
+            if self.config.theme != old_theme:
+                self._apply_current_theme()
+            if self.config.library_root != old_root:
+                self.store.set_library_root(self.config.library_root)
+                self.nav_pane.set_library_root(self.config.library_root)
+                self.explorer.refresh()
+                self._show_temp_message(f"Library root updated to {self.config.library_root}")
+
+    def _perform_restore(self, backup_folder: Path) -> None:
+        self.inspector.flush_save()
+        self.job_board.flush_save()
+        self.store.close()
+        restore_backup(
+            backup_folder,
+            self.data_paths["db_path"],
+            self.data_paths["media_dir"],
+        )
+        self.store = DataStore(self.data_paths["db_path"], self.config.library_root)
+        self.explorer.store = self.store
+        self.workspace.set_store(self.store)
+        self.workspace_inspector.set_store(self.store)
+        self.inspector.set_store(self.store)
+        self.links_pane.set_store(self.store)
+        self.groups_list.set_store(self.store)
+        self.job_board.set_store(self.store)
+        self.search_pane.set_store(self.store)
+        self.shot_editor.set_store(self.store)
+        self.explorer.refresh()
+        self.inspector.show_selection([])
+        self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
+        self._update_counts(0)
+
+    def _on_ws_more_details_toggled(self, expanded: bool) -> None:
+        self.config.ws_more_details_expanded = bool(expanded)
+        self.config.save(self.data_paths["root"])
+
+    def _update_counts(self, selected: int) -> None:
+        total = self.explorer.visible_count()
+        ws_id = self.workspace.active_workspace_id()
+        ws_name = self.workspace.active_workspace_name()
+        ws_count = len(self.store.list_workspace_items(ws_id))
+        self.count_label.setText(
+            f"{total}  ·  {selected} sel" + (f"  ·  {ws_name}: {ws_count}" if ws_name else "")
+        )
+
+    def _show_temp_message(self, msg: str, ms: int = 4000) -> None:
+        self.statusBar().showMessage(msg, ms)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._pre_editor_state is not None:
+            self.shot_editor.flush_meta()
+            self.center_stack.setCurrentIndex(0)
+            self._restore_pre_editor_state()
+        self.workspace_inspector.flush_save()
+        self.inspector.flush_save()
+        self.job_board.flush_save()
+        self.config.view_mode = self.explorer.view_mode
+        self.config.last_folder = self.explorer.current_folder
+        self.config.window_maximized = self.isMaximized()
+        if not self.isMaximized():
+            self.config.window_width = self.width()
+            self.config.window_height = self.height()
+        cur_sizes = self.splitter.sizes()
+        if (
+            self.left_panel.isVisible()
+            and self.right_panel.isVisible()
+            and len(cur_sizes) == 3
+            and cur_sizes[0] >= 160
+            and cur_sizes[1] >= 360
+            and cur_sizes[2] >= 300
+        ):
+            self.config.splitter_sizes = cur_sizes
+        else:
+            self.config.splitter_sizes = self._sanitize_splitter_sizes(self.config.splitter_sizes)
+
+        cur_mid = self.mid_splitter.sizes()
+        if self.workspace.isVisible() and len(cur_mid) == 2 and cur_mid[0] >= 140 and cur_mid[1] >= 160:
+            self.config.mid_splitter_sizes = cur_mid
+        else:
+            self.config.mid_splitter_sizes = self._sanitize_mid_sizes(self.config.mid_splitter_sizes)
+        self.config.more_details_expanded = self.inspector.more_details.is_expanded()
+        self.config.ws_more_details_expanded = self.workspace_inspector.more_details.is_expanded()
+        self.config.more_filters_expanded = self.search_pane.more_filters.is_expanded()
+        self.config.left_panel_visible = self.left_panel.isVisible()
+        self.config.workspace_panel_visible = self.workspace.isVisible()
+        self.config.right_panel_visible = self.right_panel.isVisible()
+        self.config.active_workspace_id = self.workspace.active_workspace_id()
+        self.config.ws_list_visible = self.workspace.is_sidebar_visible()
+        self.config.ws_list_width = self.workspace.get_sidebar_width()
+        self.config.show_hidden_items = self.explorer.show_hidden_items()
+        self.config.preview_height = self.inspector.get_preview_height()
+        self.config.save(self.data_paths["root"])
+        if hasattr(self, "corel_preview"):
+            self.corel_preview.cancel_active()
+        self.store.checkpoint()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self._nav_filter)
+            if hasattr(self, "_zoom_filter"):
+                app.removeEventFilter(self._zoom_filter)
+            if hasattr(self, "_editor_sc_filter"):
+                app.removeEventFilter(self._editor_sc_filter)
+            if hasattr(self, "_tooltip_filter"):
+                app.removeEventFilter(self._tooltip_filter)
+
+        if self.config.auto_backup_on_close:
+            try:
+                dest = create_backup(
+                    self.data_paths["db_path"],
+                    self.data_paths["media_dir"],
+                    Path(self.config.backup_dir),
+                    keep=self.config.backup_retention,
+                    keep_daily_days=self.config.backup_daily_days,
+                    label_suffix="auto",
+                )
+                self.store.set_meta("last_backup_path", str(dest))
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "Auto-Backup Failed",
+                    f"Could not back up DB and media to:\n{self.config.backup_dir}\n\n{exc}\n\n"
+                    "Your live local database is intact.",
+                )
+
+        self.store.close()
+        event.accept()

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bgBlack" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#222226"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <linearGradient id="tagGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFE169"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <!-- Rich matte-black rounded tile with subtle dark hairline so it pops on dark taskbars too -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bgBlack)" stroke="#3A3A40" stroke-width="5"/>
+  <!-- Angled golden-amber folded emblem -->
+  <g transform="rotate(42 128 134)">
+    <path d="M78 46 H178 L194 94 V204 Q194 218 180 218 H76 Q62 218 62 204 V94 Z"
+          fill="url(#tagGold)"/>
+    <circle cx="128" cy="84" r="15" fill="#111114"/>
+  </g>
+  <!-- Crisp oversized black tick centered on the golden tag with clear gap from circle -->
+  <path d="M84 152 L111 179 L152 132"
+        fill="none" stroke="#111114" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

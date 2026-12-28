@@ -1,0 +1,1190 @@
+"""Right-hand preview, labels, tag chips, @-reference note, and multi-select apply-all."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtGui import QCursor, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QCompleter,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QStackedWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.db.mentions import extract_ref_ids, note_plain_display
+from app.db.store import DataStore
+from app.services.corel_preview import CorelPreviewService
+from app.services.filesystem import format_size, open_in_coreldraw, open_in_default_app
+from app.services.thumbnails import ThumbnailService
+from app.ui.icons import lucide_icon
+from app.ui.note_editor import HoverPreviewCard, RichNoteEditor
+from app.ui.preview_overlay import InteractivePreviewLabel, LargePreviewOverlay
+from app.ui.tag_chips import TagChipsEditor
+from app.ui.widgets import CollapsibleSection
+
+PRODUCT_SUGGESTIONS = ["", "Notebook", "Catalog", "Calendar", "Journal"]
+DESIGN_TYPE_SUGGESTIONS = ["", "Cover", "Banner", "Poster", "Logo"]
+PRODUCTION_SUGGESTIONS = ["", "Offset", "Dai", "Punch", "Sheet"]
+APPROVAL_SUGGESTIONS = ["", "Draft", "Sent", "Changes asked", "Approved", "Rejected"]
+
+
+class _RefChipButton(QPushButton):
+    """Clickable reference chip with hover thumbnail/note popup."""
+
+    hovered = Signal(str, QPoint)
+    unhovered = Signal()
+
+    def __init__(self, text: str, file_id: str, parent: QWidget | None = None):
+        super().__init__(text, parent)
+        self.file_id = file_id
+        self.setObjectName("refChip")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hovered.emit(self.file_id, QCursor.pos())
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.unhovered.emit()
+        super().leaveEvent(event)
+
+
+class InspectorPane(QWidget):
+    """Side panel for single-file labels/@-notes AND multi-select apply-to-all."""
+
+    saved = Signal(str, str, str)  # (abs_path, status, hh:mm:ss)
+    status_message = Signal(str)
+    file_id_changed = Signal(str)  # "" when none/multi
+    reference_clicked = Signal(str)  # target file_id
+    back_requested = Signal()
+    bulk_add_to_job_requested = Signal(list)  # list[Path]
+    bulk_updated = Signal(list)  # list[dict]
+    save_prompt_requested = Signal()
+    screenshot_updated = Signal(str)  # screenshot_id
+    preview_height_changed = Signal(int)
+
+    def __init__(
+        self,
+        store: DataStore,
+        thumbnails: ThumbnailService,
+        media_dir: Path | None = None,
+        corel_preview: CorelPreviewService | None = None,
+        preview_height: int = 195,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.store = store
+        self.thumbnails = thumbnails
+        self.media_dir = media_dir
+        self.corel_preview = corel_preview
+        self._saved_preview_height = max(110, min(520, int(preview_height or 195)))
+        self._preview_status_text = ""
+
+        self._current_file_id: str | None = None
+        self._current_path: Path | None = None
+        self._current_screenshot_id: str | None = None
+        self._multi_paths: list[Path] = []
+        self._loading: bool = False
+        self._dirty: bool = False
+        self._shot_dirty: bool = False
+        self._undo_stack: list[dict] = []  # snapshots of single-file label state
+        self._last_snapshot: dict | None = None
+
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(500)
+        self._autosave_timer.timeout.connect(self.flush_save)
+
+        self._chip_hover = HoverPreviewCard()
+        self._large_overlay = LargePreviewOverlay(self)
+        self._custom_widgets: dict[str, tuple[str, QWidget]] = {}
+        self._builtin_label_widgets: dict[str, QLabel] = {}
+        self._builtin_field_widgets: dict[str, QWidget] = {}
+        if self.corel_preview is not None:
+            self.corel_preview.preview_ready.connect(self._on_corel_preview_ready)
+            self.corel_preview.preview_status.connect(self._on_corel_preview_status)
+        self._build_ui()
+        self._set_enabled_fields(False)
+
+    def get_preview_height(self) -> int:
+        if hasattr(self, "preview_box") and self.preview_box.height() >= 90:
+            self._saved_preview_height = self.preview_box.height()
+        return self._saved_preview_height
+
+    def set_preview_height(self, height: int) -> None:
+        h = max(110, min(520, int(height or 195)))
+        self._saved_preview_height = h
+        if hasattr(self, "preview_splitter"):
+            total = max(self.preview_splitter.height(), h + 260)
+            self.preview_splitter.setSizes([h, max(200, total - h)])
+
+    def set_store(self, store: DataStore) -> None:
+        self.store = store
+        self.note_edit.set_store(store)
+        self.shot_note_edit.set_store(store)
+        self.refresh_tag_suggestions()
+
+    def set_link_color(self, hex_color: str) -> None:
+        self.note_edit.set_link_color(hex_color)
+        self.shot_note_edit.set_link_color(hex_color)
+
+    def set_back_enabled(self, enabled: bool) -> None:
+        self.back_ref_btn.setVisible(enabled)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.stack = QStackedWidget()
+        outer.addWidget(self.stack, 1)
+
+        # Page 0: Single-file inspector (vertical splitter: resizable preview top, form bottom)
+        single_page = QWidget()
+        sp_lay = QVBoxLayout(single_page)
+        sp_lay.setContentsMargins(6, 4, 6, 4)
+        sp_lay.setSpacing(4)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(3)
+        self.file_title = QLabel("Select a file")
+        self.file_title.setObjectName("titleLabel")
+        self.file_title.setWordWrap(True)
+        self.open_corel_btn = QPushButton()
+        self.open_corel_btn.setObjectName("iconBtn")
+        self.open_corel_btn.setIcon(lucide_icon("external-link", size=14))
+        self.open_corel_btn.setFixedSize(26, 26)
+        self.open_corel_btn.setToolTip("Open in CorelDRAW")
+        self.open_corel_btn.clicked.connect(self._open_corel)
+        self.open_default_btn = QPushButton()
+        self.open_default_btn.setObjectName("iconBtn")
+        self.open_default_btn.setIcon(lucide_icon("file", size=14))
+        self.open_default_btn.setFixedSize(26, 26)
+        self.open_default_btn.setToolTip("Open in Default App")
+        self.open_default_btn.clicked.connect(self._open_default)
+        self.back_ref_btn = QPushButton("← Back")
+        self.back_ref_btn.setToolTip("Return to the previous file")
+        self.back_ref_btn.setVisible(False)
+        self.back_ref_btn.clicked.connect(self.back_requested.emit)
+        title_row.addWidget(self.file_title, 1)
+        title_row.addWidget(self.open_corel_btn)
+        title_row.addWidget(self.open_default_btn)
+        title_row.addWidget(self.back_ref_btn)
+        sp_lay.addLayout(title_row)
+
+        self.meta_label = QLabel("")
+        self.meta_label.setObjectName("mutedLabel")
+        self.meta_label.setWordWrap(True)
+        sp_lay.addWidget(self.meta_label)
+
+        self.preview_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.preview_splitter.setChildrenCollapsible(False)
+        self.preview_splitter.splitterMoved.connect(self._on_preview_splitter_moved)
+
+        self.preview_box = QWidget()
+        pb_lay = QVBoxLayout(self.preview_box)
+        pb_lay.setContentsMargins(0, 0, 0, 2)
+        pb_lay.setSpacing(2)
+        self.preview_label = InteractivePreviewLabel("Select a file to preview and label.")
+        self.preview_label.setObjectName("previewFrame")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setMinimumHeight(90)
+        self.preview_label.open_large_requested.connect(self._open_large_preview)
+        self.preview_label.hold_started.connect(self._open_large_preview)
+        self.preview_label.hold_ended.connect(self._large_overlay.close_overlay)
+        pb_lay.addWidget(self.preview_label, 1)
+
+        self.preview_hint_label = QLabel("")
+        self.preview_hint_label.setObjectName("mutedLabel")
+        self.preview_hint_label.setStyleSheet("font-size: 7.5pt;")
+        self.preview_hint_label.setVisible(False)
+        pb_lay.addWidget(self.preview_hint_label)
+        self.preview_splitter.addWidget(self.preview_box)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 2, 0, 4)
+        layout.setSpacing(5)
+
+        group = QGroupBox("Label")
+        form_wrap = QVBoxLayout(group)
+        form_wrap.setSpacing(4)
+        common_form = QFormLayout()
+        common_form.setSpacing(4)
+
+        self.status_combo = QComboBox()
+        self.status_combo.setToolTip("Track your progress on this file")
+        self.status_combo.currentIndexChanged.connect(self._mark_dirty)
+        self._status_lbl = QLabel("Status:")
+        common_form.addRow(self._status_lbl, self.status_combo)
+
+        self.client_edit = QLineEdit()
+        self.client_edit.setPlaceholderText("e.g. Client / brand name")
+        self.client_edit.textChanged.connect(self._mark_dirty)
+        self._client_lbl = QLabel("Client / Brand:")
+        common_form.addRow(self._client_lbl, self.client_edit)
+
+        self._common_form = common_form
+        form_wrap.addLayout(common_form)
+
+        # Dynamic custom fields placed in the primary Label panel
+        self._custom_main_form = QFormLayout()
+        self._custom_main_form.setSpacing(4)
+        form_wrap.addLayout(self._custom_main_form)
+
+        self._note_hdr = QLabel("Note (type @ to link):")
+        self._note_hdr.setStyleSheet("font-weight: 600; margin-top: 2px;")
+        form_wrap.addWidget(self._note_hdr)
+
+        self.note_edit = RichNoteEditor(self.store, self.thumbnails)
+        self.note_edit.setMinimumHeight(105)
+        self.note_edit.note_changed.connect(self._mark_dirty)
+        self.note_edit.reference_clicked.connect(self.reference_clicked.emit)
+        self.note_edit.copy_note_requested.connect(
+            lambda _fid: self.status_message.emit("Copied referenced note to clipboard")
+        )
+        form_wrap.addWidget(self.note_edit)
+
+        # Referenced files strip (quick click & copy note)
+        self.refs_container = QWidget()
+        self.refs_layout = QVBoxLayout(self.refs_container)
+        self.refs_layout.setContentsMargins(0, 2, 0, 0)
+        self.refs_layout.setSpacing(3)
+        form_wrap.addWidget(self.refs_container)
+
+        # Collapsible advanced details (keeps common screen calm for beginners)
+        self.more_details = CollapsibleSection("More details (product, type, tags)", expanded=False)
+        adv_form = QFormLayout()
+        adv_form.setSpacing(6)
+        self._adv_form = adv_form
+
+        self.product_combo = self._editable_combo(PRODUCT_SUGGESTIONS)
+        self._product_lbl = QLabel("Product:")
+        adv_form.addRow(self._product_lbl, self.product_combo)
+
+        self.design_type_combo = self._editable_combo(DESIGN_TYPE_SUGGESTIONS)
+        self._design_type_lbl = QLabel("Design Type:")
+        adv_form.addRow(self._design_type_lbl, self.design_type_combo)
+
+        self.prod_type_combo = self._editable_combo(PRODUCTION_SUGGESTIONS)
+        self._prod_type_lbl = QLabel("Production:")
+        adv_form.addRow(self._prod_type_lbl, self.prod_type_combo)
+
+        self.approval_combo = self._editable_combo(APPROVAL_SUGGESTIONS)
+        self._approval_lbl = QLabel("Approval:")
+        adv_form.addRow(self._approval_lbl, self.approval_combo)
+
+        # Clickable reusable tags chips + input + suggestions
+        self.tags_edit = TagChipsEditor("e.g. minimal, foil")
+        self.tags_edit.tags_changed.connect(self._mark_dirty)
+        self._tags_lbl = QLabel("Style Tags:")
+        adv_form.addRow(self._tags_lbl, self.tags_edit)
+
+        self.more_details.content_layout.addLayout(adv_form)
+
+        # Dynamic custom fields placed under 'More details'
+        self._custom_adv_form = QFormLayout()
+        self._custom_adv_form.setSpacing(4)
+        self.more_details.content_layout.addLayout(self._custom_adv_form)
+
+        self._builtin_label_widgets = {
+            "client_brand": self._client_lbl,
+            "note": self._note_hdr,
+            "product": self._product_lbl,
+            "design_type": self._design_type_lbl,
+            "production_type": self._prod_type_lbl,
+            "approval_status": self._approval_lbl,
+            "style_tags_raw": self._tags_lbl,
+        }
+        self._builtin_field_widgets = {
+            "client_brand": self.client_edit,
+            "note": self.note_edit,
+            "product": self.product_combo,
+            "design_type": self.design_type_combo,
+            "production_type": self.prod_type_combo,
+            "approval_status": self.approval_combo,
+            "style_tags_raw": self.tags_edit,
+        }
+        self.reload_field_schema(reload_current=False)
+
+        form_wrap.addWidget(self.more_details)
+
+        self.save_state_label = QLabel("")
+        self.save_state_label.setObjectName("statusSaved")
+        form_wrap.addWidget(self.save_state_label)
+
+        layout.addWidget(group)
+        layout.addStretch(1)
+        scroll.setWidget(body)
+        self.preview_splitter.addWidget(scroll)
+        self.preview_splitter.setStretchFactor(0, 0)
+        self.preview_splitter.setStretchFactor(1, 1)
+        self.preview_splitter.setSizes([self._saved_preview_height, 420])
+        sp_lay.addWidget(self.preview_splitter, 1)
+        self.stack.addWidget(single_page)
+
+        # Page 1: Multi-select apply-to-all panel
+        self.stack.addWidget(self._build_multi_page())
+        # Page 2: Workspace screenshot editor
+        self.stack.addWidget(self._build_screenshot_page())
+
+        # Anchored bottom footer holding the SINGLE blue Save Prompt button
+        footer = QWidget()
+        footer.setStyleSheet("border-top: 1px solid #2B2B2B;")
+        fl = QVBoxLayout(footer)
+        fl.setContentsMargins(6, 5, 6, 6)
+        fl.setSpacing(3)
+        self.save_prompt_btn = QPushButton("Save Prompt")
+        self.save_prompt_btn.setIcon(lucide_icon("save", color="#FFFFFF", size=16))
+        self.save_prompt_btn.setObjectName("savePromptBtn")
+        self.save_prompt_btn.setToolTip(
+            "Save the current Workspace as output/<date>_<workspace>/prompt.md + images/ (Ctrl+S)"
+        )
+        self.save_prompt_btn.clicked.connect(self.save_prompt_requested.emit)
+        fl.addWidget(self.save_prompt_btn)
+        outer.addWidget(footer)
+
+        self.refresh_tag_suggestions()
+
+    def _build_screenshot_page(self) -> QWidget:
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        hdr = QLabel("WORKSPACE SCREENSHOT")
+        hdr.setObjectName("sectionHdr")
+        lay.addWidget(hdr)
+
+        self.shot_preview = QLabel()
+        self.shot_preview.setObjectName("previewFrame")
+        self.shot_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shot_preview.setMinimumHeight(180)
+        self.shot_preview.setMaximumHeight(240)
+        lay.addWidget(self.shot_preview)
+
+        lay.addWidget(QLabel("Title:"))
+        self.shot_title_edit = QLineEdit()
+        self.shot_title_edit.setPlaceholderText("e.g. Foil clearance close-up")
+        self.shot_title_edit.textChanged.connect(self._mark_shot_dirty)
+        lay.addWidget(self.shot_title_edit)
+
+        lay.addWidget(QLabel("Note for this screenshot:"))
+        self.shot_note_edit = RichNoteEditor(self.store, self.thumbnails)
+        self.shot_note_edit.setMinimumHeight(150)
+        self.shot_note_edit.note_changed.connect(self._mark_shot_dirty)
+        lay.addWidget(self.shot_note_edit, 1)
+
+        self.shot_saved_label = QLabel("Saved automatically")
+        self.shot_saved_label.setObjectName("mutedLabel")
+        lay.addWidget(self.shot_saved_label)
+
+        draw_hint = QLabel("Double-click card to edit marks & crop.")
+        draw_hint.setObjectName("mutedLabel")
+        draw_hint.setStyleSheet("font-size: 8pt;")
+        lay.addWidget(draw_hint)
+
+        lay.addStretch(1)
+        page.setWidget(body)
+        return page
+
+    def show_workspace_screenshot(self, screenshot_id: str) -> None:
+        self.flush_save()
+        srec = self.store.get_workspace_screenshot(screenshot_id)
+        if srec is None:
+            return
+        self._loading = True
+        self._current_file_id = None
+        self._current_path = None
+        self._multi_paths = []
+        self._current_screenshot_id = screenshot_id
+        self._shot_dirty = False
+        try:
+            self.shot_title_edit.setText(srec.get("title") or "")
+            self.shot_note_edit.set_current_file_id(screenshot_id)
+            self.shot_note_edit.set_canonical_note(srec.get("note") or "")
+            if self.media_dir:
+                img_path = self.media_dir / Path(*srec["image_relpath"].split("/"))
+                if img_path.is_file():
+                    from PySide6.QtGui import QPixmap
+
+                    pix = QPixmap(str(img_path)).scaled(
+                        QSize(340, 225),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self.shot_preview.setPixmap(pix)
+                else:
+                    self.shot_preview.setText("Image missing")
+            self.shot_saved_label.setText("Saved automatically")
+            self.stack.setCurrentIndex(2)
+            self.file_id_changed.emit("")
+        finally:
+            self._loading = False
+
+    def _mark_shot_dirty(self) -> None:
+        if self._loading or not self._current_screenshot_id:
+            return
+        self._shot_dirty = True
+        self.shot_saved_label.setText("Saving…")
+        self._autosave_timer.start()
+
+    def _build_multi_page(self) -> QWidget:
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        page.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        self.multi_title = QLabel("0 files selected")
+        self.multi_title.setObjectName("titleLabel")
+        self.multi_meta = QLabel("")
+        self.multi_meta.setObjectName("mutedLabel")
+        lay.addWidget(self.multi_title)
+        lay.addWidget(self.multi_meta)
+
+        add_job_btn = QPushButton("+ Add Selected Files to Job / Group")
+        add_job_btn.setObjectName("corelBtn")
+        add_job_btn.clicked.connect(lambda: self.bulk_add_to_job_requested.emit(list(self._multi_paths)))
+        lay.addWidget(add_job_btn)
+
+        box = QGroupBox("Apply to All Selected")
+        bl = QVBoxLayout(box)
+        hint = QLabel("Tick only the fields you want to overwrite:")
+        hint.setObjectName("mutedLabel")
+        bl.addWidget(hint)
+
+        self.m_status_chk = QCheckBox("Status:")
+        self.m_status_combo = QComboBox()
+        self.m_status_combo.addItem("Unlabeled", "unlabeled")
+        self.m_status_combo.addItem("In Progress", "in_progress")
+        self.m_status_combo.addItem("Done", "done")
+
+        self.m_brand_chk = QCheckBox("Client / Brand:")
+        self.m_brand_edit = QLineEdit()
+
+        self.m_product_chk = QCheckBox("Product:")
+        self.m_product_combo = QComboBox()
+        self.m_product_combo.setEditable(True)
+        self.m_product_combo.addItems(PRODUCT_SUGGESTIONS)
+
+        self.m_design_chk = QCheckBox("Design Type:")
+        self.m_design_combo = QComboBox()
+        self.m_design_combo.setEditable(True)
+        self.m_design_combo.addItems(DESIGN_TYPE_SUGGESTIONS)
+
+        self.m_prod_chk = QCheckBox("Production:")
+        self.m_prod_combo = QComboBox()
+        self.m_prod_combo.setEditable(True)
+        self.m_prod_combo.addItems(PRODUCTION_SUGGESTIONS)
+
+        self.m_approval_chk = QCheckBox("Approval:")
+        self.m_approval_combo = QComboBox()
+        self.m_approval_combo.setEditable(True)
+        self.m_approval_combo.addItems(APPROVAL_SUGGESTIONS)
+
+        self.m_add_tags_chk = QCheckBox("Add tags:")
+        self.m_add_tags_edit = QLineEdit()
+        self.m_add_tags_edit.setPlaceholderText("comma-separated")
+
+        self.m_rem_tags_chk = QCheckBox("Remove tags:")
+        self.m_rem_tags_edit = QLineEdit()
+        self.m_rem_tags_edit.setPlaceholderText("comma-separated")
+
+        self.m_note_chk = QCheckBox("Append note:")
+        self.m_note_edit = QPlainTextEdit()
+        self.m_note_edit.setMaximumHeight(85)
+
+        pairs = [
+            (self.m_status_chk, self.m_status_combo),
+            (self.m_brand_chk, self.m_brand_edit),
+            (self.m_product_chk, self.m_product_combo),
+            (self.m_design_chk, self.m_design_combo),
+            (self.m_prod_chk, self.m_prod_combo),
+            (self.m_approval_chk, self.m_approval_combo),
+            (self.m_add_tags_chk, self.m_add_tags_edit),
+            (self.m_rem_tags_chk, self.m_rem_tags_edit),
+        ]
+        form = QFormLayout()
+        for chk, widget in pairs:
+            form.addRow(chk, widget)
+        bl.addLayout(form)
+        bl.addWidget(self.m_note_chk)
+        bl.addWidget(self.m_note_edit)
+
+        self.apply_multi_btn = QPushButton("Apply to Selected Files")
+        self.apply_multi_btn.setObjectName("primaryBtn")
+        self.apply_multi_btn.clicked.connect(self._apply_multi)
+        bl.addWidget(self.apply_multi_btn)
+
+        lay.addWidget(box)
+        lay.addStretch(1)
+        page.setWidget(body)
+        return page
+
+    def _apply_multi(self) -> None:
+        if not self._multi_paths:
+            return
+        kwargs: dict = {}
+        if self.m_status_chk.isChecked():
+            kwargs["status"] = str(self.m_status_combo.currentData())
+        if self.m_brand_chk.isChecked():
+            kwargs["client_brand"] = self.m_brand_edit.text()
+        if self.m_product_chk.isChecked():
+            kwargs["product"] = self.m_product_combo.currentText()
+        if self.m_design_chk.isChecked():
+            kwargs["design_type"] = self.m_design_combo.currentText()
+        if self.m_prod_chk.isChecked():
+            kwargs["production_type"] = self.m_prod_combo.currentText()
+        if self.m_approval_chk.isChecked():
+            kwargs["approval_status"] = self.m_approval_combo.currentText()
+        if self.m_add_tags_chk.isChecked():
+            kwargs["add_tags"] = self.store.parse_tags(self.m_add_tags_edit.text())
+        if self.m_rem_tags_chk.isChecked():
+            kwargs["remove_tags"] = self.store.parse_tags(self.m_rem_tags_edit.text())
+        if self.m_note_chk.isChecked():
+            kwargs["append_note"] = self.m_note_edit.toPlainText()
+
+        if not kwargs:
+            QMessageBox.information(self, "Nothing ticked", "Tick at least one field to apply.")
+            return
+
+        updated = self.store.apply_labels_to_many(self._multi_paths, **kwargs)
+        self.refresh_tag_suggestions()
+        self.bulk_updated.emit(updated)
+        self.status_message.emit(f"Applied changes to {len(updated)} file(s)")
+
+    def _editable_combo(self, items: list[str], placeholder: str = "") -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.addItems(items)
+        if combo.lineEdit() is not None and placeholder:
+            combo.lineEdit().setPlaceholderText(placeholder)
+        combo.currentTextChanged.connect(self._mark_dirty)
+        return combo
+
+    def _clear_form_layout(self, form: QFormLayout) -> None:
+        while form.rowCount() > 0:
+            form.removeRow(0)
+
+    def _build_custom_input(self, fdef: dict) -> QWidget:
+        ftype = fdef["field_type"]
+        opts = list(fdef.get("options") or [])
+        if ftype == "long_text":
+            w = QPlainTextEdit()
+            w.setMaximumHeight(72)
+            w.textChanged.connect(self._mark_dirty)
+            return w
+        if ftype == "dropdown":
+            w = QComboBox()
+            w.setEditable(True)
+            w.addItem("")
+            w.addItems(opts)
+            w.currentTextChanged.connect(self._mark_dirty)
+            return w
+        if ftype == "multi_select":
+            holder = QWidget()
+            hl = QHBoxLayout(holder)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(2)
+            edit = QLineEdit()
+            edit.setPlaceholderText("Comma-separated…")
+            edit.textChanged.connect(self._mark_dirty)
+            pick_btn = QToolButton()
+            pick_btn.setObjectName("iconBtn")
+            pick_btn.setIcon(lucide_icon("plus", size=13))
+            pick_btn.setToolTip("Pick options")
+
+            def _open_picker(_c=False, e=edit, options=opts, b=pick_btn):
+                menu = QMenu(b)
+                current = {x.strip() for x in e.text().split(",") if x.strip()}
+                acts = []
+                for opt in options:
+                    a = menu.addAction(opt)
+                    a.setCheckable(True)
+                    a.setChecked(opt in current)
+                    acts.append((opt, a))
+                if not acts:
+                    empty = menu.addAction("(No choices yet — add in Edit Label Panel)")
+                    empty.setEnabled(False)
+                    menu.exec(b.mapToGlobal(b.rect().bottomLeft()))
+                    return
+                menu.exec(b.mapToGlobal(b.rect().bottomLeft()))
+                chosen = [opt for opt, a in acts if a.isChecked()]
+                e.setText(", ".join(chosen))
+
+            pick_btn.clicked.connect(_open_picker)
+            hl.addWidget(edit, 1)
+            hl.addWidget(pick_btn)
+            holder._line_edit = edit  # type: ignore[attr-defined]
+            return holder
+        if ftype == "checkbox":
+            w = QCheckBox(fdef["label"])
+            w.toggled.connect(self._mark_dirty)
+            return w
+        if ftype == "number":
+            w = QDoubleSpinBox()
+            w.setRange(-1_000_000_000, 1_000_000_000)
+            w.setDecimals(2)
+            w.valueChanged.connect(self._mark_dirty)
+            return w
+        if ftype == "date":
+            w = QLineEdit()
+            w.setPlaceholderText("YYYY-MM-DD")
+            w.textChanged.connect(self._mark_dirty)
+            return w
+        if ftype == "tags":
+            w = TagChipsEditor(str(fdef.get("placeholder") or "e.g. tag 1, tag 2"))
+            w.set_suggestions(self.store.list_all_tags())
+            w.tags_changed.connect(self._mark_dirty)
+            return w
+        w = QLineEdit()
+        w.textChanged.connect(self._mark_dirty)
+        return w
+
+    def _read_custom_fields(self) -> dict:
+        out: dict = {}
+        for key, (ftype, widget) in self._custom_widgets.items():
+            if ftype == "long_text" and isinstance(widget, QPlainTextEdit):
+                out[key] = widget.toPlainText()
+            elif ftype == "dropdown" and isinstance(widget, QComboBox):
+                out[key] = widget.currentText().strip()
+            elif ftype == "multi_select":
+                le: QLineEdit = widget._line_edit  # type: ignore[attr-defined]
+                out[key] = [x.strip() for x in le.text().split(",") if x.strip()]
+            elif ftype == "checkbox" and isinstance(widget, QCheckBox):
+                out[key] = bool(widget.isChecked())
+            elif ftype == "number" and isinstance(widget, QDoubleSpinBox):
+                out[key] = float(widget.value())
+            elif isinstance(widget, (QLineEdit, TagChipsEditor)):
+                out[key] = widget.text().strip()
+        return out
+
+    def _load_custom_fields(self, values: dict) -> None:
+        for key, (ftype, widget) in self._custom_widgets.items():
+            val = values.get(key)
+            if ftype == "long_text" and isinstance(widget, QPlainTextEdit):
+                widget.setPlainText(str(val or ""))
+            elif ftype == "dropdown" and isinstance(widget, QComboBox):
+                widget.setCurrentText(str(val or ""))
+            elif ftype == "multi_select":
+                le: QLineEdit = widget._line_edit  # type: ignore[attr-defined]
+                if isinstance(val, list):
+                    le.setText(", ".join(str(x) for x in val))
+                else:
+                    le.setText(str(val or ""))
+            elif ftype == "checkbox" and isinstance(widget, QCheckBox):
+                widget.setChecked(bool(val))
+            elif ftype == "number" and isinstance(widget, QDoubleSpinBox):
+                try:
+                    widget.setValue(float(val or 0.0))
+                except (ValueError, TypeError):
+                    widget.setValue(0.0)
+            elif isinstance(widget, (QLineEdit, TagChipsEditor)):
+                if isinstance(val, list):
+                    widget.setText(", ".join(str(x) for x in val))
+                else:
+                    widget.setText(str(val or ""))
+
+    def reload_field_schema(self, *, reload_current: bool = True) -> None:
+        """Apply edited labels, dropdown options, statuses & custom fields live."""
+        cur_status = str(self.status_combo.currentData() or "unlabeled")
+        self.status_combo.blockSignals(True)
+        self.status_combo.clear()
+        for row in self.store.list_choice_items("status", active_only=True):
+            self.status_combo.addItem(row["label"], row["item_key"])
+        sidx = self.status_combo.findData(cur_status)
+        self.status_combo.setCurrentIndex(max(0, sidx))
+        self.status_combo.blockSignals(False)
+
+        self._clear_form_layout(self._custom_main_form)
+        self._clear_form_layout(self._custom_adv_form)
+        self._custom_widgets.clear()
+
+        for fdef in self.store.list_label_fields(visible_only=False):
+            key = fdef["field_key"]
+            vis = bool(fdef["visible"])
+            if fdef["is_builtin"]:
+                lw = self._builtin_label_widgets.get(key)
+                fw = self._builtin_field_widgets.get(key)
+                ph = str(fdef.get("placeholder") or "")
+                ht = str(fdef.get("help_text") or "")
+                if lw is not None:
+                    lw.setText(
+                        f"{fdef['label']} (type @ to link):" if key == "note" else f"{fdef['label']}:"
+                    )
+                    lw.setToolTip(ht)
+                    lw.setVisible(vis)
+                if fw is not None:
+                    fw.setVisible(vis)
+                    if isinstance(fw, QComboBox):
+                        if fdef.get("options") is not None:
+                            prev = fw.currentText()
+                            fw.blockSignals(True)
+                            fw.clear()
+                            fw.addItem("")
+                            fw.addItems(list(fdef["options"]))
+                            fw.setCurrentText(prev)
+                            fw.blockSignals(False)
+                        if fw.lineEdit() is not None and ph:
+                            fw.lineEdit().setPlaceholderText(ph)
+                    elif hasattr(fw, "setPlaceholderText") and ph:
+                        fw.setPlaceholderText(ph)
+                # Keep multi-select apply-all combos in sync
+                multi_combo_map = {
+                    "product": getattr(self, "m_product_combo", None),
+                    "design_type": getattr(self, "m_design_combo", None),
+                    "production_type": getattr(self, "m_prod_combo", None),
+                    "approval_status": getattr(self, "m_approval_combo", None),
+                }
+                mc = multi_combo_map.get(key)
+                if mc is not None and fdef.get("options") is not None:
+                    mprev = mc.currentText()
+                    mc.blockSignals(True)
+                    mc.clear()
+                    mc.addItem("")
+                    mc.addItems(list(fdef["options"]))
+                    mc.setCurrentText(mprev)
+                    mc.blockSignals(False)
+                    if mc.lineEdit() is not None and ph:
+                        mc.lineEdit().setPlaceholderText(ph)
+            elif vis:
+                inp = self._build_custom_input(fdef)
+                ph = str(fdef.get("placeholder") or "")
+                ht = str(fdef.get("help_text") or "")
+                if isinstance(inp, QComboBox) and inp.lineEdit() is not None and ph:
+                    inp.lineEdit().setPlaceholderText(ph)
+                elif hasattr(inp, "setPlaceholderText") and ph:
+                    inp.setPlaceholderText(ph)
+                target_form = self._custom_adv_form if fdef.get("is_advanced") else self._custom_main_form
+                if fdef["field_type"] == "checkbox":
+                    if ht:
+                        inp.setToolTip(ht)
+                    target_form.addRow("", inp)
+                else:
+                    lbl_w = QLabel(f"{fdef['label']}:")
+                    if ht:
+                        lbl_w.setToolTip(ht)
+                    target_form.addRow(lbl_w, inp)
+                self._custom_widgets[key] = (fdef["field_type"], inp)
+                inp.setEnabled(bool(self._current_file_id))
+
+        self.refresh_tag_suggestions()
+
+        if reload_current and self._current_file_id:
+            rec = self.store.get_file_record(self._current_file_id)
+            if rec:
+                self._loading = True
+                try:
+                    self._load_custom_fields(rec.get("custom_fields") or {})
+                finally:
+                    self._loading = False
+
+    def _set_enabled_fields(self, enabled: bool) -> None:
+        for w in (
+            self.status_combo,
+            self.client_edit,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+            self.tags_edit,
+            self.note_edit,
+            self.open_corel_btn,
+            self.open_default_btn,
+        ):
+            w.setEnabled(enabled)
+        for _ftype, cw in self._custom_widgets.values():
+            cw.setEnabled(enabled)
+
+    def refresh_tag_suggestions(self) -> None:
+        tags = self.store.list_all_tags()
+        self.tags_edit.set_suggestions(tags)
+        for ftype, cw in self._custom_widgets.values():
+            if ftype == "tags" and isinstance(cw, TagChipsEditor):
+                cw.set_suggestions(tags)
+
+    def _rebuild_tag_chips(self, _raw: str) -> None:
+        # Chips live directly inside self.tags_edit (TagChipsEditor); kept for compatibility
+        self.refresh_tag_suggestions()
+
+    def _rebuild_ref_chips(self, note_canonical: str) -> None:
+        while self.refs_layout.count():
+            item = self.refs_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        ref_ids = [rid for rid in extract_ref_ids(note_canonical) if rid != self._current_file_id]
+        if not ref_ids:
+            return
+        hdr = QLabel("Referenced in this note:")
+        hdr.setObjectName("mutedLabel")
+        self.refs_layout.addWidget(hdr)
+        for fid in ref_ids:
+            rec = self.store.get_file_record(fid)
+            if rec is None:
+                continue
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            btn = _RefChipButton(f"@{rec['name']}", fid)
+            btn.clicked.connect(lambda _c=False, f=fid: self.reference_clicked.emit(f))
+            btn.hovered.connect(self._on_ref_chip_hover)
+            btn.unhovered.connect(self._chip_hover.hide)
+            copy_btn = QPushButton("Copy note")
+            copy_btn.setToolTip(f"Copy note text from {rec['name']}")
+            copy_btn.clicked.connect(lambda _c=False, f=fid: self._copy_note_for_id(f))
+            row.addWidget(btn, 1)
+            row.addWidget(copy_btn)
+            holder = QWidget()
+            holder.setLayout(row)
+            self.refs_layout.addWidget(holder)
+
+    def _on_ref_chip_hover(self, file_id: str, gpos: QPoint) -> None:
+        if self._chip_hover.populate(self.store, self.thumbnails, file_id):
+            self._chip_hover.show_near(gpos)
+
+    def _copy_note_for_id(self, file_id: str) -> None:
+        rec = self.store.get_file_record(file_id)
+        if not rec:
+            return
+        raw = rec.get("note") or ""
+        lookup = self.store.get_note_name_lookup(extract_ref_ids(raw))
+        QApplication.clipboard().setText(note_plain_display(raw, lookup))
+        self.status_message.emit(f"Copied note from {rec['name']}")
+
+    def show_selection(self, paths: list[Path]) -> None:
+        self.flush_save()
+        if not paths:
+            self._current_file_id = None
+            self._current_path = None
+            self._multi_paths = []
+            self.stack.setCurrentIndex(0)
+            self.file_title.setText("Select a file")
+            self.meta_label.setText("")
+            self.preview_label.clear_full_pixmap("Select a file to preview and label.")
+            self.preview_hint_label.setVisible(False)
+            self._preview_status_text = ""
+            self.save_state_label.setText("")
+            self.note_edit.set_current_file_id(None)
+            self._rebuild_tag_chips("")
+            self._rebuild_ref_chips("")
+            self._set_enabled_fields(False)
+            self.file_id_changed.emit("")
+            return
+
+        if len(paths) > 1:
+            self._current_file_id = None
+            self._current_path = paths[0]
+            self._multi_paths = list(paths)
+            total_bytes = sum(p.stat().st_size for p in paths if p.is_file())
+            self.multi_title.setText(f"{len(paths)} files selected")
+            self.multi_meta.setText(f"Total size: {format_size(total_bytes)}")
+            self.apply_multi_btn.setText(f"Apply to {len(paths)} Selected Files")
+            self.stack.setCurrentIndex(1)
+            self.file_id_changed.emit("")
+            return
+
+        self.stack.setCurrentIndex(0)
+        self._multi_paths = []
+        target = paths[0]
+        existing = self.store.get_file_by_path(target)
+        if existing is None:
+            matches = self.store.find_moved_matches(target)
+            if matches:
+                chosen = self._confirm_relink(target, matches[0])
+                if chosen is not None:
+                    rec = self.store.relink_file_path(chosen["id"], target)
+                    self._load_record(target, rec)
+                    self.saved.emit(
+                        str(target),
+                        rec.get("status") or "unlabeled",
+                        datetime.now().strftime("%H:%M:%S"),
+                    )
+                    self.status_message.emit(
+                        f"Reattached label from {chosen['rel_path']} to {target.name}"
+                    )
+                    return
+        rec = self.store.get_or_register_file(target)
+        self._load_record(target, rec)
+
+    def _confirm_relink(self, new_path: Path, match: dict) -> dict | None:
+        note_preview = (match.get("note") or "").strip()
+        if len(note_preview) > 120:
+            note_preview = note_preview[:120] + "..."
+        details = [
+            "This file has the exact same content (SHA-256) as a missing labeled file:",
+            "",
+            f"Old path: {match.get('rel_path')}",
+            f"New path: {new_path}",
+            f"Status: {match.get('status')}",
+        ]
+        if match.get("client_brand"):
+            details.append(f"Client / Brand: {match['client_brand']}")
+        if note_preview:
+            details.append(f"Note: {note_preview}")
+        details.append("")
+        details.append("Move the existing label onto this file?")
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Moved or Renamed File Found")
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setText("\n".join(details))
+        move_btn = msg.addButton("Move Label Here", QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton("Keep Separate", QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        return match if msg.clickedButton() is move_btn else None
+
+    def _on_preview_splitter_moved(self, _pos: int, _index: int) -> None:
+        h = self.preview_box.height()
+        if h >= 90:
+            self._saved_preview_height = h
+            self.preview_height_changed.emit(h)
+
+    def _open_large_preview(self) -> None:
+        pix = self.preview_label.full_pixmap()
+        if pix.isNull():
+            return
+        title = self._current_path.name if self._current_path else self.file_title.text()
+        self._large_overlay.show_preview(pix, title=title, status_text=self._preview_status_text)
+
+    def _on_corel_preview_ready(self, cdr_path_str: str, png_path_str: str) -> None:
+        if self._current_path is None or os.path.normcase(str(self._current_path)) != os.path.normcase(cdr_path_str):
+            return
+        pix = QPixmap(png_path_str)
+        if not pix.isNull():
+            self._preview_status_text = "Sharp CorelDRAW preview (cached)"
+            self.preview_hint_label.setText(self._preview_status_text)
+            self.preview_hint_label.setVisible(True)
+            self.preview_label.set_full_pixmap(pix)
+            if self._large_overlay.isVisible():
+                self._large_overlay.update_pixmap(pix, self._preview_status_text)
+
+    def _on_corel_preview_status(self, cdr_path_str: str, status: str, message: str) -> None:
+        if self._current_path is None or os.path.normcase(str(self._current_path)) != os.path.normcase(cdr_path_str):
+            return
+        if status == "ok":
+            self._preview_status_text = "Sharp CorelDRAW preview (cached)"
+        elif status == "rendering":
+            self._preview_status_text = message
+        elif status == "corel_busy":
+            self._preview_status_text = "Embedded thumbnail (CorelDRAW already open)"
+        else:
+            self._preview_status_text = message
+        self.preview_hint_label.setText(self._preview_status_text)
+        self.preview_hint_label.setVisible(bool(self._preview_status_text))
+        if self._large_overlay.isVisible():
+            self._large_overlay.set_status(self._preview_status_text)
+
+    def _load_record(self, target: Path, rec: dict) -> None:
+        self._loading = True
+        self._dirty = False
+        self._current_file_id = rec["id"]
+        self._current_path = target
+
+        self.file_title.setText(target.name)
+        self._preview_status_text = ""
+        self.preview_hint_label.setVisible(False)
+        sharp_png = self.corel_preview.get_cached_preview(target) if (self.corel_preview and target.suffix.lower() == ".cdr") else None
+        if sharp_png is not None:
+            pix = QPixmap(str(sharp_png))
+            self.preview_label.set_full_pixmap(pix)
+            self._preview_status_text = "Sharp CorelDRAW preview (cached)"
+            self.preview_hint_label.setText(self._preview_status_text)
+            self.preview_hint_label.setVisible(True)
+        else:
+            fmt, pix = self.thumbnails.load_preview_pixmap(target, QSize(900, 900))
+            if fmt and fmt != rec.get("cdr_format"):
+                self.store.set_cdr_format(rec["id"], fmt)
+                rec["cdr_format"] = fmt
+            self.preview_label.set_full_pixmap(pix)
+            if self.corel_preview is not None and target.suffix.lower() == ".cdr":
+                self.corel_preview.request_preview(target)
+
+        kind_txt = "relative" if rec["path_kind"] == "library_relative" else "external"
+        fmt_txt = f"  |  {rec['cdr_format']}" if rec.get("cdr_format") else ""
+        self.meta_label.setText(
+            f"{format_size(rec['size_bytes'])}{fmt_txt}  |  path ({kind_txt}): {rec['rel_path']}"
+        )
+
+        status_idx = max(0, self.status_combo.findData(rec.get("status") or "unlabeled"))
+        self.status_combo.setCurrentIndex(status_idx)
+        self.client_edit.setText(rec.get("client_brand") or "")
+        self.product_combo.setCurrentText(rec.get("product") or "")
+        self.design_type_combo.setCurrentText(rec.get("design_type") or "")
+        self.prod_type_combo.setCurrentText(rec.get("production_type") or "")
+        self.approval_combo.setCurrentText(rec.get("approval_status") or "")
+        tags_raw = rec.get("style_tags_raw") or ""
+        self.tags_edit.setText(tags_raw)
+        self._rebuild_tag_chips(tags_raw)
+
+        self.note_edit.set_current_file_id(rec["id"])
+        note_raw = rec.get("note") or ""
+        self.note_edit.set_canonical_note(note_raw)
+        self._rebuild_ref_chips(note_raw)
+        self._load_custom_fields(rec.get("custom_fields") or {})
+
+        self.save_state_label.setObjectName("statusSaved")
+        self.save_state_label.setText("Ready (autosave on)")
+        self._set_enabled_fields(True)
+        self._loading = False
+        self._last_snapshot = self._capture_snapshot()
+        self._undo_stack.clear()
+        self.file_id_changed.emit(rec["id"])
+
+    def _capture_snapshot(self) -> dict:
+        return {
+            "status": str(self.status_combo.currentData() or "unlabeled"),
+            "client_brand": self.client_edit.text(),
+            "product": self.product_combo.currentText(),
+            "design_type": self.design_type_combo.currentText(),
+            "production_type": self.prod_type_combo.currentText(),
+            "approval_status": self.approval_combo.currentText(),
+            "style_tags_raw": self.tags_edit.text(),
+            "note": self.note_edit.get_canonical_note(),
+        }
+
+    def undo_last_change(self) -> bool:
+        """Undo the last label/note change for the active file."""
+        if not self._current_file_id:
+            return False
+        if self.note_edit.hasFocus() and self.note_edit.document().isUndoAvailable():
+            self.note_edit.undo()
+            return True
+        if not self._undo_stack:
+            return False
+        snap = self._undo_stack.pop()
+        self._loading = True
+        try:
+            self.status_combo.setCurrentIndex(max(0, self.status_combo.findData(snap["status"])))
+            self.client_edit.setText(snap["client_brand"])
+            self.product_combo.setCurrentText(snap["product"])
+            self.design_type_combo.setCurrentText(snap["design_type"])
+            self.prod_type_combo.setCurrentText(snap["production_type"])
+            self.approval_combo.setCurrentText(snap["approval_status"])
+            self.tags_edit.setText(snap["style_tags_raw"])
+            self._rebuild_tag_chips(snap["style_tags_raw"])
+            self.note_edit.set_canonical_note(snap["note"])
+            self._last_snapshot = snap
+            self._dirty = True
+        finally:
+            self._loading = False
+        self.flush_save()
+        self.status_message.emit("Undid last label change")
+        return True
+
+    def _mark_dirty(self) -> None:
+        if self._loading or not self._current_file_id:
+            return
+        self._dirty = True
+        self.save_state_label.setObjectName("statusUnsaved")
+        self.save_state_label.setText("Saving…")
+        self._autosave_timer.start()
+
+    def flush_save(self) -> None:
+        self._autosave_timer.stop()
+        if self._shot_dirty and self._current_screenshot_id:
+            self.store.update_workspace_screenshot(
+                self._current_screenshot_id,
+                title=self.shot_title_edit.text(),
+                note=self.shot_note_edit.get_canonical_note(),
+            )
+            self._shot_dirty = False
+            stamp = datetime.now().strftime("%H:%M:%S")
+            self.shot_saved_label.setText(f"Saved {stamp}")
+            self.screenshot_updated.emit(self._current_screenshot_id)
+            return
+        if not self._dirty or not self._current_file_id or not self._current_path:
+            return
+        status = str(self.status_combo.currentData() or "unlabeled")
+        canonical_note = self.note_edit.get_canonical_note()
+        prod_val = self.product_combo.currentText().strip()
+        dt_val = self.design_type_combo.currentText().strip()
+        pt_val = self.prod_type_combo.currentText().strip()
+        ap_val = self.approval_combo.currentText().strip()
+        cf_vals = self._read_custom_fields()
+        self.store.save_file_labels(
+            self._current_file_id,
+            status=status,
+            client_brand=self.client_edit.text(),
+            product=prod_val,
+            design_type=dt_val,
+            production_type=pt_val,
+            approval_status=ap_val,
+            style_tags_raw=self.tags_edit.text(),
+            note=canonical_note,
+            custom_fields=cf_vals,
+        )
+        # Remember newly typed dropdown values across sessions & Edit Label Panel
+        for fk, val, combo in (
+            ("product", prod_val, self.product_combo),
+            ("design_type", dt_val, self.design_type_combo),
+            ("production_type", pt_val, self.prod_type_combo),
+            ("approval_status", ap_val, self.approval_combo),
+        ):
+            if val and self.store.remember_field_option(fk, val):
+                if all(combo.itemText(i).strip().lower() != val.lower() for i in range(combo.count())):
+                    combo.addItem(val)
+        for fk, (ftype, cw) in self._custom_widgets.items():
+            if ftype == "dropdown" and isinstance(cw, QComboBox):
+                cval = str(cf_vals.get(fk) or "").strip()
+                if cval and self.store.remember_field_option(fk, cval):
+                    if all(cw.itemText(i).strip().lower() != cval.lower() for i in range(cw.count())):
+                        cw.addItem(cval)
+        new_snap = self._capture_snapshot()
+        if self._last_snapshot is not None and self._last_snapshot != new_snap:
+            self._undo_stack.append(self._last_snapshot)
+            if len(self._undo_stack) > 30:
+                self._undo_stack.pop(0)
+        self._last_snapshot = new_snap
+        self._dirty = False
+        self.refresh_tag_suggestions()
+        self._rebuild_ref_chips(canonical_note)
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.save_state_label.setObjectName("statusSaved")
+        self.save_state_label.setText(f"Saved {stamp}")
+        self.saved.emit(str(self._current_path), status, stamp)
+
+    def _open_corel(self) -> None:
+        if not self._current_path:
+            return
+        _ok, msg = open_in_coreldraw(self._current_path)
+        self.status_message.emit(msg)
+
+    def _open_default(self) -> None:
+        if not self._current_path:
+            return
+        _ok, msg = open_in_default_app(self._current_path)
+        self.status_message.emit(msg)

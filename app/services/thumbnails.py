@@ -1,0 +1,294 @@
+"""Disk-cached thumbnail generation and async Qt loader."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+from pathlib import Path
+
+from PIL import Image
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPen
+from PySide6.QtSvg import QSvgRenderer
+
+from app.services.cdr_format import extract_cdr_thumbnail
+from app.services.filesystem import (
+    CDR_EXTENSIONS,
+    RASTER_PREVIEW_EXTENSIONS,
+    SVG_EXTENSIONS,
+)
+from app.services.win_icons import WindowsIconService
+
+_EXT_BADGE_COLORS = {
+    ".cdr": "#1E8E5A",
+    ".pdf": "#C93B3B",
+    ".ai": "#D97706",
+    ".eps": "#B45309",
+    ".svg": "#0284C7",
+    ".psd": "#2563EB",
+    ".png": "#6366F1",
+    ".jpg": "#6366F1",
+    ".jpeg": "#6366F1",
+    ".tif": "#4F46E5",
+    ".tiff": "#4F46E5",
+    ".zip": "#64748B",
+    ".txt": "#475569",
+    ".csv": "#0F766E",
+    ".xlsx": "#15803D",
+}
+
+
+def make_badge_pixmap(ext: str, size: int = 128, subtitle: str = "") -> QPixmap:
+    """Draw a clean vector file-type icon when no embedded preview exists."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    pad = max(6, size // 14)
+    w = size - pad * 2
+    h = size - pad * 2
+    color = QColor(_EXT_BADGE_COLORS.get(ext.lower(), "#64748B"))
+
+    # Card background
+    painter.setBrush(QColor("#F8FAFC"))
+    painter.setPen(QPen(QColor("#CBD5E1"), max(1, size // 64)))
+    painter.drawRoundedRect(pad, pad, w, h, size * 0.1, size * 0.1)
+
+    # Accent header strip
+    strip_h = int(h * 0.34)
+    painter.setBrush(color)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawRoundedRect(pad, pad, w, strip_h, size * 0.08, size * 0.08)
+    painter.drawRect(pad, pad + strip_h // 2, w, strip_h // 2)
+
+    label = (ext.lstrip(".").upper() or "FILE")[:5]
+    font = QFont("Segoe UI", max(8, int(size * 0.17)))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor("#FFFFFF"))
+    painter.drawText(pad, pad, w, strip_h, Qt.AlignmentFlag.AlignCenter, label)
+
+    sub = subtitle or ("CorelDRAW" if ext.lower() == ".cdr" else "No preview")
+    sub_font = QFont("Segoe UI", max(7, int(size * 0.095)))
+    painter.setFont(sub_font)
+    painter.setPen(QColor("#475569"))
+    painter.drawText(
+        pad + 4,
+        pad + strip_h + 4,
+        w - 8,
+        h - strip_h - 8,
+        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+        sub,
+    )
+    painter.end()
+    return pix
+
+
+def _cache_key(path: Path, size: int) -> str:
+    try:
+        st = path.stat()
+        raw = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{size}"
+    except OSError:
+        raw = f"{path}|{size}"
+    return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:24]
+
+
+def _render_svg_bytes(path: Path, size: int) -> bytes | None:
+    try:
+        renderer = QSvgRenderer(str(path))
+        if not renderer.isValid():
+            return None
+        pix = QPixmap(size, size)
+        pix.fill(QColor("#FFFFFF"))
+        painter = QPainter(pix)
+        view = renderer.defaultSize()
+        if view.width() > 0 and view.height() > 0:
+            scale = min(size / view.width(), size / view.height())
+            tw = view.width() * scale
+            th = view.height() * scale
+            from PySide6.QtCore import QRectF
+
+            renderer.render(painter, QRectF((size - tw) / 2, (size - th) / 2, tw, th))
+        else:
+            renderer.render(painter)
+        painter.end()
+        from PySide6.QtCore import QBuffer, QIODevice
+
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        pix.save(buf, "PNG")
+        return bytes(buf.data())
+    except Exception:
+        return None
+
+
+def _render_raster_bytes(path: Path, size: int) -> bytes | None:
+    try:
+        with Image.open(path) as img:
+            img.load()
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGBA" if "A" in img.mode else "RGB")
+            img.thumbnail((size, size), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:
+        return None
+
+
+def load_or_generate_thumbnail(
+    path: Path, cache_dir: Path, size: int = 256
+) -> tuple[str | None, bytes | None]:
+    """Return (cdr_format_or_None, png_bytes_or_None) using disk cache.
+
+    Reads original file strictly read-only.
+    """
+    ext = path.suffix.lower()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = _cache_key(path, size)
+    cached_png = cache_dir / f"{key}.png"
+
+    if ext in CDR_EXTENSIONS:
+        if cached_png.is_file():
+            try:
+                return None, cached_png.read_bytes()
+            except OSError:
+                pass
+        fmt, png = extract_cdr_thumbnail(path, max_size=size)
+        if png:
+            try:
+                cached_png.write_bytes(png)
+            except OSError:
+                pass
+        return fmt, png
+
+    if ext in RASTER_PREVIEW_EXTENSIONS:
+        if cached_png.is_file():
+            try:
+                return None, cached_png.read_bytes()
+            except OSError:
+                pass
+        png = _render_raster_bytes(path, size)
+        if png:
+            try:
+                cached_png.write_bytes(png)
+            except OSError:
+                pass
+        return None, png
+
+    if ext in SVG_EXTENSIONS:
+        if cached_png.is_file():
+            try:
+                return None, cached_png.read_bytes()
+            except OSError:
+                pass
+        png = _render_svg_bytes(path, size)
+        if png:
+            try:
+                cached_png.write_bytes(png)
+            except OSError:
+                pass
+        return None, png
+
+    return None, None
+
+
+class _ThumbnailSignals(QObject):
+    ready = Signal(str, str, bytes)  # (abs_path, cdr_format_or_empty, png_bytes)
+
+
+class _ThumbnailTask(QRunnable):
+    def __init__(self, path: Path, cache_dir: Path, size: int, signals: _ThumbnailSignals):
+        super().__init__()
+        self.path = path
+        self.cache_dir = cache_dir
+        self.size = size
+        self.signals = signals
+
+    def run(self) -> None:
+        fmt, png = load_or_generate_thumbnail(self.path, self.cache_dir, size=self.size)
+        if png or fmt:
+            self.signals.ready.emit(str(self.path), fmt or "", png or b"")
+
+
+class ThumbnailService(QObject):
+    """Async thread-pooled thumbnail loader with in-memory QIcon cache."""
+
+    thumbnail_ready = Signal(str, str, QIcon)  # (abs_path, cdr_format, icon)
+
+    def __init__(self, cache_dir: Path, parent: QObject | None = None):
+        super().__init__(parent)
+        self.cache_dir = cache_dir
+        self.win_icons = WindowsIconService(parent=self)
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(4)
+        self._mem_cache: dict[str, QIcon] = {}
+        self._pending: set[str] = set()
+        self._signals = _ThumbnailSignals(self)
+        self._signals.ready.connect(self._on_ready)
+
+    def icon_for(self, path: Path, size: int = 128) -> QIcon:
+        key = str(path)
+        if key in self._mem_cache:
+            return self._mem_cache[key]
+        ext = path.suffix.lower()
+        if key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+            if path.is_file():
+                self._pending.add(key)
+                task = _ThumbnailTask(path, self.cache_dir, max(128, size), self._signals)
+                self._pool.start(task)
+        return self.win_icons.file_type_icon(ext, size=size)
+
+    def cached_or_win_icon_pixmap(self, path: Path, max_size: QSize) -> QPixmap:
+        """Non-blocking pixmap for cards: cached real preview, else instant Windows icon.
+
+        Queues background extraction if the file supports previews and isn't cached yet.
+        """
+        key = str(path)
+        if key in self._mem_cache:
+            pix = self._mem_cache[key].pixmap(max_size)
+            if not pix.isNull():
+                return pix
+        ext = path.suffix.lower()
+        if key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+            self._pending.add(key)
+            target = max(128, min(256, max(max_size.width(), max_size.height())))
+            task = _ThumbnailTask(path, self.cache_dir, target, self._signals)
+            self._pool.start(task)
+        return self.win_icons.file_type_pixmap(ext, size=max(max_size.width(), max_size.height()))
+
+    def _on_ready(self, path_str: str, cdr_format: str, png_bytes: bytes) -> None:
+        self._pending.discard(path_str)
+        if png_bytes:
+            pix = QPixmap()
+            if pix.loadFromData(png_bytes, "PNG"):
+                icon = QIcon(pix)
+                self._mem_cache[path_str] = icon
+                self.thumbnail_ready.emit(path_str, cdr_format, icon)
+                return
+        if cdr_format:
+            # No embedded preview: keep the sharp native Windows icon (e.g. CorelDRAW's icon)
+            icon = self.win_icons.file_type_icon(Path(path_str).suffix.lower(), size=128)
+            self._mem_cache[path_str] = icon
+            self.thumbnail_ready.emit(path_str, cdr_format, icon)
+
+    def clear_pending(self) -> None:
+        self._pool.clear()
+        self._pending.clear()
+
+    def load_preview_pixmap(self, path: Path, max_size: QSize) -> tuple[str | None, QPixmap]:
+        """Synchronously load a crisp preview pixmap for the inspector box."""
+        ext = path.suffix.lower()
+        target = max(256, min(900, max(max_size.width(), max_size.height())))
+        fmt, png = load_or_generate_thumbnail(path, self.cache_dir, size=target)
+        if png:
+            pix = QPixmap()
+            if pix.loadFromData(png, "PNG"):
+                return fmt, pix.scaled(
+                    max_size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+        icon_size = min(256, max(48, min(max_size.width(), max_size.height())))
+        return fmt, self.win_icons.file_type_pixmap(ext, size=icon_size)
