@@ -154,7 +154,7 @@ See [LABELS_SCHEMA.md](LABELS_SCHEMA.md) for the draft `labels.jsonl` export con
 ## Screen Layout
 
 - **Top toolbar:** Back / Forward / Up, clickable/editable path breadcrumbs, search, status/type filter, List/Grid toggle, Open in CorelDRAW, Open in Default App, Settings/Backups, Element Types.
-- **Left pane:** Drive & folder tree + (Phase 2) Saved Groups.
+- **Left pane (updated 2026-12-28):** Shows Desktop, Downloads, user folders, live Windows pinned Quick Access folders, **This PC** (drives/devices only), **Network**, and **Linux** (if WSL is installed). **Home** and **Gallery** are removed from the Explorer panel (replaces the earlier request to match File Explorer for those two items); the top-bar **Home** button (`Alt+Home`) stays to return to the main layout. Any saved `last_folder` or history entry pointing to Home/Gallery falls back cleanly to a valid folder.
 - **Center pane:** File Explorer (List & Thumbnail Grid views); later phases add Preview/Object Hit-Test and Annotation Canvas tabs.
 - **Right inspector:** Autosaving file status, structured fields (`client_brand`, `product`, `design_type`, `production_type`, `approval_status`, `style_tags`), free note, and quick actions; later phases add Links and Pages/Objects tabs.
 - **Status bar:** Item count, selection count, autosave timestamp, backup status, `Offline` badge.

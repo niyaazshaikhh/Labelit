@@ -368,9 +368,7 @@ class MainWindow(QMainWindow):
         if config.window_maximized:
             self.setWindowState(Qt.WindowState.WindowMaximized)
 
-        start_folder = config.last_folder or config.library_root
-        if not Path(start_folder).is_dir():
-            start_folder = str(Path.home())
+        start_folder = self._resolve_valid_folder(config.last_folder or config.library_root)
 
         # Core panes
         self.explorer = ExplorerPane(
@@ -1838,16 +1836,36 @@ class MainWindow(QMainWindow):
         self._nav_index = len(self._nav_history) - 1
         self.inspector.set_back_enabled(self._nav_index > 0)
 
+    def _resolve_valid_folder(self, raw: str) -> str:
+        """Resolve a saved or historical folder path, replacing removed Home/Gallery refs cleanly."""
+        text = str(raw or "").strip()
+        low = text.lower()
+        is_virtual = low in ("home", "gallery") or low.startswith(("shell:::", "virtual:"))
+        if text and not is_virtual and Path(text).is_dir():
+            return text
+        if self.config.library_root and Path(self.config.library_root).is_dir():
+            return self.config.library_root
+        return str(Path.home())
+
     def _apply_history_entry(self, entry: dict) -> None:
         self._in_history_nav = True
         try:
             self.inspector.flush_save()
             self.return_to_files()
             kind = entry.get("kind")
-            if kind == "folder":
-                target = Path(entry.get("path", ""))
-                if target.is_dir():
-                    self.explorer.navigate_to(target, push_history=False)
+            if kind in ("home", "gallery"):
+                self.explorer.navigate_to(self._resolve_valid_folder(""), push_history=False)
+            elif kind == "folder":
+                raw_path = str(entry.get("path", "") or "")
+                low = raw_path.strip().lower()
+                if low in ("home", "gallery") or low.startswith(("shell:::", "virtual:")):
+                    self.explorer.navigate_to(self._resolve_valid_folder(raw_path), push_history=False)
+                else:
+                    target = Path(raw_path)
+                    if target.is_dir():
+                        self.explorer.navigate_to(target, push_history=False)
+                    else:
+                        self.explorer.navigate_to(self._resolve_valid_folder(""), push_history=False)
             elif kind == "file":
                 fid = entry.get("file_id", "")
                 rec = self.store.get_file_record(fid) if fid else None

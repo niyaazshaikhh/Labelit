@@ -1,12 +1,12 @@
 """Windows 11 File Explorer-style left navigation pane.
 
-Sections (matching Windows Explorer):
-1. Home          (real Windows icon; opens library root offline)
-2. Gallery       (real Windows icon; opens Pictures folder offline)
-3. Quick Access  (live pinned folders read from Windows Shell, kept up to date)
-4. This PC       (local/mapped drives and devices only, lazy expandable)
-5. Network       (mapped SMB shares/drives)
-6. Linux         (shown only if WSL distros are installed, lazy expandable)
+Sections:
+1. Quick Access  (Desktop, Downloads, user folders, live pinned folders read from Windows Shell)
+2. This PC       (local/mapped drives and devices only, lazy expandable)
+3. Network       (mapped SMB shares/drives)
+4. Linux         (shown only if WSL distros are installed, lazy expandable)
+
+(Home and Gallery are intentionally omitted from the Explorer pane; the top-bar Home icon returns to the main layout.)
 
 Right-click any folder to Pin / Unpin to Windows Quick Access or open in File Explorer.
 """
@@ -29,8 +29,6 @@ from PySide6.QtWidgets import (
 from app.services.filesystem import open_in_default_app
 from app.services.win_icons import WindowsIconService, is_hidden_or_system
 from app.services.win_nav import (
-    CLSID_GALLERY,
-    CLSID_HOME,
     CLSID_LINUX,
     CLSID_NETWORK,
     CLSID_THIS_PC,
@@ -118,8 +116,6 @@ class ExplorerNavPane(QWidget):
         self._items_by_path: dict[str, list[QTreeWidgetItem]] = {}
 
         # Load native virtual icons once (fast registry + ExtractIconExW)
-        self._ic_home = get_virtual_shell_icon(CLSID_HOME, 20)
-        self._ic_gallery = get_virtual_shell_icon(CLSID_GALLERY, 20)
         self._ic_this_pc = get_virtual_shell_icon(CLSID_THIS_PC, 20)
         self._ic_network = get_virtual_shell_icon(CLSID_NETWORK, 20)
         self._ic_linux = get_virtual_shell_icon(CLSID_LINUX, 20)
@@ -259,22 +255,7 @@ class ExplorerNavPane(QWidget):
         self.tree.clear()
         self._items_by_path.clear()
 
-        # 1. Home
-        home_item = QTreeWidgetItem(self.tree, ["Home"])
-        home_item.setData(0, _ROLE_KIND, "home")
-        home_item.setData(0, _ROLE_PATH, self.library_root)
-        home_item.setToolTip(0, f"Home — opens library root ({self.library_root})")
-        home_item.setIcon(0, self._ic_home if not self._ic_home.isNull() else self._ic_folder)
-
-        # 2. Gallery
-        pics = str(Path.home() / "Pictures")
-        gal_item = QTreeWidgetItem(self.tree, ["Gallery"])
-        gal_item.setData(0, _ROLE_KIND, "gallery")
-        gal_item.setData(0, _ROLE_PATH, pics)
-        gal_item.setToolTip(0, f"Gallery — opens Pictures ({pics})")
-        gal_item.setIcon(0, self._ic_gallery if not self._ic_gallery.isNull() else self._ic_folder)
-
-        # 3. Quick Access folders (pinned + frequent from Windows Explorer, no duplicates)
+        # 1. Quick Access folders (pinned + frequent from Windows Explorer, no duplicates)
         qa_seen: set[str] = set()
         for p in self._pinned:
             label = p["name"]
@@ -411,16 +392,6 @@ class ExplorerNavPane(QWidget):
             return
         path_str = str(item.data(0, _ROLE_PATH) or "")
         if not path_str:
-            return
-        if kind == "home":
-            target = self.library_root if Path(self.library_root).is_dir() else str(Path.home())
-            self.folder_selected.emit(target)
-            return
-        if kind == "gallery":
-            if Path(path_str).is_dir():
-                self.folder_selected.emit(path_str)
-            else:
-                self.status_message.emit("Pictures folder was not found.")
             return
         if Path(path_str).is_dir():
             self.folder_selected.emit(path_str)

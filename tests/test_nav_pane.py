@@ -1,4 +1,4 @@
-"""Tests for Windows Explorer-style navigation pane (Home, Gallery, Quick Access, This PC, Network, Linux)."""
+"""Tests for Windows Explorer-style navigation pane (Quick Access, This PC, Network, Linux — no Home/Gallery)."""
 
 from __future__ import annotations
 
@@ -56,11 +56,11 @@ def test_nav_pane_structure_order_and_wsl_visibility(tmp_path: Path) -> None:
         ["Ubuntu"],
     )
     labels = [nav.tree.topLevelItem(i).text(0) for i in range(nav.tree.topLevelItemCount())]
-    assert labels[0] == "Home"
-    assert labels[1] == "Gallery"
-    assert labels[2] == "Synth Pin A"
-    assert labels[3] == "Synth Pin B"
-    assert labels[4] == "Labelit"
+    assert "Home" not in labels
+    assert "Gallery" not in labels
+    assert labels[0] == "Synth Pin A"
+    assert labels[1] == "Synth Pin B"
+    assert labels[2] == "Labelit"
     assert "Synth Pin A Dup" not in labels  # never list any folder twice
     assert "This PC" in labels
     assert "Network" in labels
@@ -126,3 +126,48 @@ def test_main_window_hosts_nav_pane_and_navigates(tmp_path: Path) -> None:
     assert win.nav_pane.tree.topLevelItemCount() >= 4
     win.close()
     app.processEvents()
+
+
+def test_home_and_gallery_last_folder_and_history_fall_back_safely(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    lib = tmp_path / "LIB"
+    lib.mkdir()
+    data_paths = ensure_data_layout(tmp_path / "appdata")
+    for legacy_val in (
+        "Home",
+        "Gallery",
+        CLSID_HOME,
+        CLSID_GALLERY,
+    ):
+        cfg = AppConfig(
+            library_root=str(lib),
+            auto_backup_on_close=False,
+            last_folder=legacy_val,
+            first_run_guide_shown=True,
+        )
+        store = DataStore(data_paths["db_path"], lib)
+        win = MainWindow(cfg, data_paths, store)
+        try:
+            assert Path(win.explorer.current_folder) == lib.resolve()
+            labels = [
+                win.nav_pane.tree.topLevelItem(i).text(0)
+                for i in range(win.nav_pane.tree.topLevelItemCount())
+            ]
+            assert "Home" not in labels
+            assert "Gallery" not in labels
+            # History entries referencing Home / Gallery fall back cleanly without error
+            win._apply_history_entry({"kind": "home", "path": CLSID_HOME})
+            assert Path(win.explorer.current_folder) == lib.resolve()
+            win._apply_history_entry({"kind": "gallery", "path": CLSID_GALLERY})
+            assert Path(win.explorer.current_folder) == lib.resolve()
+            win._apply_history_entry({"kind": "folder", "path": "Gallery"})
+            assert Path(win.explorer.current_folder) == lib.resolve()
+            # Top-bar Home layout button still restores all panels
+            win._toggle_folders_panel(False)
+            win.home_layout_action.trigger()
+            app.processEvents()
+            assert not win.left_panel.isHidden()
+        finally:
+            win.close()
+            app.processEvents()
+            store.close()
