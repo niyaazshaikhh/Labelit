@@ -17,12 +17,7 @@ from app.ui.explorer_pane import ExplorerPane, _norm_key
 
 
 def _crumb_labels(pane: ExplorerPane) -> list[str]:
-    labels: list[str] = []
-    for i in range(pane.crumb_buttons_layout.count()):
-        w = pane.crumb_buttons_layout.itemAt(i).widget()
-        if isinstance(w, QPushButton):
-            labels.append(w.text())
-    return labels
+    return [lbl for lbl, _target in pane._crumb_parts]
 
 
 def _visible_names(pane: ExplorerPane) -> list[str]:
