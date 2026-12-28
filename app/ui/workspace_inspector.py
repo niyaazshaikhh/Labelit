@@ -79,6 +79,7 @@ class WorkspaceInspectorPane(QWidget):
     save_prompt_requested = Signal()
     export_requested = Signal(str)  # "references" | "resources"
     reference_clicked = Signal(str)  # item_id (file or screenshot)
+    tag_suggestion_delete_requested = Signal(str)
     status_message = Signal(str)
 
     def __init__(
@@ -232,6 +233,7 @@ class WorkspaceInspectorPane(QWidget):
         )
         self.tags_edit = TagChipsEditor("e.g. minimal, foil")
         self.tags_edit.tags_changed.connect(self._mark_dirty)
+        self.tags_edit.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
 
         for hdr_w, w in (
             (self.hdr_product, self.product_combo),
@@ -420,6 +422,7 @@ class WorkspaceInspectorPane(QWidget):
                 cw = TagChipsEditor(ph or "e.g. tag 1, tag 2")
                 cw.set_suggestions(self.store.list_all_tags())
                 cw.tags_changed.connect(self._mark_dirty)
+                cw.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
             elif ftype == "checkbox":
                 cw = QCheckBox(fdef["label"])
                 hdr_w.setVisible(False)
@@ -550,6 +553,8 @@ class WorkspaceInspectorPane(QWidget):
         self._autosave.stop()
         if not self._dirty or not self._workspace_id:
             return
+        if not self.tags_edit.input_edit.hasFocus():
+            self.tags_edit.flush_pending()
         prod_val = self.product_combo.currentText().strip()
         dt_val = self.design_type_combo.currentText().strip()
         pt_val = self.prod_type_combo.currentText().strip()

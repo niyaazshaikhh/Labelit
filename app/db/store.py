@@ -104,6 +104,7 @@ class DataStore:
         self._ensure_workspace_screenshots_table()
         self._ensure_image_marks_tables()
         self._ensure_label_schema_tables()
+        self._ensure_exports_tables()
         # FTS5 full-text index (gracefully skipped if SQLite lacks FTS5)
         self._fts_enabled = False
         need_fts_rebuild = False
@@ -601,6 +602,54 @@ class DataStore:
                     counts[k] = (t, 1)
         ordered = sorted(counts.values(), key=lambda pair: (-pair[1], pair[0].lower()))
         return [name for name, _cnt in ordered]
+
+    def delete_tag_suggestion(self, tag_name: str) -> dict[str, int]:
+        """Delete a tag from suggestions and strip it from saved file/workspace Style Tags."""
+        target = " ".join((tag_name or "").split()).strip()
+        if not target:
+            return {"tags_removed": 0, "files_updated": 0, "workspaces_updated": 0}
+        low = target.lower()
+        now = utc_now_iso()
+
+        cur = self.conn.execute("DELETE FROM tags WHERE name = ? COLLATE NOCASE", (target,))
+        tags_removed = int(cur.rowcount or 0)
+
+        files_updated = 0
+        f_rows = self.conn.execute(
+            "SELECT file_id, style_tags_raw FROM file_labels WHERE TRIM(COALESCE(style_tags_raw, '')) != ''"
+        ).fetchall()
+        for r in f_rows:
+            cur_tags = self.parse_tags(str(r["style_tags_raw"] or ""))
+            new_tags = [t for t in cur_tags if t.lower() != low]
+            if len(new_tags) != len(cur_tags):
+                self.conn.execute(
+                    "UPDATE file_labels SET style_tags_raw = ?, updated_at = ? WHERE file_id = ?",
+                    (", ".join(new_tags), now, r["file_id"]),
+                )
+                self._sync_file_tags_internal(r["file_id"], ", ".join(new_tags))
+                self._update_fts_for_file(r["file_id"])
+                files_updated += 1
+
+        ws_updated = 0
+        w_rows = self.conn.execute(
+            "SELECT id, style_tags_raw FROM workspaces WHERE TRIM(COALESCE(style_tags_raw, '')) != ''"
+        ).fetchall()
+        for r in w_rows:
+            cur_tags = self.parse_tags(str(r["style_tags_raw"] or ""))
+            new_tags = [t for t in cur_tags if t.lower() != low]
+            if len(new_tags) != len(cur_tags):
+                self.conn.execute(
+                    "UPDATE workspaces SET style_tags_raw = ?, updated_at = ? WHERE id = ?",
+                    (", ".join(new_tags), now, r["id"]),
+                )
+                ws_updated += 1
+
+        self.conn.commit()
+        return {
+            "tags_removed": tags_removed,
+            "files_updated": files_updated,
+            "workspaces_updated": ws_updated,
+        }
 
     def apply_labels_to_many(
         self,
@@ -1464,6 +1513,119 @@ class DataStore:
             "item_id": sid,
             "record": rec,
         }
+
+    def _ensure_exports_tables(self) -> None:
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS exports ("
+            "id TEXT PRIMARY KEY, "
+            "bundle_dir TEXT NOT NULL, "
+            "mode TEXT NOT NULL DEFAULT 'references', "
+            "created_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS export_items ("
+            "export_id TEXT NOT NULL REFERENCES exports(id) ON DELETE CASCADE, "
+            "item_type TEXT NOT NULL CHECK (item_type IN ('file', 'screenshot')), "
+            "item_id TEXT NOT NULL, "
+            "PRIMARY KEY (export_id, item_type, item_id))"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_export_items_lookup ON export_items(item_type, item_id)"
+        )
+
+    def record_export(
+        self,
+        bundle_dir: str | Path,
+        mode: str,
+        file_ids: list[str],
+        screenshot_ids: list[str],
+    ) -> str:
+        """Record a verified export folder and the exact items inside it."""
+        export_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        clean_mode = "resources" if mode == "resources" else "references"
+        self.conn.execute(
+            "INSERT INTO exports(id, bundle_dir, mode, created_at) VALUES (?, ?, ?, ?)",
+            (export_id, str(bundle_dir), clean_mode, now),
+        )
+        for fid in dict.fromkeys(f for f in file_ids if f):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO export_items(export_id, item_type, item_id) VALUES (?, 'file', ?)",
+                (export_id, fid),
+            )
+        for sid in dict.fromkeys(s for s in screenshot_ids if s):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO export_items(export_id, item_type, item_id) VALUES (?, 'screenshot', ?)",
+                (export_id, sid),
+            )
+        self.conn.commit()
+        return export_id
+
+    def list_exports(self) -> list[dict[str, Any]]:
+        """Return all recorded exports for background existence verification."""
+        rows = self.conn.execute(
+            "SELECT id, bundle_dir, mode, created_at FROM exports ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def reconcile_missing_exports(self, missing_export_ids: list[str]) -> dict[str, list[str]]:
+        """Downgrade Done status for items whose last reachable export folder was deleted.
+
+        Notes, labels, tags, and marks are preserved. Legacy Done items with no export_items
+        record are intentionally left untouched.
+        """
+        ids = [eid for eid in dict.fromkeys(missing_export_ids) if eid]
+        if not ids:
+            return {"files": [], "screenshots": []}
+
+        placeholders = ",".join("?" for _ in ids)
+        affected_rows = self.conn.execute(
+            f"SELECT DISTINCT item_type, item_id FROM export_items WHERE export_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        self.conn.execute(f"DELETE FROM exports WHERE id IN ({placeholders})", ids)
+
+        now = utc_now_iso()
+        changed_files: list[str] = []
+        changed_shots: list[str] = []
+
+        for r in affected_rows:
+            item_type = str(r["item_type"])
+            item_id = str(r["item_id"])
+            still_exported = self.conn.execute(
+                "SELECT 1 FROM export_items WHERE item_type = ? AND item_id = ? LIMIT 1",
+                (item_type, item_id),
+            ).fetchone()
+            if still_exported is not None:
+                continue
+
+            in_workspace = (
+                self.conn.execute(
+                    "SELECT 1 FROM workspace_items WHERE item_type = ? AND item_id = ? LIMIT 1",
+                    (item_type, item_id),
+                ).fetchone()
+                is not None
+            )
+            new_status = "in_progress" if in_workspace else "unlabeled"
+
+            if item_type == "file":
+                cur = self.conn.execute(
+                    "UPDATE files SET status = ?, updated_at = ? WHERE id = ? AND status = 'done'",
+                    (new_status, now, item_id),
+                )
+                if cur.rowcount:
+                    self._update_fts_for_file(item_id)
+                    changed_files.append(item_id)
+            elif item_type == "screenshot":
+                cur = self.conn.execute(
+                    "UPDATE workspace_screenshots SET status = ?, updated_at = ? WHERE id = ? AND status = 'done'",
+                    (new_status, now, item_id),
+                )
+                if cur.rowcount:
+                    changed_shots.append(item_id)
+
+        self.conn.commit()
+        return {"files": changed_files, "screenshots": changed_shots}
 
     def mark_exported_items_done(
         self, file_ids: list[str], screenshot_ids: list[str]

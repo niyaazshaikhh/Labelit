@@ -124,6 +124,23 @@ CREATE TABLE IF NOT EXISTS note_mentions (
 
 CREATE INDEX IF NOT EXISTS idx_note_mentions_target ON note_mentions(target_file_id);
 
+-- Verified export bundles and the items inside them (drives Done status lifecycle)
+CREATE TABLE IF NOT EXISTS exports (
+    id TEXT PRIMARY KEY,
+    bundle_dir TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'references',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS export_items (
+    export_id TEXT NOT NULL REFERENCES exports(id) ON DELETE CASCADE,
+    item_type TEXT NOT NULL CHECK (item_type IN ('file', 'screenshot')),
+    item_id TEXT NOT NULL,
+    PRIMARY KEY (export_id, item_type, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_export_items_lookup ON export_items(item_type, item_id);
+
 -- Persistent Workspaces (saved and temporary) and their items (paths only + screenshots)
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,

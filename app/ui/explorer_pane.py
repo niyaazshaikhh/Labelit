@@ -50,6 +50,11 @@ _STATUS_COLOR = {
     "in_progress": "#CCA700",
     "done": "#73C991",
 }
+_STATUS_NAME_COLOR = {
+    "unlabeled": "#CCCCCC",
+    "in_progress": "#CCA700",
+    "done": "#73C991",
+}
 _STATUS_BG = {
     "unlabeled": "#00000000",
     "in_progress": "#2A2414",
@@ -293,6 +298,7 @@ class ExplorerPane(QWidget):
     link_files_requested = Signal(list)  # list[Path]
     back_requested = Signal()
     forward_requested = Signal()
+    refresh_requested = Signal()
     status_message = Signal(str)
 
     def __init__(
@@ -957,7 +963,11 @@ class ExplorerPane(QWidget):
             new_st = statuses.get(p_str, "unlabeled")
             e["status"] = new_st
             if p_str in self._row_by_path:
-                st_item = self.table.item(self._row_by_path[p_str], 4)
+                row_idx = self._row_by_path[p_str]
+                name_item = self.table.item(row_idx, 0)
+                if name_item is not None:
+                    name_item.setForeground(QBrush(QColor(_STATUS_NAME_COLOR.get(new_st, "#CCCCCC"))))
+                st_item = self.table.item(row_idx, 4)
                 if st_item is not None:
                     st_item.setIcon(status_shape_icon(new_st, size=14))
                     st_item.setToolTip(status_tooltip(new_st))
@@ -972,6 +982,7 @@ class ExplorerPane(QWidget):
     def refresh(self) -> None:
         if not self._current_folder:
             return
+        self.refresh_requested.emit()
         self.thumbnails.clear_pending()
         folder = Path(self._current_folder)
         raw_entries: list[dict] = []
@@ -1101,6 +1112,8 @@ class ExplorerPane(QWidget):
                     name_item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=20))
                 else:
                     name_item.setIcon(self.thumbnails.win_icons.file_type_icon(e["ext"], size=20))
+                    st_key = e["status"] or "unlabeled"
+                    name_item.setForeground(QBrush(QColor(_STATUS_NAME_COLOR.get(st_key, "#CCCCCC"))))
                 self.table.setItem(row_idx, 0, name_item)
 
                 type_text = "Folder" if e["is_dir"] else (e["ext"].lstrip(".").upper() or "FILE")
@@ -1239,9 +1252,13 @@ class ExplorerPane(QWidget):
                 e["status"] = status
                 break
         if file_path in self._row_by_path:
-            item = self.table.item(self._row_by_path[file_path], 4)
+            row_idx = self._row_by_path[file_path]
+            st_key = status or "unlabeled"
+            name_item = self.table.item(row_idx, 0)
+            if name_item is not None:
+                name_item.setForeground(QBrush(QColor(_STATUS_NAME_COLOR.get(st_key, "#CCCCCC"))))
+            item = self.table.item(row_idx, 4)
             if item is not None:
-                st_key = status or "unlabeled"
                 item.setText("")
                 item.setIcon(status_shape_icon(st_key, size=14))
                 item.setToolTip(status_tooltip(st_key))

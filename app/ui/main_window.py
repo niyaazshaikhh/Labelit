@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QCursor,
@@ -407,6 +408,49 @@ class _ZoomEventFilter(QObject):
         return False
 
 
+def _bundle_location_reachable(bundle_dir: str) -> bool:
+    """Return True only when the export's drive or UNC share root is currently reachable."""
+    raw = (bundle_dir or "").strip()
+    if not raw:
+        return False
+    try:
+        drive, _tail = os.path.splitdrive(raw)
+        if raw.startswith("\\\\"):
+            root = drive if drive else raw
+            return bool(root) and os.path.exists(root)
+        if drive:
+            return os.path.exists(drive + os.sep)
+        anchor = Path(raw).anchor
+        return os.path.exists(anchor) if anchor else True
+    except OSError:
+        return False
+
+
+class _ExportCheckSignals(QObject):
+    finished = Signal(list)  # list[str] confirmed-missing export IDs
+
+
+class _ExportCheckTask(QRunnable):
+    """Verify recorded export folders off the UI thread; never resets unreachable locations."""
+
+    def __init__(self, exports: list[tuple[str, str]]):
+        super().__init__()
+        self._exports = exports
+        self.signals = _ExportCheckSignals()
+
+    def run(self) -> None:
+        missing_ids: list[str] = []
+        for export_id, bundle_dir in self._exports:
+            if not _bundle_location_reachable(bundle_dir):
+                continue
+            try:
+                if not os.path.isdir(bundle_dir):
+                    missing_ids.append(export_id)
+            except OSError:
+                continue
+        self.signals.finished.emit(missing_ids)
+
+
 class MainWindow(QMainWindow):
     """Clean 3-column VS Code Dark Modern window with no top toolbar."""
 
@@ -601,10 +645,15 @@ class MainWindow(QMainWindow):
 
         # RIGHT COLUMN: Workspace-owned panel (title, @-note, labels, Export buttons)
         self.workspace_inspector = WorkspaceInspectorPane(self.store, self.thumbnails)
+        self._closing = False
+        self._export_check_in_flight = False
+        self._active_export_task: _ExportCheckTask | None = None
+        self._last_export_check_ts = 0.0
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
         self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
+        self.workspace_inspector.tag_suggestion_delete_requested.connect(self._on_delete_tag_suggestion)
         self.workspace_inspector.status_message.connect(self._show_temp_message)
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
 
@@ -772,6 +821,7 @@ class MainWindow(QMainWindow):
         self.explorer.link_files_requested.connect(self._link_selected_files_dialog)
         self.explorer.back_requested.connect(self.nav_back)
         self.explorer.forward_requested.connect(self.nav_forward)
+        self.explorer.refresh_requested.connect(lambda: self._check_exports_in_background(force=True))
         self.explorer.status_message.connect(self._show_temp_message)
 
         self.workspace.item_selected.connect(self._on_workspace_item_selected)
@@ -805,6 +855,7 @@ class MainWindow(QMainWindow):
         self.inspector.save_prompt_requested.connect(self._save_prompt_bundle)
         self.inspector.screenshot_updated.connect(lambda _sid: self.workspace.refresh())
         self.inspector.preview_height_changed.connect(self._on_preview_height_changed)
+        self.inspector.tag_suggestion_delete_requested.connect(self._on_delete_tag_suggestion)
 
         self.links_pane.open_file_requested.connect(self._jump_to_reference)
         self.links_pane.open_group_requested.connect(self._open_group_board)
@@ -833,6 +884,7 @@ class MainWindow(QMainWindow):
             config.first_run_guide_shown = True
             config.save(data_paths["root"])
             QTimer.singleShot(250, self._show_quick_guide)
+        QTimer.singleShot(800, lambda: self._check_exports_in_background(force=True))
 
     def _build_menu_bar(self) -> None:
         """Native QMainWindow menu bar with Home icon as its first action (never uses setMenuWidget)."""
@@ -1539,7 +1591,82 @@ class MainWindow(QMainWindow):
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             if hasattr(self, "nav_pane"):
                 self.nav_pane.refresh_windows_lists()
+            if hasattr(self, "store") and not getattr(self, "_closing", False):
+                self._check_exports_in_background(force=False)
         super().changeEvent(event)
+
+    def _check_exports_in_background(self, *, force: bool = False) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "_export_check_in_flight", False):
+            return
+        now = time.monotonic()
+        if not force and (now - getattr(self, "_last_export_check_ts", 0.0)) < 3.0:
+            return
+        try:
+            rows = self.store.list_exports()
+        except Exception:
+            return
+        if not rows:
+            self._last_export_check_ts = now
+            return
+        pairs = [(str(r["id"]), str(r["bundle_dir"])) for r in rows]
+        self._export_check_in_flight = True
+        self._last_export_check_ts = now
+        task = _ExportCheckTask(pairs)
+        self._active_export_task = task
+        task.signals.finished.connect(self._on_exports_checked)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_exports_checked(self, missing_ids: list[str]) -> None:
+        self._export_check_in_flight = False
+        self._active_export_task = None
+        if getattr(self, "_closing", False) or not missing_ids:
+            return
+        try:
+            changed = self.store.reconcile_missing_exports(missing_ids)
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("Export reconciliation failed: %s", exc)
+            return
+        total = len(changed.get("files") or []) + len(changed.get("screenshots") or [])
+        if total > 0:
+            self.workspace.refresh()
+            self.explorer.update_file_statuses()
+            self._show_temp_message(
+                f"Removed Done status from {total} item(s) whose export folder was deleted.",
+                6000,
+            )
+
+    def _on_delete_tag_suggestion(self, tag: str) -> None:
+        cleaned = " ".join((tag or "").split()).strip()
+        if not cleaned:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Tag Suggestion",
+            f"Delete '{cleaned}' from Style Tags suggestions?\n\n"
+            "This also removes it from any saved file or workspace Style Tags where it appears.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        res = self.store.delete_tag_suggestion(cleaned)
+        self.workspace_inspector.refresh_tag_suggestions()
+        self.inspector.refresh_tag_suggestions()
+        if self.workspace_inspector._workspace_id:
+            ws = self.store.get_workspace(self.workspace_inspector._workspace_id)
+            if ws is not None:
+                self.workspace_inspector.tags_edit.setText(ws.get("style_tags_raw") or "")
+        if self.inspector._current_file_id:
+            frec = self.store.get_file_record(self.inspector._current_file_id)
+            if frec is not None:
+                self.inspector.tags_edit.setText(frec.get("style_tags_raw") or "")
+        self._show_temp_message(
+            f"Deleted tag suggestion '{cleaned}' "
+            f"({res['files_updated']} file(s), {res['workspaces_updated']} workspace(s) updated).",
+            5000,
+        )
 
     def _toggle_show_hidden_items(self, checked: bool) -> None:
         self.config.show_hidden_items = bool(checked)
@@ -2316,6 +2443,7 @@ class MainWindow(QMainWindow):
             ]
             if ok_file_ids or ok_shot_ids:
                 self.store.mark_exported_items_done(ok_file_ids, ok_shot_ids)
+                self.store.record_export(str(res.bundle_dir), res.mode, ok_file_ids, ok_shot_ids)
                 self.workspace.refresh()
                 self.explorer.update_file_statuses()
         self._show_temp_message(f"Saved prompt folder: {res.bundle_dir}", 8000)
@@ -2603,6 +2731,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg, ms)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing = True
         if self._pre_editor_state is not None:
             self.shot_editor.flush_meta()
             self.center_stack.setCurrentIndex(0)

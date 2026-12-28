@@ -82,6 +82,7 @@ class InspectorPane(QWidget):
     save_prompt_requested = Signal()
     screenshot_updated = Signal(str)  # screenshot_id
     preview_height_changed = Signal(int)
+    tag_suggestion_delete_requested = Signal(str)
 
     def __init__(
         self,
@@ -302,6 +303,7 @@ class InspectorPane(QWidget):
         # Clickable reusable tags chips + input + suggestions
         self.tags_edit = TagChipsEditor("e.g. minimal, foil")
         self.tags_edit.tags_changed.connect(self._mark_dirty)
+        self.tags_edit.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
         self._tags_lbl = QLabel("Style Tags:")
         adv_form.addRow(self._tags_lbl, self.tags_edit)
 
@@ -670,6 +672,7 @@ class InspectorPane(QWidget):
             w = TagChipsEditor(str(fdef.get("placeholder") or "e.g. tag 1, tag 2"))
             w.set_suggestions(self.store.list_all_tags())
             w.tags_changed.connect(self._mark_dirty)
+            w.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
             return w
         w = QLineEdit()
         w.textChanged.connect(self._mark_dirty)

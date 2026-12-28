@@ -8,12 +8,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from app.ui.icons import lucide_icon
 from app.ui.widgets import FlowLayout
 
 
@@ -35,6 +37,7 @@ class TagChipsEditor(QWidget):
     """Editable Style Tags field: selected removable chips + input + clickable suggestion chips."""
 
     tags_changed = Signal(str)
+    suggestion_deleted = Signal(str)
 
     def __init__(self, placeholder: str = "e.g. minimal, foil", parent: QWidget | None = None):
         super().__init__(parent)
@@ -64,6 +67,7 @@ class TagChipsEditor(QWidget):
         self._completer.activated.connect(self._on_completer_picked)
         self.input_edit.setCompleter(self._completer)
         self.input_edit.returnPressed.connect(self._commit_input)
+        self.input_edit.editingFinished.connect(self._on_editing_finished)
         self.input_edit.textChanged.connect(self._on_input_text_changed)
         outer.addWidget(self.input_edit)
 
@@ -91,15 +95,15 @@ class TagChipsEditor(QWidget):
         self.suggest_holder.setEnabled(enabled)
 
     def tags(self) -> list[str]:
-        result = list(self._tags)
-        pending = self.input_edit.text()
-        if pending.strip():
-            seen = {t.lower() for t in result}
-            for extra in _parse_tags(pending):
-                if extra.lower() not in seen:
-                    result.append(extra)
-                    seen.add(extra.lower())
-        return result
+        """Return only committed tag chips (never half-typed input text)."""
+        return list(self._tags)
+
+    def flush_pending(self) -> bool:
+        """Commit any pending typed tag text (e.g. when leaving the field)."""
+        if not self.input_edit.text().strip():
+            return False
+        self._commit_input()
+        return True
 
     def text(self) -> str:
         return ", ".join(self.tags())
@@ -150,16 +154,28 @@ class TagChipsEditor(QWidget):
                 self.tags_changed.emit(self.text())
 
     def _on_completer_picked(self, val: str) -> None:
+        self._loading = True
+        try:
+            self.input_edit.clear()
+        finally:
+            self._loading = False
         self.add_tag(val)
-        self.input_edit.clear()
 
     def _on_input_text_changed(self, text: str) -> None:
         if self._loading:
             return
+        # Save only on comma (Enter / FocusOut handled separately); never save half-typed words
         if "," in text:
             self._commit_input()
+
+    def _on_editing_finished(self) -> None:
+        if self._loading:
             return
-        self.tags_changed.emit(self.text())
+        # Avoid committing a half-typed prefix while the user is clicking a completer popup item
+        popup = self._completer.popup()
+        if popup is not None and popup.isVisible():
+            return
+        self._commit_input()
 
     def _commit_input(self) -> None:
         raw = self.input_edit.text()
@@ -170,8 +186,7 @@ class TagChipsEditor(QWidget):
             self.input_edit.clear()
         finally:
             self._loading = False
-        if not self.add_tag(raw):
-            self.tags_changed.emit(self.text())
+        self.add_tag(raw)
 
     def _clear_flow(self, flow: FlowLayout) -> None:
         while flow.count():
@@ -222,7 +237,8 @@ class TagChipsEditor(QWidget):
         for s_tag in avail:
             s_chip = QPushButton(f"+ {s_tag}")
             s_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            s_chip.setToolTip(f"Click to add '{s_tag}'")
+            s_chip.setToolTip(f"Click to add '{s_tag}' · Right-click to delete suggestion")
+            s_chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             s_chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             s_chip.setFixedHeight(20)
             s_chip.setStyleSheet(
@@ -233,6 +249,19 @@ class TagChipsEditor(QWidget):
             )
             s_chip.adjustSize()
             s_chip.clicked.connect(lambda _c=False, t=s_tag: self.add_tag(t))
+            s_chip.customContextMenuRequested.connect(
+                lambda pos, btn=s_chip, t=s_tag: self._show_suggestion_menu(btn, pos, t)
+            )
             self.suggest_flow.addWidget(s_chip)
         self.suggest_holder.setVisible(bool(avail))
         self._sync_chip_heights()
+
+    def _show_suggestion_menu(self, btn: QPushButton, pos, tag: str) -> None:
+        menu = QMenu(btn)
+        act_add = menu.addAction(lucide_icon("plus", size=13), f"Add '{tag}'")
+        act_del = menu.addAction(lucide_icon("trash-2", size=13), f"Delete suggestion '{tag}'")
+        chosen = menu.exec(btn.mapToGlobal(pos))
+        if chosen == act_add:
+            self.add_tag(tag)
+        elif chosen == act_del:
+            self.suggestion_deleted.emit(tag)
