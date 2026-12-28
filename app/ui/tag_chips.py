@@ -65,6 +65,8 @@ class TagChipsEditor(QWidget):
         self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self._completer.activated.connect(self._on_completer_picked)
+        if self._completer.popup() is not None:
+            self._completer.popup().setObjectName("completerPopup")
         self.input_edit.setCompleter(self._completer)
         self.input_edit.returnPressed.connect(self._commit_input)
         self.input_edit.editingFinished.connect(self._on_editing_finished)
@@ -259,7 +261,7 @@ class TagChipsEditor(QWidget):
     def _show_suggestion_menu(self, btn: QPushButton, pos, tag: str) -> None:
         menu = QMenu(btn)
         act_add = menu.addAction(lucide_icon("plus", size=13), f"Add '{tag}'")
-        act_del = menu.addAction(lucide_icon("trash-2", size=13), f"Delete suggestion '{tag}'")
+        act_del = menu.addAction(lucide_icon("trash", size=13), f"Delete suggestion '{tag}'")
         chosen = menu.exec(btn.mapToGlobal(pos))
         if chosen == act_add:
             self.add_tag(tag)

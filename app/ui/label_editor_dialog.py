@@ -6,16 +6,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -25,6 +21,15 @@ from PySide6.QtWidgets import (
 )
 
 from app.db.store import DataStore
+from app.ui.dialog_base import (
+    StyledDialog,
+    ask_choice,
+    ask_confirm,
+    ask_item,
+    ask_text,
+    make_action_button,
+    show_warning,
+)
 from app.ui.icons import lucide_icon
 
 _LIST_TABS = (
@@ -35,14 +40,18 @@ _LIST_TABS = (
 )
 
 
-class LabelEditorDialog(QDialog):
+class LabelEditorDialog(StyledDialog):
     """Customize the right-hand Labels panel fields and shared choice lists."""
 
     def __init__(self, store: DataStore, parent: QWidget | None = None):
-        super().__init__(parent)
+        super().__init__(
+            "Edit Label Panel",
+            "Customize fields, dropdown options, element types, and job steps (keeps saved data)",
+            "sliders-horizontal",
+            parent=parent,
+            scrollable_body=True,
+        )
         self.store = store
-        self.setWindowTitle("Edit Label Panel")
-        self.resize(740, 520)
         self._loading = False
         self._selected_field_key: str = ""
         self._build_ui()
@@ -50,27 +59,23 @@ class LabelEditorDialog(QDialog):
         self._reload_list_items()
 
     def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(8)
-
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_fields_tab(), "Fields")
         self.tabs.addTab(self._build_lists_tab(), "Lists && Choices")
-        outer.addWidget(self.tabs, 1)
+        self.body_layout.addWidget(self.tabs, 1)
 
-        bottom = QHBoxLayout()
-        reset_btn = QPushButton("Reset to Default")
-        reset_btn.setIcon(lucide_icon("rotate-ccw", size=14))
-        reset_btn.setToolTip("Restore default field labels, order & visibility (keeps all saved data)")
+        reset_btn = make_action_button(
+            "Reset to Default",
+            "rotate-ccw",
+            tooltip="Restore default field labels, order & visibility (keeps all saved data)",
+        )
         reset_btn.clicked.connect(self._reset_to_default)
-        bottom.addWidget(reset_btn)
-        bottom.addStretch()
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        btns.rejected.connect(self.accept)
-        btns.accepted.connect(self.accept)
-        bottom.addWidget(btns)
-        outer.addLayout(bottom)
+        self.footer_layout.addWidget(reset_btn)
+        self.footer_layout.addStretch(1)
+        close_btn = make_action_button("Close", "check", primary=True, default=True)
+        close_btn.clicked.connect(self.accept)
+        self.footer_layout.addWidget(close_btn)
+        self.set_preferred_size(780, 560)
 
     def _build_fields_tab(self) -> QWidget:
         tab = QWidget()
@@ -80,6 +85,7 @@ class LabelEditorDialog(QDialog):
 
         split = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
+        left.setMinimumWidth(160)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 4, 0)
         ll.setSpacing(4)
@@ -115,6 +121,7 @@ class LabelEditorDialog(QDialog):
         split.addWidget(left)
 
         right = QWidget()
+        right.setMinimumWidth(220)
         rl = QFormLayout(right)
         rl.setContentsMargins(8, 2, 0, 0)
         rl.setSpacing(8)
@@ -268,12 +275,16 @@ class LabelEditorDialog(QDialog):
         self.f_opts_edit.setVisible(show)
 
     def _add_field(self) -> None:
-        label, ok = QInputDialog.getText(self, "Add Custom Field", "Field label:")
+        label, ok = ask_text(
+            self, "Add Custom Field", "Field label", icon_name="plus", confirm_text="Next"
+        )
         if not ok or not label.strip():
             return
         type_labels = [lbl for _, lbl in self.store.FIELD_TYPES]
         type_keys = [k for k, _ in self.store.FIELD_TYPES]
-        choice, ok2 = QInputDialog.getItem(self, "Field Type", "Choose type:", type_labels, 0, False)
+        choice, ok2 = ask_item(
+            self, "Field Type", "Choose type", type_labels, current=0, icon_name="list", confirm_text="Add Field"
+        )
         if not ok2:
             return
         ftype = type_keys[type_labels.index(choice)]
@@ -297,7 +308,7 @@ class LabelEditorDialog(QDialog):
             )
             self._reload_fields(select_key=self._selected_field_key)
         except Exception as exc:
-            QMessageBox.warning(self, "Could not save field", str(exc))
+            show_warning(self, "Could Not Save Field", str(exc))
 
     def _move_field(self, delta: int) -> None:
         row = self.fields_list.currentRow()
@@ -319,41 +330,45 @@ class LabelEditorDialog(QDialog):
             return
         usage = self.store.count_label_field_usage(f["field_key"])
         if f["is_builtin"]:
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Hide Built-in Field")
-            msg.setText(
+            key = ask_choice(
+                self,
+                "Hide Built-in Field",
                 f"'{f['label']}' is a built-in field ({usage} file(s) have data in it).\n\n"
-                "Hide it from the Label panel instead? Your saved data stays safe."
+                "Hide it from the Label panel instead? Your saved data stays safe.",
+                [
+                    ("cancel", "Cancel", "x", False, False),
+                    ("hide", "Hide Instead", "eye-off", True, False),
+                ],
+                icon_name="eye-off",
             )
-            hide_btn = msg.addButton("Hide Instead", QMessageBox.ButtonRole.AcceptRole)
-            msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            msg.exec()
-            if msg.clickedButton() is hide_btn:
+            if key == "hide":
                 self.store.update_label_field(f["field_key"], visible=False)
                 self._reload_fields(select_key=f["field_key"])
             return
 
         if usage > 0:
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Field Is In Use")
-            msg.setIcon(QMessageBox.Icon.Warning)
-            msg.setText(
+            key = ask_choice(
+                self,
+                "Field Is In Use",
                 f"'{f['label']}' is used by {usage} file(s).\n\n"
-                "Do you want to hide it instead so you keep seeing it when needed?"
+                "Hide it instead so you keep seeing it when needed?",
+                [
+                    ("cancel", "Cancel", "x", False, False),
+                    ("delete", "Delete Field", "trash", False, True),
+                    ("hide", "Hide Instead", "eye-off", True, False),
+                ],
+                icon_name="info",
             )
-            hide_btn = msg.addButton("Hide Instead", QMessageBox.ButtonRole.AcceptRole)
-            del_btn = msg.addButton("Delete Field Definition", QMessageBox.ButtonRole.DestructiveRole)
-            msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            msg.exec()
-            if msg.clickedButton() is hide_btn:
+            if key == "hide":
                 self.store.update_label_field(f["field_key"], visible=False)
                 self._reload_fields(select_key=f["field_key"])
                 return
-            if msg.clickedButton() is not del_btn:
+            if key != "delete":
                 return
         else:
-            reply = QMessageBox.question(self, "Delete Field", f"Delete custom field '{f['label']}'?")
-            if reply != QMessageBox.StandardButton.Yes:
+            if not ask_confirm(
+                self, "Delete Field", f"Delete custom field '{f['label']}'?", confirm_text="Delete", danger=True
+            ):
                 return
         self.store.delete_label_field(f["field_key"])
         self._selected_field_key = ""
@@ -382,21 +397,23 @@ class LabelEditorDialog(QDialog):
             self.new_choice_edit.clear()
             self._reload_list_items()
         except Exception as exc:
-            QMessageBox.warning(self, "Could not add", str(exc))
+            show_warning(self, "Could Not Add", str(exc))
 
     def _rename_choice(self) -> None:
         it = self.choices_list.currentItem()
         if it is None:
             return
         row = it.data(Qt.ItemDataRole.UserRole)
-        new_lbl, ok = QInputDialog.getText(self, "Rename Choice", "New name:", text=row["label"])
+        new_lbl, ok = ask_text(
+            self, "Rename Choice", "New name", text=row["label"], icon_name="pencil", confirm_text="Rename"
+        )
         if not ok or not new_lbl.strip():
             return
         try:
             self.store.update_choice_item(self._current_list_kind(), row["item_key"], label=new_lbl.strip())
             self._reload_list_items()
         except Exception as exc:
-            QMessageBox.warning(self, "Could not rename", str(exc))
+            show_warning(self, "Could Not Rename", str(exc))
 
     def _toggle_choice_active(self) -> None:
         it = self.choices_list.currentItem()
@@ -416,40 +433,41 @@ class LabelEditorDialog(QDialog):
         kind = self._current_list_kind()
         usage = self.store.count_choice_usage(kind, row["item_key"], row["label"])
         if usage > 0:
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Choice Is In Use")
-            msg.setIcon(QMessageBox.Icon.Warning)
-            msg.setText(
+            key = ask_choice(
+                self,
+                "Choice Is In Use",
                 f"'{row['label']}' is currently used {usage} time(s).\n\n"
-                "Hide it instead so existing labels stay intact?"
+                "Hide it instead so existing labels stay intact?",
+                [
+                    ("cancel", "Cancel", "x", False, False),
+                    ("delete", "Delete Anyway", "trash", False, True),
+                    ("hide", "Hide Instead", "eye-off", True, False),
+                ],
+                icon_name="info",
             )
-            hide_btn = msg.addButton("Hide Instead", QMessageBox.ButtonRole.AcceptRole)
-            del_btn = msg.addButton("Delete Anyway", QMessageBox.ButtonRole.DestructiveRole)
-            msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            msg.exec()
-            if msg.clickedButton() is hide_btn:
+            if key == "hide":
                 self.store.update_choice_item(kind, row["item_key"], is_active=False)
                 self._reload_list_items()
                 return
-            if msg.clickedButton() is not del_btn:
+            if key != "delete":
                 return
         else:
-            reply = QMessageBox.question(self, "Delete Choice", f"Delete '{row['label']}'?")
-            if reply != QMessageBox.StandardButton.Yes:
+            if not ask_confirm(
+                self, "Delete Choice", f"Delete '{row['label']}'?", confirm_text="Delete", danger=True
+            ):
                 return
         self.store.delete_choice_item(kind, row["item_key"])
         self._reload_list_items()
 
     def _reset_to_default(self) -> None:
-        reply = QMessageBox.question(
+        if not ask_confirm(
             self,
             "Reset Label Panel to Default",
             "Restore default field labels, order, visibility, and built-in lists?\n\n"
             "Your saved labels and custom field data will NOT be deleted.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+            confirm_text="Reset",
+            danger=True,
+        ):
             return
         self.store.reset_label_schema_to_default()
         self._reload_fields()

@@ -5,20 +5,17 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (
-    QDialog,
     QHBoxLayout,
     QHeaderView,
     QKeySequenceEdit,
     QLabel,
     QLineEdit,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
 
-from app.ui.icons import lucide_icon
+from app.ui.dialog_base import StyledDialog, make_action_button
 from app.ui.shortcuts import (
     DEFAULT_SHORTCUTS,
     SHORTCUT_BY_ID,
@@ -29,20 +26,19 @@ from app.ui.shortcuts import (
 )
 
 
-class KeyboardShortcutsDialog(QDialog):
+class KeyboardShortcutsDialog(StyledDialog):
     """Lets the user search, edit, clear, check conflicts, and reset keyboard shortcuts."""
 
     def __init__(self, overrides: dict[str, str], parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Keyboard Shortcuts")
-        self.resize(740, 520)
+        super().__init__(
+            "Keyboard Shortcuts",
+            "Search, rebind, check conflicts, and reset app or editor shortcuts",
+            "keyboard",
+            parent=parent,
+        )
         self._overrides: dict[str, str] = dict(overrides or {})
         self._seq_edits: dict[str, QKeySequenceEdit] = {}
         self._visible_defs: list[ShortcutDef] = list(DEFAULT_SHORTCUTS)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
 
         top = QHBoxLayout()
         self.search_edit = QLineEdit()
@@ -50,7 +46,7 @@ class KeyboardShortcutsDialog(QDialog):
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._populate)
         top.addWidget(self.search_edit, 1)
-        lay.addLayout(top)
+        self.body_layout.addLayout(top)
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Scope", "Action", "Shortcut", "Status / Default"])
@@ -63,37 +59,32 @@ class KeyboardShortcutsDialog(QDialog):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(2, 185)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        lay.addWidget(self.table, 1)
+        self.body_layout.addWidget(self.table, 1)
 
         self.conflict_banner = QLabel("")
+        self.conflict_banner.setObjectName("dlgDanger")
         self.conflict_banner.setWordWrap(True)
-        self.conflict_banner.setStyleSheet("color: #E06C75; font-size: 8.5pt;")
         self.conflict_banner.setVisible(False)
-        lay.addWidget(self.conflict_banner)
+        self.body_layout.addWidget(self.conflict_banner)
 
-        btns = QHBoxLayout()
-        self.clear_btn = QPushButton("Clear Key")
-        self.clear_btn.setToolTip("Remove shortcut for the selected row")
+        self.clear_btn = make_action_button("Clear", "x", tooltip="Remove shortcut for the selected row")
         self.clear_btn.clicked.connect(self._clear_selected)
-        self.reset_one_btn = QPushButton("Reset Selected")
+        self.reset_one_btn = make_action_button("Reset", "rotate-ccw", tooltip="Reset selected shortcut")
         self.reset_one_btn.clicked.connect(self._reset_selected)
-        self.reset_all_btn = QPushButton("Reset All to Defaults")
-        self.reset_all_btn.setIcon(lucide_icon("rotate-ccw", size=14))
+        self.reset_all_btn = make_action_button("Reset All", "rotate-ccw", tooltip="Reset every shortcut to default")
         self.reset_all_btn.clicked.connect(self._reset_all)
-        btns.addWidget(self.clear_btn)
-        btns.addWidget(self.reset_one_btn)
-        btns.addWidget(self.reset_all_btn)
-        btns.addStretch()
+        self.footer_layout.addWidget(self.clear_btn)
+        self.footer_layout.addWidget(self.reset_one_btn)
+        self.footer_layout.addWidget(self.reset_all_btn)
+        self.footer_layout.addStretch(1)
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = make_action_button("Cancel", "x")
         cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton("Save Shortcuts")
-        self.save_btn.setObjectName("primaryBtn")
-        self.save_btn.setDefault(True)
+        self.save_btn = make_action_button("Save Shortcuts", "check", primary=True, default=True)
         self.save_btn.clicked.connect(self.accept)
-        btns.addWidget(cancel_btn)
-        btns.addWidget(self.save_btn)
-        lay.addLayout(btns)
+        self.footer_layout.addWidget(cancel_btn)
+        self.footer_layout.addWidget(self.save_btn)
+        self.set_preferred_size(760, 560)
 
         self._populate("")
 

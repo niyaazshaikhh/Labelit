@@ -580,7 +580,9 @@ class InspectorPane(QWidget):
             kwargs["append_note"] = self.m_note_edit.toPlainText()
 
         if not kwargs:
-            QMessageBox.information(self, "Nothing ticked", "Tick at least one field to apply.")
+            from app.ui.dialog_base import show_info
+
+            show_info(self, "Nothing Ticked", "Tick at least one field to apply.")
             return
 
         updated = self.store.apply_labels_to_many(self._multi_paths, **kwargs)
@@ -961,14 +963,19 @@ class InspectorPane(QWidget):
         details.append("")
         details.append("Move the existing label onto this file?")
 
-        msg = QMessageBox(self)
-        msg.setWindowTitle("Moved or Renamed File Found")
-        msg.setIcon(QMessageBox.Icon.Question)
-        msg.setText("\n".join(details))
-        move_btn = msg.addButton("Move Label Here", QMessageBox.ButtonRole.AcceptRole)
-        msg.addButton("Keep Separate", QMessageBox.ButtonRole.RejectRole)
-        msg.exec()
-        return match if msg.clickedButton() is move_btn else None
+        from app.ui.dialog_base import ask_choice
+
+        choice = ask_choice(
+            self,
+            "Moved or Renamed File Found",
+            "\n".join(details),
+            [
+                ("keep", "Keep Separate", "x", False, False),
+                ("move", "Move Label Here", "check", True, False),
+            ],
+            icon_name="link",
+        )
+        return match if choice == "move" else None
 
     def _on_preview_splitter_moved(self, _pos: int, _index: int) -> None:
         h = self.preview_box.height()

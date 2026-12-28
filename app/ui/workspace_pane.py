@@ -1049,10 +1049,14 @@ class WorkspacePane(QWidget):
         self.status_message.emit(f"Switched to workspace: {ws['name']}")
 
     def create_workspace_dialog(self, *, is_temp: bool = False) -> dict | None:
+        from app.ui.dialog_base import ask_text
+
         suggested = self.store.next_workspace_name(is_temp=is_temp)
         title = "New Temporary Workspace" if is_temp else "New Workspace"
-        prompt = "Name for this temporary workspace:" if is_temp else "Name for the new workspace:"
-        name, ok = QInputDialog.getText(self, title, prompt, text=suggested)
+        prompt = "Name for this temporary workspace" if is_temp else "Name for the new workspace"
+        name, ok = ask_text(
+            self, title, prompt, text=suggested, icon_name="layers", confirm_text="Create"
+        )
         if not ok or not name.strip():
             return None
         ws = self.store.create_workspace(name.strip(), is_temp=is_temp, activate=True)
@@ -1080,7 +1084,11 @@ class WorkspacePane(QWidget):
         ws = self.store.get_workspace(ws_id)
         if ws is None:
             return None
-        new_name, ok = QInputDialog.getText(self, "Rename Workspace", "New name:", text=ws["name"])
+        from app.ui.dialog_base import ask_text
+
+        new_name, ok = ask_text(
+            self, "Rename Workspace", "New name", text=ws["name"], icon_name="pencil", confirm_text="Rename"
+        )
         if not ok or not new_name.strip() or new_name.strip() == ws["name"]:
             return None
         updated = self.store.rename_workspace(ws_id, new_name.strip())
@@ -1121,16 +1129,17 @@ class WorkspacePane(QWidget):
         if ws is None:
             return False
         count = int(ws.get("item_count", 0))
-        reply = QMessageBox.question(
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
             self,
             "Delete Workspace",
             f"Delete workspace '{ws['name']}' ({count} item{'s' if count != 1 else ''})?\n\n"
             "Your real design files and saved file labels will NOT be deleted.\n"
             "You can undo this afterwards.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+            confirm_text="Delete",
+            danger=True,
+        ):
             return False
         snap = self.store.delete_workspace(ws_id)
         # Drop any pending per-item undo entries belonging to the deleted workspace
@@ -1687,15 +1696,16 @@ class WorkspacePane(QWidget):
         if not items:
             self.status_message.emit(f"Workspace '{ws_name}' is already empty.")
             return False
-        reply = QMessageBox.question(
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
             self,
             "Clear Workspace",
             f"Remove all {len(items)} item(s) from '{ws_name}'?\n\n"
             "Your real design files and saved labels will NOT be deleted.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+            confirm_text="Clear",
+            danger=True,
+        ):
             return False
         self.store.clear_workspace(ws_id)
         self._selected_workspace_item_id = ""

@@ -87,6 +87,21 @@ _LIGHT = {
     "scroll_thumb": "#C1C1C1",
     "scroll_thumb_hover": "#A6A6A6",
     "scroll_thumb_active": "#8C8C8C",
+    "dlg_icon_bg": "#E8F1FB",
+    "dlg_summary_bg": "#EEF5FC",
+    "dlg_summary_fg": "#0F3D66",
+    "dlg_summary_border": "#B6D4F2",
+    "dlg_warn_bg": "#FEF3C7",
+    "dlg_warn_fg": "#92400E",
+    "dlg_warn_border": "#F59E0B",
+    "dlg_danger": "#DC2626",
+    "dlg_danger_hover": "#B91C1C",
+    "dlg_danger_bg": "#FEE2E2",
+    "dlg_danger_border": "#FCA5A5",
+    "dlg_close_hover": "#E2E8F0",
+    "dlg_btn_bg": "#FFFFFF",
+    "dlg_btn_hover": "#EEF2F6",
+    "dlg_btn_border": "#CBD5E1",
 }
 
 # Exact VS Code "Dark Modern" palette
@@ -124,6 +139,21 @@ _DARK = {
     "tooltip_bg": "#252526",
     "tooltip_fg": "#CCCCCC",
     "tooltip_border": "#3C3C3C",
+    "dlg_icon_bg": "#162636",
+    "dlg_summary_bg": "#1A242E",
+    "dlg_summary_fg": "#DCEAF7",
+    "dlg_summary_border": "#264866",
+    "dlg_warn_bg": "#2E2514",
+    "dlg_warn_fg": "#E5B567",
+    "dlg_warn_border": "#6B5023",
+    "dlg_danger": "#C83E37",
+    "dlg_danger_hover": "#DC4C45",
+    "dlg_danger_bg": "#331D1D",
+    "dlg_danger_border": "#7A2D2A",
+    "dlg_close_hover": "#323233",
+    "dlg_btn_bg": "#2A2D2E",
+    "dlg_btn_hover": "#34383A",
+    "dlg_btn_border": "#3C3C3C",
 }
 
 
@@ -629,6 +659,236 @@ QRadioButton::indicator:checked {{
 }}
 QMessageBox {{
     background-color: {c["side"]};
+}}
+/* ---- Shared dialog, pop-up & sub-window chrome (ONE source of truth) ---- */
+QDialog#sharedDialog {{
+    background-color: {c["bg"]};
+    color: {c["text"]};
+}}
+QFrame#dlgHeader {{
+    background-color: {c["side"]};
+    border-bottom: 1px solid {c["border"]};
+}}
+QFrame#dlgFooter {{
+    background-color: {c["side"]};
+    border-top: 1px solid {c["border"]};
+}}
+QFrame#dlgSection {{
+    background-color: {c["side"]};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+}}
+QFrame#dlgSection QLabel,
+QFrame#dlgSection QCheckBox,
+QFrame#dlgSection QRadioButton {{
+    background-color: transparent;
+}}
+QLabel#dlgTitle {{
+    color: {c["text_strong"]};
+    font-size: 11.5pt;
+    font-weight: 700;
+    background: transparent;
+}}
+QLabel#dlgSubtitle {{
+    color: {c["muted"]};
+    font-size: 8pt;
+    background: transparent;
+}}
+QLabel#dlgSectionTitle {{
+    color: {c["text_strong"]};
+    font-size: 8.5pt;
+    font-weight: 700;
+    background: transparent;
+}}
+QLabel#dlgMuted {{
+    color: {c["muted"]};
+    font-size: 8pt;
+    background: transparent;
+}}
+QLabel#dlgSummary {{
+    background-color: {c["dlg_summary_bg"]};
+    color: {c["dlg_summary_fg"]};
+    border: 1px solid {c["dlg_summary_border"]};
+    border-radius: 5px;
+    padding: 8px 10px;
+    font-size: 8.5pt;
+}}
+QLabel#dlgWarn {{
+    background-color: {c["dlg_warn_bg"]};
+    color: {c["dlg_warn_fg"]};
+    border: 1px solid {c["dlg_warn_border"]};
+    border-radius: 5px;
+    padding: 7px 10px;
+    font-size: 8.5pt;
+}}
+QLabel#dlgDanger {{
+    background-color: {c["dlg_danger_bg"]};
+    color: {c["dlg_danger"]};
+    border: 1px solid {c["dlg_danger_border"]};
+    border-radius: 5px;
+    padding: 7px 10px;
+    font-size: 8.5pt;
+}}
+QPushButton#dlgBtn {{
+    background-color: {c["dlg_btn_bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    border-radius: 4px;
+    padding: 5px 12px;
+    font-size: 8.5pt;
+    min-height: 28px;
+}}
+QPushButton#dlgBtn:hover {{
+    background-color: {c["dlg_btn_hover"]};
+    border-color: {c["muted"]};
+    color: {c["text_strong"]};
+}}
+QPushButton#dlgBtn:disabled {{
+    color: {c["muted"]};
+    opacity: 0.6;
+}}
+QPushButton#dlgPrimaryBtn {{
+    background-color: {c["primary"]};
+    color: #FFFFFF;
+    border: 1px solid {c["primary"]};
+    border-radius: 4px;
+    padding: 5px 14px;
+    font-size: 8.5pt;
+    font-weight: 600;
+    min-height: 28px;
+}}
+QPushButton#dlgPrimaryBtn:hover {{
+    background-color: {c["primary_hover"]};
+    border-color: {c["primary_hover"]};
+}}
+QPushButton#dlgDangerBtn {{
+    background-color: {c["dlg_danger"]};
+    color: #FFFFFF;
+    border: 1px solid {c["dlg_danger"]};
+    border-radius: 4px;
+    padding: 5px 14px;
+    font-size: 8.5pt;
+    font-weight: 600;
+    min-height: 28px;
+}}
+QPushButton#dlgDangerBtn:hover {{
+    background-color: {c["dlg_danger_hover"]};
+    border-color: {c["dlg_danger_hover"]};
+}}
+QPushButton#dlgCloseBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 4px;
+    min-width: 26px;
+    max-width: 26px;
+    min-height: 26px;
+    max-height: 26px;
+    padding: 0px;
+}}
+QPushButton#dlgCloseBtn:hover {{
+    background-color: {c["dlg_close_hover"]};
+}}
+QProgressBar {{
+    background-color: {c["input_bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["border"]};
+    border-radius: 4px;
+    min-height: 10px;
+    max-height: 12px;
+    text-align: center;
+    font-size: 7.5pt;
+}}
+QProgressBar::chunk {{
+    background-color: {c["primary"]};
+    border-radius: 3px;
+}}
+QSpinBox, QDoubleSpinBox {{
+    background-color: {c["input_bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    border-radius: 4px;
+    padding: 3px 20px 3px 7px;
+    min-height: 26px;
+}}
+QSpinBox:focus, QDoubleSpinBox:focus {{
+    border-color: {c["primary"]};
+}}
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 18px;
+    border-left: 1px solid {c["border"]};
+    border-bottom: 1px solid {c["border"]};
+    background-color: {c["dlg_btn_bg"]};
+    border-top-right-radius: 3px;
+}}
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 18px;
+    border-left: 1px solid {c["border"]};
+    background-color: {c["dlg_btn_bg"]};
+    border-bottom-right-radius: 3px;
+}}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {c["dlg_btn_hover"]};
+}}
+QColorDialog {{
+    background-color: {c["bg"]};
+    color: {c["text"]};
+}}
+QColorDialog QLabel {{
+    color: {c["text"]};
+    background: transparent;
+}}
+QColorDialog QPushButton {{
+    background-color: {c["dlg_btn_bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    border-radius: 4px;
+    padding: 4px 10px;
+    min-height: 24px;
+}}
+QColorDialog QPushButton:hover {{
+    background-color: {c["dlg_btn_hover"]};
+    border-color: {c["primary"]};
+}}
+QMenu {{
+    background-color: {c["side"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    border-radius: 6px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 5px 18px 5px 10px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background-color: {c["sel_bg"]};
+    color: {c["sel_text"]};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {c["border"]};
+    margin: 4px 6px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {c["side"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    selection-background-color: {c["sel_bg"]};
+    selection-color: {c["sel_text"]};
+    outline: none;
+    padding: 2px;
+}}
+QListView#completerPopup {{
+    background-color: {c["side"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    border-radius: 4px;
+    padding: 2px;
 }}
 /* VS Code-style scrollbars everywhere: plain dark track, solid handle, no dots or arrows */
 QScrollBar:vertical {{

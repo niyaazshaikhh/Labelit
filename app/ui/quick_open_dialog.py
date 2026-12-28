@@ -5,49 +5,46 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
-    QDialog,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
 
 from app.db.store import DataStore
+from app.ui.dialog_base import StyledDialog
 from app.ui.icons import lucide_icon
 
 
-class QuickOpenDialog(QDialog):
+class QuickOpenDialog(StyledDialog):
     """Fuzzy search across Workspaces and known/current-folder files (Enter to open)."""
 
     def __init__(self, store: DataStore, current_folder: str = "", parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Quick Open")
-        self.resize(520, 400)
+        super().__init__(
+            "Quick Open",
+            "Jump to any file or workspace",
+            "search",
+            parent=parent,
+        )
         self.store = store
         self.current_folder = current_folder
         self.selected_kind: str = ""  # "workspace" or "file_path"
         self.selected_value: str = ""
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(6)
-
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Go to file or workspace… (type to filter)")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._reload)
-        lay.addWidget(self.search_edit)
+        self.body_layout.addWidget(self.search_edit)
 
         self.list_widget = QListWidget()
         self.list_widget.itemActivated.connect(self._choose_item)
         self.list_widget.itemClicked.connect(self._choose_item)
-        lay.addWidget(self.list_widget, 1)
+        self.body_layout.addWidget(self.list_widget, 1)
 
-        hint = QLabel("Enter to open  ·  Esc to close  ·  Ctrl+Shift+P for commands")
-        hint.setObjectName("mutedLabel")
-        hint.setStyleSheet("font-size: 8pt;")
-        lay.addWidget(hint)
+        self.set_footer_hint("Enter Open  ·  Esc Close  ·  Ctrl+Shift+P Commands", "keyboard")
+        self.footer_layout.addStretch(1)
+        self.set_preferred_size(560, 460)
 
         self._entries: list[tuple[str, str, str, str]] = []  # (kind, value, display, search_text)
         self._load_entries()

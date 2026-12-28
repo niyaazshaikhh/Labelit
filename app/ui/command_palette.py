@@ -8,14 +8,13 @@ from typing import Callable
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
-    QDialog,
-    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
+
+from app.ui.dialog_base import StyledDialog
 
 
 @dataclass
@@ -26,32 +25,32 @@ class CommandEntry:
     action: Callable[[], None]
 
 
-class CommandPaletteDialog(QDialog):
+class CommandPaletteDialog(StyledDialog):
     """Fuzzy-searchable list of every app command with keyboard shortcut hints."""
 
     def __init__(self, commands: list[CommandEntry], parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Command List")
-        self.resize(480, 380)
+        super().__init__(
+            "Command List",
+            "Type to filter commands · Enter to run",
+            "terminal",
+            parent=parent,
+        )
         self._commands = commands
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(6)
-
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Type a command (e.g. dark, job, backup, search)...")
+        self.search_edit.setPlaceholderText("Type a command (e.g. dark, job, backup, search)…")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._reload)
-        lay.addWidget(self.search_edit)
+        self.body_layout.addWidget(self.search_edit)
 
         self.list_widget = QListWidget()
         self.list_widget.itemActivated.connect(self._run_item)
         self.list_widget.itemClicked.connect(self._run_item)
-        lay.addWidget(self.list_widget, 1)
+        self.body_layout.addWidget(self.list_widget, 1)
 
-        hint = QLabel("Enter to run  ·  Esc to close")
-        hint.setObjectName("mutedLabel")
-        lay.addWidget(hint)
+        self.set_footer_hint("↑/↓ Select  ·  Enter Run  ·  Esc Close", "keyboard")
+        self.footer_layout.addStretch(1)
+        self.set_preferred_size(520, 440)
 
         self._reload("")
         self.search_edit.setFocus()

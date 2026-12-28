@@ -2,45 +2,39 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
-    QLabel,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QLabel, QWidget
+
+from app.ui.dialog_base import StyledDialog, make_action_button, make_section
 
 
-class QuickGuideDialog(QDialog):
-    """Four-step quick start shown once on first run and available under Guide/Help."""
+class QuickGuideDialog(StyledDialog):
+    """Four-step quick start shown once on first run and available under Help."""
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle("Quick Start Guide")
-        self.resize(470, 320)
-
-        lay = QVBoxLayout(self)
-        lay.setSpacing(10)
-
-        title = QLabel("Welcome to Labelit")
-        title.setObjectName("titleLabel")
-        lay.addWidget(title)
-
-        body = QLabel(
-            "<b>Your original files are never changed.</b> Everything stays offline on this PC.<br><br>"
-            "<b>1. Browse</b> — Open folders in <i>Files</i>. Switch between <i>List</i> and <i>Thumbnails</i>.<br><br>"
-            "<b>2. Label</b> — Click a file to set its status, client/brand, and note. Changes autosave. "
-            "Open <i>More details</i> when you want product, type, production, or tags.<br><br>"
-            "<b>3. Group as a Job</b> — Use <i>+ Job</i> on the left to collect design, Dai, Punch, Sheet, "
-            "and confirmed files from any folders into one set.<br><br>"
-            "<b>4. Link with @</b> — Type <b>@</b> inside a note to link another labeled file. "
-            "Hover to peek at its thumbnail and note, click to open it, and press <i>← Back</i> to return.<br><br>"
-            "<b>Shortcuts:</b> <code>Ctrl+K</code> Command List · <code>Ctrl+F</code> Search All · "
-            "<code>Ctrl+Z</code> Undo · <code>F5</code> Refresh"
+        super().__init__(
+            "Quick Start Guide",
+            "Your original files are never changed · Everything stays offline",
+            "book-open",
+            parent=parent,
         )
-        body.setWordWrap(True)
-        lay.addWidget(body, 1)
 
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-        btns.accepted.connect(self.accept)
-        lay.addWidget(btns)
+        steps = [
+            ("folder-open", "1. Browse", "Open folders in Files and switch between List and Thumbnails."),
+            ("tag", "2. Label", "Click a file or workspace to add status, brand, and notes — everything autosaves."),
+            ("layers", "3. Workspaces & Jobs", "Drop files or paste screenshots (Ctrl+V) into a workspace, or group sets as a Job."),
+            ("link", "4. Link with @", "Type @ inside a note to link items in this workspace. Hover to peek, click to open."),
+        ]
+        for ic_name, heading, desc in steps:
+            sec, sl = make_section(ic_name, heading)
+            lbl = QLabel(desc)
+            lbl.setWordWrap(True)
+            lbl.setObjectName("dlgMuted")
+            sl.addWidget(lbl)
+            self.body_layout.addWidget(sec)
+
+        self.set_footer_hint("Ctrl+Shift+P Commands · Ctrl+P Quick Open · F5 Refresh", "keyboard")
+        self.footer_layout.addStretch(1)
+        ok_btn = make_action_button("Got It", "check", primary=True, default=True)
+        ok_btn.clicked.connect(self.accept)
+        self.footer_layout.addWidget(ok_btn)
+        self.set_preferred_size(500, None)

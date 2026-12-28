@@ -63,26 +63,16 @@ def show_error_dialog(
         return
     _showing_dialog = True
     try:
-        box = QMessageBox(parent)
-        box.setWindowTitle("Unexpected Error")
-        box.setIcon(QMessageBox.Icon.Critical)
-        box.setText(
+        from app.ui.dialog_base import show_error
+
+        show_error(
+            parent,
+            "Unexpected Error",
             f"Something unexpected happened:\n\n{type(exc_value).__name__}: {exc_value}\n\n"
-            f"Details were saved locally to:\n{log_file}"
+            f"Details saved locally:\n{log_file}",
+            detail=tb_text,
+            on_go_home=on_go_home,
         )
-        box.setDetailedText(tb_text)
-        home_btn = box.addButton("Go Home", QMessageBox.ButtonRole.AcceptRole) if on_go_home else None
-        copy_btn = box.addButton("Copy Details", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is copy_btn:
-            QApplication.clipboard().setText(tb_text)
-        elif home_btn is not None and clicked is home_btn and on_go_home is not None:
-            try:
-                on_go_home()
-            except Exception:
-                pass
     finally:
         _showing_dialog = False
 

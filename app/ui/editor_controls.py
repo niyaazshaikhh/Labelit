@@ -112,8 +112,10 @@ class ThicknessDropdown(QPushButton):
         menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
 
     def _pick_custom(self) -> None:
-        val, ok = QInputDialog.getInt(
-            self, "Custom Thickness", "Thickness (px):", self._value, 1, 40, 1
+        from app.ui.dialog_base import ask_int
+
+        val, ok = ask_int(
+            self, "Custom Thickness", "Thickness", self._value, min_val=1, max_val=40, suffix=" px", icon_name="ruler"
         )
         if ok:
             self.set_value(val, emit_signal=True)
@@ -223,7 +225,9 @@ class ColorSwatchButton(QPushButton):
         menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
 
     def _pick_custom(self) -> None:
+        from app.ui.dialog_base import pick_color
+
         start = QColor(self._color) if self._color else QColor("#FF3B30")
-        col = QColorDialog.getColor(start, self, "Pick Custom Colour")
-        if col.isValid():
+        col = pick_color(self, start, "Pick Custom Colour")
+        if col is not None and col.isValid():
             self.set_color(col.name(), emit_signal=True, record_recent=True)

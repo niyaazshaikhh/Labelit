@@ -526,7 +526,9 @@ class _EditorCanvas(QWidget):
             return
 
         if tool == "text":
-            txt, ok = QInputDialog.getText(self, "Add Text Mark", "Text label:")
+            from app.ui.dialog_base import ask_text
+
+            txt, ok = ask_text(self, "Add Text Mark", "Text label", icon_name="type", confirm_text="Add")
             if not ok or not txt.strip():
                 return
             self.editor.push_undo()
@@ -667,7 +669,9 @@ class _EditorCanvas(QWidget):
             kind = mark["kind"]
             b = mark_bounds(mark)
             if kind == "callout":
-                txt, ok = QInputDialog.getText(self, "Callout Text", "Label for callout:")
+                from app.ui.dialog_base import ask_text
+
+                txt, ok = ask_text(self, "Callout Text", "Label for callout", icon_name="message-square", confirm_text="Add")
                 if not ok or not txt.strip():
                     self.update()
                     return

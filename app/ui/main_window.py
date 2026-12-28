@@ -1245,7 +1245,9 @@ class MainWindow(QMainWindow):
             )
             self._show_temp_message(f"Backup saved: {dest}", 6000)
         except Exception as exc:
-            QMessageBox.warning(self, "Backup Failed", str(exc))
+            from app.ui.dialog_base import show_warning
+
+            show_warning(self, "Backup Failed", str(exc))
 
     def _redo_last_edit(self) -> None:
         if self.is_editor_active():
@@ -1337,13 +1339,27 @@ class MainWindow(QMainWindow):
         self.shot_editor.set_shortcut_labels(ov)
 
     def _show_about(self) -> None:
-        QMessageBox.about(
-            self,
-            "About Labelit",
-            f"<b>Labelit v{__version__}</b><br><br>"
-            "Personal, offline Windows workspace for labeling design files, "
-            "annotating screenshots, and saving prompts without modifying originals.",
+        from app.ui.dialog_base import StyledDialog, make_action_button
+
+        dlg = StyledDialog(
+            f"About Labelit",
+            f"Version {__version__} · Offline Windows Workspace",
+            "tag",
+            parent=self,
         )
+        lbl = QLabel(
+            "Personal, fully offline Windows workspace for labeling design files, "
+            "annotating screenshots, and exporting structured prompts — without ever modifying originals."
+        )
+        lbl.setWordWrap(True)
+        dlg.body_layout.addWidget(lbl)
+        dlg.set_footer_hint("All data stays on this PC", "lock")
+        dlg.footer_layout.addStretch(1)
+        ok_btn = make_action_button("Close", "check", primary=True, default=True)
+        ok_btn.clicked.connect(dlg.accept)
+        dlg.footer_layout.addWidget(ok_btn)
+        dlg.set_preferred_size(440, None)
+        dlg.exec()
 
     def _build_shortcuts(self) -> None:
         # Shortcuts already on QMenu actions avoid Qt "ambiguous shortcut" conflicts;
@@ -1641,15 +1657,16 @@ class MainWindow(QMainWindow):
         cleaned = " ".join((tag or "").split()).strip()
         if not cleaned:
             return
-        ans = QMessageBox.question(
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
             self,
             "Delete Tag Suggestion",
             f"Delete '{cleaned}' from Style Tags suggestions?\n\n"
             "This also removes it from any saved file or workspace Style Tags where it appears.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
+            confirm_text="Delete",
+            danger=True,
+        ):
             return
         res = self.store.delete_tag_suggestion(cleaned)
         self.workspace_inspector.refresh_tag_suggestions()
@@ -1973,7 +1990,9 @@ class MainWindow(QMainWindow):
                 return
             img_path = self.data_paths["media_dir"] / Path(*srec["image_relpath"].split("/"))
             if not img_path.is_file():
-                QMessageBox.warning(self, "Image Missing", f"Could not find:\n{img_path}")
+                from app.ui.dialog_base import show_warning
+
+                show_warning(self, "Image Missing", f"Could not find:\n{img_path}")
                 return
             self.shot_editor.open_item("screenshot", item_id, img_path, srec.get("title") or "Screenshot")
             self._enter_fullscreen_editor()
@@ -1987,7 +2006,9 @@ class MainWindow(QMainWindow):
             self._show_temp_message("Double-click a screenshot or image file (PNG/JPG/BMP/TIFF/WEBP) to edit.")
             return
         if not fpath.is_file():
-            QMessageBox.warning(self, "Image Missing", f"Could not find:\n{fpath}")
+            from app.ui.dialog_base import show_warning
+
+            show_warning(self, "Image Missing", f"Could not find:\n{fpath}")
             return
         self.shot_editor.open_item("file", item_id, fpath, rec["name"])
         self._enter_fullscreen_editor()
@@ -2145,7 +2166,9 @@ class MainWindow(QMainWindow):
             self.return_to_files()
             self.explorer.navigate_to(target)
         else:
-            QMessageBox.information(
+            from app.ui.dialog_base import show_info
+
+            show_info(
                 self,
                 "Library Root Unavailable",
                 f"Configured library root was not found:\n{target}\n\n"
@@ -2172,13 +2195,20 @@ class MainWindow(QMainWindow):
 
     def _open_item_note_dialog(self, item_type: str, item_id: str) -> None:
         """Open optional per-item note & labels dialog from a Workspace card's right-click menu."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Item Note & Labels")
-        dlg.resize(440, 620)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(0, 0, 0, 8)
-        lay.setSpacing(6)
+        from app.ui.dialog_base import StyledDialog, make_action_button
 
+        if item_type == "screenshot":
+            srec = self.store.get_workspace_screenshot(item_id)
+            dlg_title = f"Screenshot Note — {(srec or {}).get('title') or 'Screenshot'}"
+            dlg_icon = "file-image"
+        else:
+            rec = self.store.get_file_record(item_id)
+            if rec is None:
+                return
+            dlg_title = f"Item Note — {rec['name']}"
+            dlg_icon = "file-text"
+
+        dlg = StyledDialog(dlg_title, "Optional per-item note & labels · Autosaves", dlg_icon, parent=self)
         item_pane = InspectorPane(
             self.store,
             self.thumbnails,
@@ -2187,31 +2217,23 @@ class MainWindow(QMainWindow):
             preview_height=180,
             parent=dlg,
         )
-        # Keep ONLY ONE Save Prompt button in the app (in the right Workspace panel)
+        # Keep ONLY ONE Export bar in the app (in the right Workspace panel)
         item_pane.save_prompt_btn.setVisible(False)
         item_pane.reference_clicked.connect(lambda tid: (dlg.accept(), self._jump_to_reference(tid)))
         item_pane.saved.connect(self._on_label_saved)
         item_pane.screenshot_updated.connect(lambda _sid: self.workspace.refresh())
         if item_type == "screenshot":
-            srec = self.store.get_workspace_screenshot(item_id)
-            dlg.setWindowTitle(f"Screenshot Note — {(srec or {}).get('title') or 'Screenshot'}")
             item_pane.show_workspace_screenshot(item_id)
         else:
-            rec = self.store.get_file_record(item_id)
-            if rec is None:
-                return
-            dlg.setWindowTitle(f"Item Note — {rec['name']}")
             item_pane.show_selection([Path(rec["resolved_path"])])
-        lay.addWidget(item_pane, 1)
+        dlg.body_layout.setContentsMargins(0, 0, 0, 0)
+        dlg.body_layout.addWidget(item_pane, 1)
 
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(10, 0, 10, 0)
-        btn_row.addStretch()
-        done_btn = QPushButton("Done")
-        done_btn.setObjectName("primaryBtn")
+        dlg.footer_layout.addStretch(1)
+        done_btn = make_action_button("Done", "check", primary=True, default=True)
         done_btn.clicked.connect(dlg.accept)
-        btn_row.addWidget(done_btn)
-        lay.addLayout(btn_row)
+        dlg.footer_layout.addWidget(done_btn)
+        dlg.set_preferred_size(460, 650)
 
         dlg.exec()
         item_pane.flush_save()
@@ -2325,11 +2347,15 @@ class MainWindow(QMainWindow):
             return
         rec = self.store.get_file_record(target_id)
         if rec is None:
-            QMessageBox.warning(self, "Item Not Found", "That referenced item is no longer in the database.")
+            from app.ui.dialog_base import show_warning
+
+            show_warning(self, "Item Not Found", "That referenced item is no longer in the database.")
             return
         resolved = Path(rec["resolved_path"])
         if not resolved.is_file():
-            QMessageBox.warning(
+            from app.ui.dialog_base import show_warning
+
+            show_warning(
                 self,
                 "File Missing on Disk",
                 f"Could not find:\n{resolved}\n\n"
@@ -2370,9 +2396,11 @@ class MainWindow(QMainWindow):
         ws_name = self.workspace.active_workspace_name()
         ws_items = self.store.list_workspace_items(ws_id)
         if not ws_items:
-            QMessageBox.information(
+            from app.ui.dialog_base import show_info
+
+            show_info(
                 self,
-                "Workspace is Empty",
+                "Workspace Is Empty",
                 f"Workspace '{ws_name}' is empty.\n\n"
                 "Drop files into it (or press Ctrl+V to paste a screenshot) first, "
                 "then click Export with References or Export with Resources.",
@@ -2384,7 +2412,9 @@ class MainWindow(QMainWindow):
                 self.store, self.data_paths["media_dir"], workspace_id=ws_id
             )
         except Exception as exc:
-            QMessageBox.critical(self, "Could Not Prepare Export", str(exc))
+            from app.ui.dialog_base import show_error
+
+            show_error(self, "Could Not Prepare Export", str(exc))
             return
 
         initial_dir = (self.config.last_prompt_export_dir or "").strip() or self.config.export_dir
@@ -2416,7 +2446,9 @@ class MainWindow(QMainWindow):
             self._show_temp_message("Save Prompt cancelled — no incomplete folder was left behind.", 6000)
             return
         if status == "error" or payload is None:
-            QMessageBox.critical(self, "Could Not Save Prompt", str(payload or "Unknown error"))
+            from app.ui.dialog_base import show_error
+
+            show_error(self, "Could Not Save Prompt", str(payload or "Unknown error"))
             return
 
         res = payload
@@ -2492,16 +2524,16 @@ class MainWindow(QMainWindow):
         has_warn = bool(
             res.missing_files or res.failed_files or res.missing_screenshots or (ver and not ver.get("ok"))
         )
-        box = QMessageBox(
-            QMessageBox.Icon.Warning if has_warn else QMessageBox.Icon.Information,
-            "Prompt Saved",
+        from app.ui.dialog_base import show_result_dialog
+
+        action = show_result_dialog(
+            self,
+            "Export Completed with Warnings" if has_warn else "Export Complete",
             "\n".join(lines),
-            parent=self,
+            has_warning=has_warn,
+            extra_button=("open", "Open Folder", "folder-open"),
         )
-        open_btn = box.addButton("Open Folder", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Ok)
-        box.exec()
-        if box.clickedButton() is open_btn:
+        if action == "open":
             open_in_default_app(res.bundle_dir)
 
     def _open_group_board(self, group_id: str) -> None:
@@ -2521,18 +2553,26 @@ class MainWindow(QMainWindow):
         choices = ["+ Create New Job…", "+ Create New Group…"] + [
             f"[{'Job' if g['kind']=='job' else 'Group'}] {g['name']}" for g in groups
         ]
-        choice, ok = QInputDialog.getItem(
-            self, "Add to Job / Group", f"Add {len(paths)} file(s) to:", choices, 0, False
+        from app.ui.dialog_base import ask_item, ask_text
+
+        choice, ok = ask_item(
+            self,
+            "Add to Job / Group",
+            f"Add {len(paths)} file(s) to",
+            choices,
+            current=0,
+            icon_name="briefcase",
+            confirm_text="Next",
         )
         if not ok:
             return
         if choice == choices[0]:
-            name, ok2 = QInputDialog.getText(self, "New Job", "Job name:")
+            name, ok2 = ask_text(self, "New Job", "Job name", icon_name="briefcase", confirm_text="Create")
             if not ok2 or not name.strip():
                 return
             target = self.store.create_group(name.strip(), kind="job")
         elif choice == choices[1]:
-            name, ok2 = QInputDialog.getText(self, "New Group", "Group name:")
+            name, ok2 = ask_text(self, "New Group", "Group name", icon_name="layers", confirm_text="Create")
             if not ok2 or not name.strip():
                 return
             target = self.store.create_group(name.strip(), kind="group")
@@ -2549,8 +2589,16 @@ class MainWindow(QMainWindow):
             return
         labels = list(LINK_TYPE_LABELS.values())
         keys = list(LINK_TYPE_LABELS.keys())
-        choice, ok = QInputDialog.getItem(
-            self, "Link Selected Files", f"Link {len(paths)} files as:", labels, 0, False
+        from app.ui.dialog_base import ask_item
+
+        choice, ok = ask_item(
+            self,
+            "Link Selected Files",
+            f"Link {len(paths)} files as",
+            labels,
+            current=0,
+            icon_name="link",
+            confirm_text="Link",
         )
         if not ok:
             return
@@ -2803,7 +2851,9 @@ class MainWindow(QMainWindow):
                 )
                 self.store.set_meta("last_backup_path", str(dest))
             except Exception as exc:
-                QMessageBox.warning(
+                from app.ui.dialog_base import show_warning
+
+                show_warning(
                     self,
                     "Auto-Backup Failed",
                     f"Could not back up DB and media to:\n{self.config.backup_dir}\n\n{exc}\n\n"

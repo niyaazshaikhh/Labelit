@@ -6,18 +6,15 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
-    QPushButton,
     QRadioButton,
-    QVBoxLayout,
     QWidget,
 )
 
@@ -28,7 +25,14 @@ from app.services.prompt_export import (
     execute_workspace_prompt_plan,
     format_bytes,
 )
-from app.ui.icons import lucide_icon
+from app.ui.dialog_base import (
+    StyledDialog,
+    StyledProgressDialog,
+    field_label,
+    make_action_button,
+    make_section,
+    show_warning,
+)
 
 
 def _looks_inside_git_outside_output(folder: Path) -> bool:
@@ -103,8 +107,8 @@ class _PromptExportWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class SavePromptDialog(QDialog):
-    """One window for Save Prompt: name, remembered save location + Browse, and 2 modes."""
+class SavePromptDialog(StyledDialog):
+    """One window for Export: name, remembered save location + Browse, and optional mode."""
 
     def __init__(
         self,
@@ -115,115 +119,100 @@ class SavePromptDialog(QDialog):
         *,
         fixed_mode: str | None = None,  # "references" | "resources" | None (legacy radio)
     ):
-        super().__init__(parent)
         self._plan = plan
         self._fixed_mode = fixed_mode if fixed_mode in ("references", "resources") else None
         if self._fixed_mode == "resources":
             title_txt = "Export with Resources"
+            subtitle_txt = "Portable copies · Relative paths only · Never overwrites"
+            hdr_icon = "folder-output"
         elif self._fixed_mode == "references":
             title_txt = "Export with References"
+            subtitle_txt = "Paths only · Originals are never modified or overwritten"
+            hdr_icon = "file-text"
         else:
             title_txt = "Save Prompt"
-        self.setWindowTitle(title_txt)
-        self.setMinimumWidth(520)
+            subtitle_txt = "Originals are never modified or overwritten"
+            hdr_icon = "save"
+        super().__init__(title_txt, subtitle_txt, hdr_icon, parent=parent)
         self.setModal(True)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(10)
-
-        # Name
-        lay.addWidget(QLabel("<b>Name</b>"))
+        # Section 1: Output
+        sec_out, out_l = make_section("folder-output", "Output")
+        form = QFormLayout()
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.name_edit = QLineEdit(default_name)
         self.name_edit.setPlaceholderText("Prompt folder name")
-        lay.addWidget(self.name_edit)
+        form.addRow(field_label("tag", "Name", "Folder name created inside your save location"), self.name_edit)
 
-        # Save location + Browse
-        lay.addWidget(QLabel("<b>Save location</b>"))
         loc_row = QHBoxLayout()
         loc_row.setSpacing(6)
         self.dir_edit = QLineEdit(initial_dir)
         self.dir_edit.setPlaceholderText("Choose folder where the prompt folder will be saved")
-        self.browse_btn = QPushButton("Browse…")
-        self.browse_btn.setIcon(lucide_icon("folder-open", size=14))
+        self.browse_btn = make_action_button("Browse…", "folder-open", tooltip="Choose save folder")
         self.browse_btn.clicked.connect(self._browse_dir)
         loc_row.addWidget(self.dir_edit, 1)
         loc_row.addWidget(self.browse_btn)
-        lay.addLayout(loc_row)
+        form.addRow(field_label("folder", "Location", "Remembered between exports"), loc_row)
+        out_l.addLayout(form)
 
         self.git_warn_label = QLabel("")
+        self.git_warn_label.setObjectName("dlgWarn")
         self.git_warn_label.setWordWrap(True)
-        self.git_warn_label.setStyleSheet("color: #E5B567; font-size: 8.5pt;")
         self.git_warn_label.setVisible(False)
-        lay.addWidget(self.git_warn_label)
+        out_l.addWidget(self.git_warn_label)
+        self.body_layout.addWidget(sec_out)
 
-        # Two choices (hidden when opened via a dedicated Export button)
-        mode_hdr = QLabel("<b>Choose how to save</b>")
-        self.radio_refs = QRadioButton("Save with References")
+        # Optional mode chooser (hidden when opened via a dedicated Export button)
+        sec_mode, mode_l = make_section("layers", "Mode")
+        self.radio_refs = QRadioButton("Save with References (paths only)")
         self.radio_refs.setChecked(self._fixed_mode != "resources")
         refs_desc = QLabel(
-            "Saves <code>prompt.md</code> with the original file paths and an <code>images/</code> folder "
-            "for pasted and marked screenshots. No design files are copied."
+            "Saves prompt.md with original file paths and images/ for screenshots. No design files are copied."
         )
+        refs_desc.setObjectName("dlgMuted")
         refs_desc.setWordWrap(True)
-        refs_desc.setStyleSheet("color: #A0A0A0; font-size: 8.5pt; margin-left: 22px;")
 
-        self.radio_res = QRadioButton("Save with Resources")
+        self.radio_res = QRadioButton("Save with Resources (portable copy)")
         self.radio_res.setChecked(self._fixed_mode == "resources")
         res_desc = QLabel(
-            "Also copies every file the prompt uses into a <code>resources/</code> folder. "
-            "All saved files use relative paths only (no original paths), so the whole folder can be moved."
+            "Copies every file into resources/ with relative paths only so the whole folder can be moved."
         )
+        res_desc.setObjectName("dlgMuted")
         res_desc.setWordWrap(True)
-        res_desc.setStyleSheet("color: #A0A0A0; font-size: 8.5pt; margin-left: 22px;")
+        mode_l.addWidget(self.radio_refs)
+        mode_l.addWidget(refs_desc)
+        mode_l.addWidget(self.radio_res)
+        mode_l.addWidget(res_desc)
+        sec_mode.setVisible(self._fixed_mode is None)
+        self.body_layout.addWidget(sec_mode)
 
-        show_mode_picker = self._fixed_mode is None
-        for w in (mode_hdr, self.radio_refs, refs_desc, self.radio_res, res_desc):
-            w.setVisible(show_mode_picker)
-        lay.addWidget(mode_hdr)
-        lay.addWidget(self.radio_refs)
-        lay.addWidget(refs_desc)
-        if show_mode_picker:
-            lay.addSpacing(4)
-        lay.addWidget(self.radio_res)
-        lay.addWidget(res_desc)
-
-        # Phase 4 extra bundle outputs (checked by default)
-        lay.addSpacing(4)
-        lay.addWidget(QLabel("<b>Also include</b>"))
+        # Section 2: Include
+        sec_inc, inc_l = make_section("layers", "Include")
         self.chk_report_pdf = QCheckBox("report.pdf — readable report with previews && numbered legends")
         self.chk_report_pdf.setChecked(True)
         self.chk_labels_jsonl = QCheckBox("labels.jsonl — structured training data (schema v0.2)")
         self.chk_labels_jsonl.setChecked(True)
-        lay.addWidget(self.chk_report_pdf)
-        lay.addWidget(self.chk_labels_jsonl)
+        inc_l.addWidget(self.chk_report_pdf)
+        inc_l.addWidget(self.chk_labels_jsonl)
+        self.body_layout.addWidget(sec_inc)
 
-        # Live size / missing summary
+        # Summary strip
         self.summary_label = QLabel("")
+        self.summary_label.setObjectName("dlgSummary")
         self.summary_label.setWordWrap(True)
-        self.summary_label.setStyleSheet(
-            "border: 1px solid #3A3A3A; border-radius: 5px; padding: 8px 10px; font-size: 9pt;"
-        )
-        lay.addWidget(self.summary_label)
+        self.body_layout.addWidget(self.summary_label)
 
-        hint = QLabel("Originals are never modified. Earlier output folders are never overwritten.")
-        hint.setStyleSheet("color: #8E8E8E; font-size: 8pt;")
-        lay.addWidget(hint)
-
-        # Buttons
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        self.cancel_btn = QPushButton("Cancel")
+        # Footer
+        self.set_footer_hint("Safe export · Never overwrites", "circle-check", "#73C991")
+        self.footer_layout.addStretch(1)
+        self.cancel_btn = make_action_button("Cancel", "x")
         self.cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton(title_txt)
-        self.save_btn.setObjectName("primaryBtn")
-        self.save_btn.setDefault(True)
-        btn_icon = "folder-output" if self._fixed_mode == "resources" else "file-text"
-        self.save_btn.setIcon(lucide_icon(btn_icon if self._fixed_mode else "save", size=14, color="#FFFFFF"))
+        self.save_btn = make_action_button(title_txt, hdr_icon, primary=True, default=True)
         self.save_btn.clicked.connect(self._on_save_clicked)
-        btn_row.addWidget(self.cancel_btn)
-        btn_row.addWidget(self.save_btn)
-        lay.addLayout(btn_row)
+        self.footer_layout.addWidget(self.cancel_btn)
+        self.footer_layout.addWidget(self.save_btn)
+        self.set_preferred_size(560, None)
 
         self.radio_refs.toggled.connect(self._update_summary)
         self.radio_res.toggled.connect(self._update_summary)
@@ -290,7 +279,7 @@ class SavePromptDialog(QDialog):
     def _on_save_clicked(self) -> None:
         raw_dir = self.dir_edit.text().strip()
         if not raw_dir:
-            QMessageBox.warning(self, "Save Location Required", "Choose a folder to save the prompt into.")
+            show_warning(self, "Save Location Required", "Choose a folder to save the export into.")
             return
         self.accept()
 
@@ -351,13 +340,12 @@ def run_prompt_export_with_progress(
             return "error", str(exc)
 
     total_kb = max(1, (int(plan["total_bytes"]) + 1023) // 1024)
-    prog = QProgressDialog("Preparing files to copy…", "Cancel", 0, total_kb, parent)
-    prog.setWindowTitle("Saving Prompt with Resources")
-    prog.setWindowModality(Qt.WindowModality.WindowModal)
-    prog.setMinimumDuration(0)
-    prog.setMinimumWidth(420)
-    prog.setAutoClose(False)
-    prog.setAutoReset(False)
+    prog = StyledProgressDialog(
+        "Exporting with Resources",
+        "Preparing files to copy…",
+        maximum=total_kb,
+        parent=parent,
+    )
     prog.setValue(0)
 
     worker = _PromptExportWorker(

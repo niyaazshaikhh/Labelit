@@ -24,49 +24,70 @@ from PySide6.QtWidgets import (
 
 from app.db.mentions import extract_ref_ids, note_plain_display
 from app.db.store import JOB_STEP_LABEL_MAP, LINK_TYPE_LABELS, DataStore
+from app.ui.dialog_base import (
+    StyledDialog,
+    ask_item,
+    field_label,
+    make_action_button,
+    make_section,
+    show_info,
+    show_warning,
+)
 from app.ui.icons import lucide_icon
 
 
-class AddLinkDialog(QDialog):
+class AddLinkDialog(StyledDialog):
     """Search tracked files and create a typed link."""
 
     def __init__(self, store: DataStore, current_file_id: str, parent: QWidget | None = None):
-        super().__init__(parent)
+        super().__init__(
+            "Link to Another File",
+            "Connect related designs, revisions, or production steps",
+            "link",
+            parent=parent,
+        )
         self.store = store
         self.current_file_id = current_file_id
-        self.setWindowTitle("Link to Another File")
-        self.resize(460, 400)
 
-        lay = QVBoxLayout(self)
+        sec, sl = make_section("link", "Relationship")
         form = QFormLayout()
+        form.setSpacing(7)
         self.type_combo = QComboBox()
         for key, label in LINK_TYPE_LABELS.items():
             self.type_combo.addItem(label, key)
         self.type_combo.currentIndexChanged.connect(self._toggle_custom)
-        form.addRow("Link type:", self.type_combo)
+        form.addRow(field_label("link", "Link type"), self.type_combo)
 
         self.custom_edit = QLineEdit()
-        self.custom_edit.setPlaceholderText("Custom link label...")
+        self.custom_edit.setPlaceholderText("Custom link label…")
         self.custom_edit.setEnabled(False)
-        form.addRow("Custom label:", self.custom_edit)
+        form.addRow(field_label("tag", "Custom label"), self.custom_edit)
 
         self.note_edit = QLineEdit()
-        self.note_edit.setPlaceholderText("Optional note about this relationship...")
-        form.addRow("Note:", self.note_edit)
-        lay.addLayout(form)
+        self.note_edit.setPlaceholderText("Optional note about this relationship…")
+        form.addRow(field_label("message-square", "Note"), self.note_edit)
+        sl.addLayout(form)
+        self.body_layout.addWidget(sec)
 
+        sec_t, tl = make_section("search", "Target File")
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search tracked files by name, brand, or note...")
+        self.search_edit.setPlaceholderText("Search tracked files by name, brand, or note…")
+        self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._reload_candidates)
-        lay.addWidget(self.search_edit)
+        tl.addWidget(self.search_edit)
 
         self.list_widget = QListWidget()
-        lay.addWidget(self.list_widget, 1)
+        tl.addWidget(self.list_widget, 1)
+        self.body_layout.addWidget(sec_t, 1)
 
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self._accept)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        self.footer_layout.addStretch(1)
+        cancel_btn = make_action_button("Cancel", "x")
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = make_action_button("Add Link", "link", primary=True, default=True)
+        ok_btn.clicked.connect(self._accept)
+        self.footer_layout.addWidget(cancel_btn)
+        self.footer_layout.addWidget(ok_btn)
+        self.set_preferred_size(500, 480)
 
         self._reload_candidates()
 
@@ -87,7 +108,7 @@ class AddLinkDialog(QDialog):
     def _accept(self) -> None:
         item = self.list_widget.currentItem()
         if item is None:
-            QMessageBox.information(self, "Select a file", "Choose a target file to link to.")
+            show_info(self, "Select a File", "Choose a target file to link to.")
             return
         self.target_file_id = str(item.data(Qt.ItemDataRole.UserRole))
         self.link_type = str(self.type_combo.currentData())
@@ -273,12 +294,12 @@ class LinksPane(QWidget):
             return
         groups = self.store.list_groups()
         if not groups:
-            QMessageBox.information(self, "No jobs or groups", "Create a Job or Group in the left pane first.")
+            show_info(self, "No Jobs or Groups", "Create a Job or Group in the left pane first.")
             return
         labels = [f"[{'Job' if g['kind']=='job' else 'Group'}] {g['name']}" for g in groups]
-        from PySide6.QtWidgets import QInputDialog
-
-        choice, ok = QInputDialog.getItem(self, "Add to Job / Group", "Choose:", labels, 0, False)
+        choice, ok = ask_item(
+            self, "Add to Job / Group", "Choose job or group", labels, current=0, icon_name="briefcase", confirm_text="Add"
+        )
         if not ok:
             return
         target = groups[labels.index(choice)]
@@ -305,7 +326,7 @@ class LinksPane(QWidget):
                 self.refresh()
                 self.status_message.emit("Link added")
             except Exception as exc:
-                QMessageBox.warning(self, "Could not add link", str(exc))
+                show_warning(self, "Could Not Add Link", str(exc))
 
     def _open_group_item(self, item: QListWidgetItem) -> None:
         gid = item.data(Qt.ItemDataRole.UserRole)

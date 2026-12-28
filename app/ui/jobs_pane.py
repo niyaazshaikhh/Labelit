@@ -94,14 +94,18 @@ class GroupsListPane(QWidget):
         return str(item.data(Qt.ItemDataRole.UserRole)) if item else None
 
     def _create(self, kind: str) -> None:
-        title = "New Job" if kind == "job" else "New Named Group"
-        name, ok = QInputDialog.getText(self, title, f"{title} name:")
+        from app.ui.dialog_base import ask_text, show_warning
+
+        title = "New Job" if kind == "job" else "New Group"
+        name, ok = ask_text(
+            self, title, f"{title} name", icon_name="briefcase" if kind == "job" else "layers", confirm_text="Create"
+        )
         if not ok or not name.strip():
             return
         try:
             g = self.store.create_group(name.strip(), kind=kind)
         except Exception as exc:
-            QMessageBox.warning(self, f"Could not create {kind}", str(exc))
+            show_warning(self, f"Could Not Create {kind.title()}", str(exc))
             return
         self.refresh()
         self.groups_changed.emit()
@@ -379,8 +383,10 @@ class JobBoardPane(QWidget):
             return
         paths = self.get_selected_explorer_paths()
         if not paths:
-            QMessageBox.information(
-                self, "No files selected", "Select one or more files in the Files tab first, or click '+ Browse Files...'."
+            from app.ui.dialog_base import show_info
+
+            show_info(
+                self, "No Files Selected", "Select one or more files in Files first, or click Browse Files…"
             )
             return
         added = self.store.add_files_to_group(self._group_id, paths)
@@ -405,13 +411,14 @@ class JobBoardPane(QWidget):
         g = self.store.get_group(self._group_id)
         if g is None:
             return
-        if (
-            QMessageBox.question(
-                self,
-                "Delete Job / Group",
-                f"Delete '{g['name']}'? (Original files and their individual labels are NOT deleted.)",
-            )
-            != QMessageBox.StandardButton.Yes
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
+            self,
+            "Delete Job / Group",
+            f"Delete '{g['name']}'?\n\nOriginal files and their individual labels are NOT deleted.",
+            confirm_text="Delete",
+            danger=True,
         ):
             return
         self.store.delete_group(self._group_id)
