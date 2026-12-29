@@ -46,26 +46,14 @@ from PySide6.QtWidgets import (
 from app import __version__
 from app.config import AppConfig
 from app.db.store import LINK_TYPE_LABELS, DataStore
-from app.services.backup import create_backup, restore_backup
 from app.services.corel_preview import CorelPreviewService
 from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw, open_in_default_app
-from app.services.prompt_export import (
-    collect_workspace_prompt_plan,
-    format_bytes,
-)
-from app.ui.quick_open_dialog import QuickOpenDialog
-from app.ui.save_prompt_dialog import SavePromptDialog, run_prompt_export_with_progress
 from app.ui.shortcuts import effective_shortcut, normalize_key_seq
-from app.ui.shortcuts_dialog import KeyboardShortcutsDialog
 from app.services.thumbnails import ThumbnailService
-from app.ui.command_palette import CommandEntry, CommandPaletteDialog
 from app.ui.animations import animate_opacity, cancel_animation, set_animation_mode
-from app.ui.dialogs import ElementTypesDialog, SettingsBackupDialog
 from app.ui.explorer_pane import ExplorerPane
-from app.ui.guide_dialog import QuickGuideDialog
 from app.ui.icons import app_window_icon, clear_icon_cache, lucide_icon, lucide_pixmap, set_default_icon_color
 from app.ui.inspector_pane import InspectorPane
-from app.ui.label_editor_dialog import LabelEditorDialog
 from app.ui.jobs_pane import GroupsListPane, JobBoardPane
 from app.ui.links_pane import LinksPane
 from app.ui.nav_pane import ExplorerNavPane
@@ -1244,6 +1232,8 @@ class MainWindow(QMainWindow):
 
     def _backup_now(self) -> None:
         try:
+            from app.services.backup import create_backup
+
             self.inspector.flush_save()
             self.job_board.flush_save()
             self.store.checkpoint()
@@ -1313,6 +1303,8 @@ class MainWindow(QMainWindow):
         self.explorer._show_path_editor()
 
     def _show_shortcuts_dialog(self) -> None:
+        from app.ui.shortcuts_dialog import KeyboardShortcutsDialog
+
         dlg = KeyboardShortcutsDialog(self.config.shortcut_overrides, parent=self)
         if dlg.exec():
             self.config.shortcut_overrides = dlg.get_overrides()
@@ -1829,6 +1821,7 @@ class MainWindow(QMainWindow):
         cur = self.center_stack.currentIndex()
         if cur == 4 and index != 4:
             self.shot_editor.flush_meta()
+            self.shot_editor.release_images()
             self.act_refresh.setEnabled(True)
             self.menu_annotate.menuAction().setVisible(False)
             self.center_stack.setCurrentIndex(index)
@@ -1850,6 +1843,7 @@ class MainWindow(QMainWindow):
             overlay.close_overlay()
         if self.center_stack.currentIndex() == 4:
             self.shot_editor.flush_meta()
+            self.shot_editor.release_images()
             self.act_refresh.setEnabled(True)
             self.menu_annotate.menuAction().setVisible(False)
         self._pre_editor_state = None
@@ -1938,6 +1932,7 @@ class MainWindow(QMainWindow):
             self.shot_editor.flush_meta()
             owner_kind = self.shot_editor._owner_kind
             owner_id = self.shot_editor._owner_id
+            self.shot_editor.release_images()
             self.act_refresh.setEnabled(True)
             self.menu_annotate.menuAction().setVisible(False)
             self.center_stack.setCurrentIndex(0)
@@ -2440,6 +2435,9 @@ class MainWindow(QMainWindow):
         self.nav_back()
 
     def _save_prompt_bundle(self, mode: str | None = None) -> None:
+        from app.services.prompt_export import collect_workspace_prompt_plan, format_bytes
+        from app.ui.save_prompt_dialog import SavePromptDialog, run_prompt_export_with_progress
+
         self.workspace_inspector.flush_save()
         self.shot_editor.flush_meta()
         self.inspector.flush_save()
@@ -2687,9 +2685,13 @@ class MainWindow(QMainWindow):
         self.workspace.copy_selected_file_to_clipboard(is_cut=False)
 
     def _show_quick_guide(self) -> None:
+        from app.ui.guide_dialog import QuickGuideDialog
+
         QuickGuideDialog(parent=self).exec()
 
     def _open_quick_open(self) -> None:
+        from app.ui.quick_open_dialog import QuickOpenDialog
+
         dlg = QuickOpenDialog(self.store, self.explorer.current_folder, parent=self)
         if not dlg.exec():
             return
@@ -2729,7 +2731,9 @@ class MainWindow(QMainWindow):
         self.return_to_files()
         self._show_temp_message(f"Opened Job '{group['name']}' in new Workspace ({len(paths)} file(s)).")
 
-    def _build_commands(self) -> list[CommandEntry]:
+    def _build_commands(self) -> list:
+        from app.ui.command_palette import CommandEntry
+
         ov = self.config.shortcut_overrides or {}
         return [
             CommandEntry("Save Prompt (current Workspace)", "Export", effective_shortcut("save_prompt", ov), self._save_prompt_bundle),
@@ -2766,12 +2770,18 @@ class MainWindow(QMainWindow):
         ]
 
     def _open_command_palette(self) -> None:
+        from app.ui.command_palette import CommandPaletteDialog
+
         CommandPaletteDialog(self._build_commands(), parent=self).exec()
 
     def _open_element_types(self) -> None:
+        from app.ui.dialogs import ElementTypesDialog
+
         ElementTypesDialog(self.store, parent=self).exec()
 
     def _open_label_panel_editor(self) -> None:
+        from app.ui.label_editor_dialog import LabelEditorDialog
+
         self.workspace_inspector.flush_save()
         self.inspector.flush_save()
         LabelEditorDialog(self.store, parent=self).exec()
@@ -2780,6 +2790,8 @@ class MainWindow(QMainWindow):
         self._show_temp_message("Label panel updated.")
 
     def _open_settings_backups(self) -> None:
+        from app.ui.dialogs import SettingsBackupDialog
+
         old_root = self.config.library_root
         old_theme = self.config.theme
         dlg = SettingsBackupDialog(
@@ -2800,6 +2812,8 @@ class MainWindow(QMainWindow):
                 self._show_temp_message(f"Library root updated to {self.config.library_root}")
 
     def _perform_restore(self, backup_folder: Path) -> None:
+        from app.services.backup import restore_backup
+
         self.inspector.flush_save()
         self.job_board.flush_save()
         self.store.close()
@@ -2902,6 +2916,8 @@ class MainWindow(QMainWindow):
 
         if self.config.auto_backup_on_close:
             try:
+                from app.services.backup import create_backup
+
                 dest = create_backup(
                     self.data_paths["db_path"],
                     self.data_paths["media_dir"],

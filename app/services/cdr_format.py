@@ -10,8 +10,6 @@ import io
 import zipfile
 from pathlib import Path
 
-from PIL import Image
-
 ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 # Ordered preference of thumbnail locations seen across CorelDRAW X4–2024+
@@ -81,6 +79,8 @@ def _pick_zip_thumbnail_member(names: list[str]) -> str | None:
 def _validate_and_normalize_image(data: bytes, max_size: int = 512) -> bytes | None:
     """Verify image bytes decode cleanly and return normalized PNG bytes."""
     try:
+        from PIL import Image
+
         with Image.open(io.BytesIO(data)) as img:
             img.load()
             if img.width < 1 or img.height < 1:

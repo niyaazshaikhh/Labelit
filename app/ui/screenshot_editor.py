@@ -1394,6 +1394,17 @@ class ScreenshotEditorPane(QWidget):
         self.item_saved_label.setText("Saved automatically")
         self.state_saved.emit(self._owner_kind, self._owner_id)
 
+    def release_images(self) -> None:
+        """Drop full-resolution canvas image & undo buffers after closing the editor."""
+        self.canvas._image = QImage()
+        self.canvas._temp_mark = None
+        self.canvas.update()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._marks.clear()
+        self._crop = None
+        self._source_path = None
+
     def open_item(self, owner_kind: str, owner_id: str, image_path: Path, title: str) -> None:
         self.flush_meta()
         self._owner_kind = owner_kind
@@ -1733,6 +1744,8 @@ class ScreenshotEditorPane(QWidget):
     def push_undo(self) -> None:
         self._undo_stack.append((copy.deepcopy(self._marks), copy.deepcopy(self._crop)))
         if len(self._undo_stack) > 50:
+            del self._undo_stack[:-50]
+        if len(self._undo_stack) > 50:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
 
@@ -1750,6 +1763,8 @@ class ScreenshotEditorPane(QWidget):
         if not self._redo_stack:
             return
         self._undo_stack.append((copy.deepcopy(self._marks), copy.deepcopy(self._crop)))
+        if len(self._undo_stack) > 50:
+            del self._undo_stack[:-50]
         self._marks, self._crop = self._redo_stack.pop()
         self._persist()
         self._refresh_marks_list()

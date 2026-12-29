@@ -209,6 +209,10 @@ class LargePreviewOverlay(QWidget):
 
     def close_overlay(self) -> None:
         self.hide()
+        # Release full-resolution pixmap immediately so heavy images don't linger in RAM
+        self._pixmap = QPixmap()
+        self.img_label.setPixmap(QPixmap())
+        self.img_label.clear()
         self.closed.emit()
 
 

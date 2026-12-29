@@ -954,8 +954,9 @@ class WorkspacePane(QWidget):
                                 Qt.TransformationMode.SmoothTransformation,
                             )
                             if pkey is not None:
-                                if len(self._shot_pix_cache) > 120:
-                                    self._shot_pix_cache.clear()
+                                if len(self._shot_pix_cache) >= 60:
+                                    for old_k in list(self._shot_pix_cache.keys())[:20]:
+                                        self._shot_pix_cache.pop(old_k, None)
                                 self._shot_pix_cache[pkey] = pix
                 fallback = "Image missing"
                 subtitle = "Pasted image"

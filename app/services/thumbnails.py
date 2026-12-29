@@ -6,9 +6,8 @@ import hashlib
 import io
 from pathlib import Path
 
-from PIL import Image
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPen
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPixmap, QPixmapCache, QPen
 from PySide6.QtSvg import QSvgRenderer
 
 from app.services.cdr_format import extract_cdr_thumbnail
@@ -124,7 +123,26 @@ def _render_svg_bytes(path: Path, size: int) -> bytes | None:
 
 
 def _render_raster_bytes(path: Path, size: int) -> bytes | None:
+    # Fast low-memory native Qt decode first (avoids eager PIL import & full-res buffers)
     try:
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        orig = reader.size()
+        if orig.isValid() and orig.width() > 0 and orig.height() > 0:
+            if orig.width() > size or orig.height() > size:
+                reader.setScaledSize(orig.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            if not img.isNull():
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                if img.save(buf, "PNG"):
+                    return bytes(buf.data())
+    except Exception:
+        pass
+    # Fallback to Pillow only for exotic formats Qt couldn't decode directly
+    try:
+        from PIL import Image
+
         with Image.open(path) as img:
             img.load()
             if img.mode not in ("RGB", "RGBA"):
@@ -234,12 +252,13 @@ class ThumbnailService(QObject):
     """Async thread-pooled thumbnail loader with generation cancellation & bounded cache."""
 
     thumbnail_ready = Signal(str, str, QIcon)  # (abs_path, cdr_format, icon)
-    _MAX_MEM_CACHE = 1500
+    _MAX_MEM_CACHE = 400
 
     def __init__(self, cache_dir: Path, parent: QObject | None = None):
         super().__init__(parent)
         self.cache_dir = cache_dir
         self.win_icons = WindowsIconService(parent=self)
+        QPixmapCache.setCacheLimit(32 * 1024)  # 32 MB global cap
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
         self._mem_cache: dict[str, QIcon] = {}
@@ -256,6 +275,7 @@ class ThumbnailService(QObject):
         key = str(path)
         cached = self._mem_cache.get(key)
         if cached is not None:
+            self._mem_cache[key] = self._mem_cache.pop(key)  # LRU touch
             return cached
         ext = path.suffix.lower()
         if enqueue and key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
@@ -303,9 +323,12 @@ class ThumbnailService(QObject):
         return self.win_icons.file_type_pixmap(ext, size=max(max_size.width(), max_size.height()))
 
     def _store_mem_cache(self, path_str: str, icon: QIcon) -> None:
-        if len(self._mem_cache) >= self._MAX_MEM_CACHE:
-            # Evict oldest ~250 entries to keep memory bounded
-            for old_key in list(self._mem_cache.keys())[:250]:
+        if path_str in self._mem_cache:
+            # Refresh LRU position
+            self._mem_cache.pop(path_str, None)
+        elif len(self._mem_cache) >= self._MAX_MEM_CACHE:
+            # Evict oldest 100 entries to keep memory strictly bounded
+            for old_key in list(self._mem_cache.keys())[:100]:
                 self._mem_cache.pop(old_key, None)
         self._mem_cache[path_str] = icon
 
