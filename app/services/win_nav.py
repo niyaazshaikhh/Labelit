@@ -187,6 +187,25 @@ def fetch_wsl_distros() -> list[str]:
         return []
 
 
+def format_drive_label(letter: str, dtype: int, volume_name: str = "", remote: str = "") -> str:
+    """Return a clean Explorer-style drive display name with no blank label prefix."""
+    ltr = (letter or "").strip().rstrip(":\\/").upper()
+    vol = (volume_name or "").strip()
+    rem = (remote or "").strip()
+    if dtype == 3:  # DRIVE_FIXED
+        return f"{vol} ({ltr}:)" if vol else f"Local Disk ({ltr}:)"
+    if dtype == 2:  # DRIVE_REMOVABLE
+        return f"{vol} ({ltr}:)" if vol else f"Removable Disk ({ltr}:)"
+    if dtype == 4:  # DRIVE_REMOTE
+        if rem:
+            parts = rem.strip("\\").split("\\")
+            if len(parts) >= 2:
+                return f"{parts[-1]} ({parts[0]}) ({ltr}:)"
+            return f"{rem} ({ltr}:)"
+        return f"{vol} ({ltr}:)" if vol else f"Network Drive ({ltr}:)"
+    return f"{vol} ({ltr}:)" if vol else f"Drive ({ltr}:)"
+
+
 def get_local_and_mapped_drives() -> list[dict[str, str]]:
     """Return local and mapped network drives using Windows PowerShell / Win32 API."""
     if sys.platform != "win32":
@@ -210,21 +229,15 @@ def get_local_and_mapped_drives() -> list[dict[str, str]]:
             if WNetGetConnectionW(wintypes.LPCWSTR(f"{letter}:"), buf, ctypes.byref(size)) == 0:
                 remote = buf.value
         kind = "network" if dtype == 4 else ("removable" if dtype == 2 else "local")
-        label = f"({letter}:)"
-        # Try fast volume label for local fixed drives only (avoid stalling SMB)
-        if dtype == 3:
+        vol_name = ""
+        # Try fast volume label for local fixed/removable drives only (avoid stalling SMB)
+        if dtype in (2, 3):
             vol = ctypes.create_unicode_buffer(256)
             if ctypes.windll.kernel32.GetVolumeInformationW(
                 wintypes.LPCWSTR(root), vol, 256, None, None, None, None, 0
             ):
-                if vol.value:
-                    label = f"{vol.value} ({letter}:)"
-        elif remote:
-            parts = remote.strip("\\").split("\\")
-            if len(parts) >= 2:
-                label = f"{parts[-1]} ({parts[0]}) ({letter}:)"
-            else:
-                label = f"{remote} ({letter}:)"
+                vol_name = vol.value
+        label = format_drive_label(letter, dtype, volume_name=vol_name, remote=remote)
         drives.append({"name": label, "path": root, "kind": kind, "remote": remote})
     return drives
 

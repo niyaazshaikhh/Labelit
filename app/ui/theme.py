@@ -102,6 +102,17 @@ _LIGHT = {
     "dlg_btn_bg": "#FFFFFF",
     "dlg_btn_hover": "#EEF2F6",
     "dlg_btn_border": "#CBD5E1",
+    "nav_hover_bg": "#E8EEF5",
+    "nav_active_bg": "#E3EFFA",
+    "nav_active_accent": "#0078D4",
+    "nav_focus_ring": "#0078D4",
+    "nav_active_focused_bg": "#CCE5FF",
+    "nav_active_focused_fg": "#0F172A",
+    "nav_guide": "#D8DEE6",
+    "nav_divider": "#CBD5E1",
+    "nav_pin_fg": "#94A3B8",
+    "nav_pin_hover_fg": "#334155",
+    "nav_disabled_fg": "#94A3B8",
 }
 
 # Exact VS Code "Dark Modern" palette
@@ -154,6 +165,17 @@ _DARK = {
     "dlg_btn_bg": "#2A2D2E",
     "dlg_btn_hover": "#34383A",
     "dlg_btn_border": "#3C3C3C",
+    "nav_hover_bg": "#2A2D2E",
+    "nav_active_bg": "#1B2A38",
+    "nav_active_accent": "#0078D4",
+    "nav_focus_ring": "#0078D4",
+    "nav_active_focused_bg": "#04395E",
+    "nav_active_focused_fg": "#FFFFFF",
+    "nav_guide": "#333333",
+    "nav_divider": "#2B2B2B",
+    "nav_pin_fg": "#6E7681",
+    "nav_pin_hover_fg": "#CCCCCC",
+    "nav_disabled_fg": "#5A5A5A",
 }
 
 
@@ -348,12 +370,48 @@ QTreeView {{
     background-color: {c["side"]};
     border: none;
 }}
+QTreeView#explorerTree {{
+    background-color: {c["side"]};
+    border: none;
+    outline: 0;
+    show-decoration-selected: 0;
+}}
+QTreeView#explorerTree::item {{
+    background-color: transparent;
+    border: none;
+    padding: 0px;
+}}
+QTreeView#explorerTree::item:selected,
+QTreeView#explorerTree::item:hover:!selected {{
+    background-color: transparent;
+}}
 QTreeView::item:selected, QTableWidget::item:selected, QListWidget::item:selected {{
     background-color: {c["sel_bg"]};
     color: {c["sel_text"]};
 }}
 QTreeView::item:hover:!selected, QTableWidget::item:hover:!selected {{
     background-color: {c["hover_bg"]};
+}}
+QPushButton#explorerHdrBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 0px;
+    min-width: 20px;
+    max-width: 20px;
+    min-height: 20px;
+    max-height: 20px;
+}}
+QPushButton#explorerHdrBtn:hover {{
+    background-color: {c["hover_bg"]};
+    border-color: transparent;
+}}
+QPushButton#explorerHdrBtn:pressed {{
+    background-color: {c["sel_bg"]};
+    border-color: transparent;
+}}
+QPushButton#explorerHdrBtn:focus {{
+    border: 1px solid {c["nav_focus_ring"]};
 }}
 QHeaderView::section {{
     background-color: {c["side"]};

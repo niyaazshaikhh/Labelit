@@ -10,9 +10,11 @@ from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, 
 from PySide6.QtGui import (
     QAction,
     QCursor,
+    QFontMetrics,
     QKeySequence,
     QMouseEvent,
     QNativeGestureEvent,
+    QPainter,
     QShortcut,
     QWheelEvent,
 )
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -33,7 +36,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
+    QSplitterHandle,
     QStackedWidget,
     QStatusBar,
     QTableWidget,
@@ -440,6 +445,181 @@ class _ExportCheckTask(QRunnable):
         self.signals.finished.emit(missing_ids)
 
 
+_EXPLORER_MIN_WIDTH = 180
+_EXPLORER_MAX_WIDTH = 480
+_EXPLORER_DEFAULT_WIDTH = 215
+_EXPLORER_MAX_RATIO = 0.40
+
+
+class _ExplorerSplitterHandle(QSplitterHandle):
+    """Splitter handle with explicit col-resize cursor and double-click reset."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: "_ExplorerSplitter"):
+        super().__init__(orientation, parent)
+        if orientation == Qt.Orientation.Horizontal:
+            self.setCursor(Qt.CursorShape.SplitHCursor)
+        else:
+            self.setCursor(Qt.CursorShape.SplitVCursor)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        splitter = self.splitter()
+        if isinstance(splitter, _ExplorerSplitter):
+            idx = splitter.indexOfHandle(self)
+            splitter.handle_double_clicked.emit(idx)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class _ExplorerSplitter(QSplitter):
+    """Horizontal splitter exposing double-click reset on its dividers."""
+
+    handle_double_clicked = Signal(int)
+
+    def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None):
+        super().__init__(orientation, parent)
+        self.setHandleWidth(4)
+
+    def createHandle(self) -> QSplitterHandle:  # noqa: N802
+        return _ExplorerSplitterHandle(self.orientation(), self)
+
+    def indexOfHandle(self, target: QSplitterHandle) -> int:
+        for i in range(1, self.count()):
+            if self.handle(i) is target:
+                return i
+        return -1
+
+
+class _ElidingStatusLabel(QLabel):
+    """Status-bar label that elides long text cleanly and preserves full text in tooltip."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__("", parent)
+        self._full_text = ""
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def setFullText(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text if self._full_text else "")
+        self.update()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.setFullText(text)
+        super().setText(text)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self._full_text:
+            return
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.setFont(self.font())
+        fm = QFontMetrics(self.font())
+        rect = self.contentsRect().adjusted(2, 0, -4, 0)
+        elided = fm.elidedText(self._full_text, Qt.TextElideMode.ElideRight, max(0, rect.width()))
+        painter.drawText(
+            rect,
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextSingleLine),
+            elided,
+        )
+        painter.end()
+
+
+class _ExplorerHeader(QWidget):
+    """Compact EXPLORER header with hover-revealed quiet action buttons."""
+
+    reveal_requested = Signal()
+    collapse_all_requested = Signal()
+    refresh_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._hovered = False
+        self.setMouseTracking(True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 0, 2, 0)
+        lay.setSpacing(4)
+
+        self.folder_ico = QLabel()
+        self.folder_ico.setPixmap(lucide_pixmap("folder", color="#8B8B8B", size=12))
+        self.folder_ico.setFixedSize(14, 14)
+        self.folder_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.folder_ico)
+
+        self.title_label = QLabel("EXPLORER")
+        self.title_label.setObjectName("sectionHdr")
+        lay.addWidget(self.title_label)
+        lay.addStretch(1)
+
+        self.actions_wrap = QWidget(self)
+        aw_lay = QHBoxLayout(self.actions_wrap)
+        aw_lay.setContentsMargins(0, 0, 0, 0)
+        aw_lay.setSpacing(1)
+
+        self.reveal_btn = self._make_btn("locate-fixed", "Reveal Active Folder")
+        self.reveal_btn.clicked.connect(self.reveal_requested.emit)
+        self.collapse_btn = self._make_btn("chevrons-down-up", "Collapse All Folders")
+        self.collapse_btn.clicked.connect(self.collapse_all_requested.emit)
+        self.refresh_btn = self._make_btn("refresh-cw", "Refresh Explorer")
+        self.refresh_btn.clicked.connect(self.refresh_requested.emit)
+
+        for b in (self.reveal_btn, self.collapse_btn, self.refresh_btn):
+            aw_lay.addWidget(b)
+        self._actions_fx = QGraphicsOpacityEffect(self.actions_wrap)
+        self._actions_fx.setOpacity(0.0)
+        self.actions_wrap.setGraphicsEffect(self._actions_fx)
+        lay.addWidget(self.actions_wrap)
+        self.installEventFilter(self)
+        for b in (self.reveal_btn, self.collapse_btn, self.refresh_btn):
+            b.installEventFilter(self)
+
+    def _make_btn(self, icon_name: str, tooltip: str) -> QPushButton:
+        b = QPushButton()
+        b.setObjectName("explorerHdrBtn")
+        b.setIcon(lucide_icon(icon_name, size=13))
+        b.setFixedSize(20, 20)
+        b.setToolTip(tooltip)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        return b
+
+    def actions_opacity(self) -> float:
+        return float(self._actions_fx.opacity())
+
+    def _sync_actions_opacity(self) -> None:
+        has_focus = any(
+            b.hasFocus() for b in (self.reveal_btn, self.collapse_btn, self.refresh_btn)
+        )
+        self._actions_fx.setOpacity(1.0 if (self._hovered or has_focus) else 0.0)
+
+    def set_hovered(self, hovered: bool) -> None:
+        self._hovered = bool(hovered)
+        self._sync_actions_opacity()
+
+    def apply_icons(self, muted_color: str, text_color: str) -> None:
+        self.folder_ico.setPixmap(lucide_pixmap("folder", color=muted_color, size=12))
+        self.reveal_btn.setIcon(lucide_icon("locate-fixed", color=text_color, size=13))
+        self.collapse_btn.setIcon(lucide_icon("chevrons-down-up", color=text_color, size=13))
+        self.refresh_btn.setIcon(lucide_icon("refresh-cw", color=text_color, size=13))
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self._sync_actions_opacity()
+        return super().eventFilter(obj, event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._sync_actions_opacity()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._sync_actions_opacity()
+        super().leaveEvent(event)
+
+
 class MainWindow(QMainWindow):
     """Clean 3-column VS Code Dark Modern window with no top toolbar."""
 
@@ -524,24 +704,19 @@ class MainWindow(QMainWindow):
 
         self.left_panel = QWidget()
         self.left_panel.setObjectName("sidePanel")
-        self.left_panel.setMinimumWidth(195)
+        self.left_panel.setMinimumWidth(_EXPLORER_MIN_WIDTH)
+        self.left_panel.setMaximumWidth(_EXPLORER_MAX_WIDTH)
         left_lay = QVBoxLayout(self.left_panel)
-        left_lay.setContentsMargins(6, 6, 4, 6)
+        left_lay.setContentsMargins(4, 6, 2, 0)
         left_lay.setSpacing(4)
 
-        f_hdr_row = QHBoxLayout()
-        f_hdr_row.setContentsMargins(2, 0, 2, 0)
-        f_hdr_row.setSpacing(5)
-        f_ico = QLabel()
-        f_ico.setPixmap(lucide_pixmap("folder", color="#8B8B8B", size=12))
-        f_ico.setFixedSize(14, 14)
-        f_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        f_hdr_row.addWidget(f_ico)
-        f_hdr = QLabel("EXPLORER")
-        f_hdr.setObjectName("sectionHdr")
-        f_hdr_row.addWidget(f_hdr)
-        f_hdr_row.addStretch()
-        left_lay.addLayout(f_hdr_row)
+        self.explorer_header = _ExplorerHeader(self.left_panel)
+        self.explorer_header.reveal_requested.connect(self.nav_pane.reveal_active)
+        self.explorer_header.collapse_all_requested.connect(self.nav_pane.collapse_all)
+        self.explorer_header.refresh_requested.connect(
+            lambda: self.nav_pane.refresh_windows_lists(force_rebuild=True)
+        )
+        left_lay.addWidget(self.explorer_header)
         left_lay.addWidget(self.nav_pane, 1)
 
         # MIDDLE STACK:
@@ -667,7 +842,8 @@ class MainWindow(QMainWindow):
         right_lay.addWidget(self.workspace_inspector, 1)
 
         self.center_stack.setMinimumWidth(420)
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._clamping_splitter = False
+        self.splitter = _ExplorerSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.addWidget(self.left_panel)
         self.splitter.addWidget(self.center_stack)
@@ -679,7 +855,8 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 3)
         self.splitter.setStretchFactor(2, 1)
         self.splitter.setSizes(self._sanitize_splitter_sizes(config.splitter_sizes))
-        self.splitter.splitterMoved.connect(lambda _p, _i: cancel_animation(self.splitter, "splitter"))
+        self.splitter.splitterMoved.connect(self._on_main_splitter_moved)
+        self.splitter.handle_double_clicked.connect(self._on_splitter_handle_double_clicked)
         self.mid_splitter.splitterMoved.connect(lambda _p, _i: cancel_animation(self.mid_splitter, "splitter"))
 
         # Slim vertical restore strips shown ONLY when left or right panel is hidden
@@ -1418,18 +1595,19 @@ class MainWindow(QMainWindow):
         self.apply_shortcuts()
 
     def _build_status_bar(self) -> None:
-        from PySide6.QtWidgets import QSizePolicy
-
         bar = QStatusBar()
         bar.setMinimumHeight(22)
         bar.setMaximumHeight(36)
         bar.setSizeGripEnabled(False)
         bar.setStyleSheet("QStatusBar { font-size: 8pt; padding: 0 4px; } QStatusBar::item { border: none; }")
         self.setStatusBar(bar)
-        self.count_label = QLabel("")
-        self.count_label.setMinimumWidth(0)
-        self.count_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        bar.messageChanged.connect(lambda msg: self.count_label.setVisible(not msg))
+        self.count_label = _ElidingStatusLabel(bar)
+        self.status_msg_label = _ElidingStatusLabel(bar)
+        self.status_msg_label.setVisible(False)
+        self._status_msg_timer = QTimer(self)
+        self._status_msg_timer.setSingleShot(True)
+        self._status_msg_timer.timeout.connect(self._clear_temp_message)
+        bar.messageChanged.connect(self._on_statusbar_raw_message_changed)
         self.zoom_badge = QLabel("")
         self.zoom_badge.setStyleSheet(
             "color: #4FC1FF; background-color: #04395E; border: 1px solid #0078D4; "
@@ -1457,6 +1635,7 @@ class MainWindow(QMainWindow):
         ol.addWidget(off_ico)
         ol.addWidget(off_txt)
         off_row.setToolTip("Fully offline — no cloud or telemetry. Original files are never modified.")
+        bar.addWidget(self.status_msg_label, 1)
         bar.addWidget(self.count_label, 1)
         bar.addPermanentWidget(self.autosave_label)
         bar.addPermanentWidget(off_row)
@@ -1547,6 +1726,10 @@ class MainWindow(QMainWindow):
                 self._apply_menu_icons()
             if getattr(self, "_workflow_canvas", None) is not None:
                 self._workflow_canvas.apply_theme()
+            if hasattr(self, "nav_pane"):
+                self.nav_pane.apply_theme(eff)
+            if hasattr(self, "explorer_header"):
+                self.explorer_header.apply_icons(colors["muted"], colors["text"])
             if hasattr(self, "home_layout_action"):
                 ic_sz = max(12, int(round(14 * ui_scale)))
                 self.home_layout_action.setIcon(lucide_icon("house", size=ic_sz))
@@ -1638,14 +1821,70 @@ class MainWindow(QMainWindow):
         self._apply_current_theme()
         self._show_temp_message(f"Theme: {mode}")
 
+    def _explorer_max_width(self) -> int:
+        viewport_w = self.splitter.width() if hasattr(self, "splitter") and self.splitter.width() > 0 else self.width()
+        return max(_EXPLORER_MIN_WIDTH, min(_EXPLORER_MAX_WIDTH, int(viewport_w * _EXPLORER_MAX_RATIO)))
+
+    def _clamp_explorer_width(self) -> None:
+        if not hasattr(self, "left_panel") or not hasattr(self, "splitter"):
+            return
+        max_left = self._explorer_max_width()
+        self.left_panel.setMinimumWidth(_EXPLORER_MIN_WIDTH)
+        self.left_panel.setMaximumWidth(max_left)
+        if self._clamping_splitter or not self.left_panel.isVisible():
+            return
+        sizes = self.splitter.sizes()
+        if len(sizes) != 3:
+            return
+        left, mid, right = sizes
+        clamped_left = max(_EXPLORER_MIN_WIDTH, min(max_left, left))
+        if clamped_left != left:
+            delta = left - clamped_left
+            self._clamping_splitter = True
+            try:
+                self.splitter.setSizes([clamped_left, max(360, mid + delta), right])
+            finally:
+                self._clamping_splitter = False
+
+    def _on_main_splitter_moved(self, _pos: int, _index: int) -> None:
+        cancel_animation(self.splitter, "splitter")
+        self._clamp_explorer_width()
+
+    def _on_splitter_handle_double_clicked(self, index: int) -> None:
+        if index != 1 or not self.left_panel.isVisible():
+            return
+        sizes = self.splitter.sizes()
+        if len(sizes) != 3:
+            return
+        max_left = self._explorer_max_width()
+        target_left = max(_EXPLORER_MIN_WIDTH, min(max_left, _EXPLORER_DEFAULT_WIDTH))
+        delta = sizes[0] - target_left
+        new_sizes = [target_left, max(360, sizes[1] + delta), sizes[2]]
+        self._clamping_splitter = True
+        try:
+            self.splitter.setSizes(new_sizes)
+        finally:
+            self._clamping_splitter = False
+        self.config.splitter_sizes = self.splitter.sizes()
+        self.config.save(self.data_paths["root"])
+        self._show_temp_message(f"Explorer width reset to {target_left}px.", 2200)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._clamp_explorer_width()
+
     @staticmethod
     def _sanitize_splitter_sizes(sizes: list[int] | None) -> list[int]:
-        default = [215, 835, 370]
+        default = [_EXPLORER_DEFAULT_WIDTH, 835, 370]
         if not sizes or len(sizes) != 3:
             return default
         left, mid, right = int(sizes[0]), int(sizes[1]), int(sizes[2])
-        if left < 160 or mid < 360 or right < 300:
+        if left < _EXPLORER_MIN_WIDTH or mid < 360 or right < 300:
             return default
+        if left > _EXPLORER_MAX_WIDTH:
+            excess = left - _EXPLORER_MAX_WIDTH
+            left = _EXPLORER_MAX_WIDTH
+            mid += excess
         return [left, mid, right]
 
     @staticmethod
@@ -3140,8 +3379,31 @@ class MainWindow(QMainWindow):
             f"{total}  ·  {selected} sel" + (f"  ·  {ws_name}: {ws_count}" if ws_name else "")
         )
 
+    def _on_statusbar_raw_message_changed(self, msg: str) -> None:
+        if msg:
+            self.statusBar().clearMessage()
+            self._show_temp_message(msg)
+
+    def _clear_temp_message(self) -> None:
+        if hasattr(self, "status_msg_label"):
+            self.status_msg_label.setFullText("")
+            self.status_msg_label.setVisible(False)
+        if hasattr(self, "count_label"):
+            self.count_label.setVisible(True)
+
     def _show_temp_message(self, msg: str, ms: int = 4000) -> None:
-        self.statusBar().showMessage(msg, ms)
+        text = str(msg or "").strip()
+        if not text:
+            self._clear_temp_message()
+            return
+        if hasattr(self, "status_msg_label"):
+            self.status_msg_label.setFullText(text)
+            self.status_msg_label.setVisible(True)
+            if hasattr(self, "count_label"):
+                self.count_label.setVisible(False)
+            self._status_msg_timer.start(max(500, int(ms)))
+        else:
+            self.statusBar().showMessage(text, ms)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
