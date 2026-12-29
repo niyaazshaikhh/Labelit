@@ -9,12 +9,28 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
 _LOG = logging.getLogger(__name__)
 
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QMimeData,
+    QObject,
+    QPoint,
+    QPointF,
+    QRectF,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QDrag,
@@ -57,6 +73,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
 from app.ui.dialog_base import ask_confirm, ask_text, pick_color
 from app.ui.inspector_pane import InspectorPane
 from app.ui.shortcuts import effective_shortcut
@@ -188,6 +205,50 @@ def _bezier_edge_geometry(
     return path, arrow
 
 
+def _default_file_probe(path_str: str) -> tuple[str, str]:
+    """Read-only off-UI-thread existence probe distinguishing missing vs network/IO offline."""
+    if not path_str:
+        return "missing", "No path recorded"
+    try:
+        st = os.stat(path_str)
+        import stat as _stat
+        return ("ok", "") if _stat.S_ISREG(st.st_mode) else ("missing", "Path is not a regular file")
+    except FileNotFoundError:
+        return "missing", "File not found on disk"
+    except NotADirectoryError:
+        return "missing", "Parent folder no longer exists"
+    except (PermissionError, OSError) as exc:
+        # Windows unreachable SMB / network / disconnected drive error codes
+        winerr = getattr(exc, "winerror", None)
+        if winerr in (53, 55, 64, 67, 121, 1231, 1232, 1236, 1326, 2250, 3, 15, 21):
+            if winerr == 3 and not is_network_or_unc_path(path_str):
+                return "missing", "Parent folder not found"
+            return "offline", f"Unreachable path ({exc.strerror or winerr})"
+        if is_network_or_unc_path(path_str):
+            return "offline", f"Network path unreachable ({exc.strerror or exc})"
+        return "missing", str(exc.strerror or exc)
+
+
+class _HealthBridge(QObject):
+    """Thread-safe Qt signal relay for async file-health probes and SHA-256 relocation scans."""
+
+    probe_done = Signal(int, int, str, str, str)  # (health_gen, node_probe_gen, node_id, state, reason)
+    reloc_done = Signal(int, str, str)  # (reloc_gen, node_id, relocated_path)
+    reloc_scan_finished = Signal(int, bool)  # (reloc_gen, cancelled_or_timed_out)
+
+
+class _FnRunnable(QRunnable):
+    """Tiny QRunnable wrapper for isolated QThreadPool execution."""
+
+    def __init__(self, fn: Callable[[], None]):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._fn = fn
+
+    def run(self) -> None:
+        self._fn()
+
+
 class _FileNodeItem(QGraphicsObject):
     """n8n-inspired rounded file node with thumbnail, status dot, and easy-to-grab ports."""
 
@@ -210,6 +271,8 @@ class _FileNodeItem(QGraphicsObject):
         self._title: str = str(node_data.get("title") or "File")
         self._ext_label: str = ""
         self._status: str = "unlabeled"
+        self._health_state: str = "checking"  # "ok" | "checking" | "missing" | "offline"
+        self._health_reason: str = ""
         self._missing: bool = False
         self._relocated_path: str = ""
         self._pixmap: QPixmap | None = None
@@ -241,8 +304,46 @@ class _FileNodeItem(QGraphicsObject):
     def status(self) -> str:
         return self._status
 
+    def health_state(self) -> str:
+        return self._health_state
+
+    def health_reason(self) -> str:
+        return self._health_reason
+
+    def is_offline(self) -> bool:
+        return self._health_state == "offline"
+
     def is_missing(self) -> bool:
-        return self._missing
+        return self._health_state == "missing"
+
+    def _sync_health_tooltip(self) -> None:
+        if self._health_state == "offline":
+            why = self._health_reason or "Network drive may be disconnected or unreachable"
+            self.setToolTip(f"{self._title}\nOffline / Unreachable — {why}\n{self._file_path}")
+        elif self._health_state == "missing":
+            if self._relocated_path:
+                kind_lbl = "Renamed" if Path(self._relocated_path).parent == Path(self._file_path).parent else "Moved"
+                self.setToolTip(
+                    f"{self._title}\n{kind_lbl} → {self._relocated_path}\nClick to review and relink (never moves real files)"
+                )
+            else:
+                why = self._health_reason or "Missing file on disk"
+                self.setToolTip(f"{self._title}\n{why}\n{self._file_path}" if self._file_path else f"{self._title}\n{why}")
+        elif self._health_state == "checking":
+            self.setToolTip(f"{self._title}\nChecking file availability…\n{self._file_path}")
+        else:
+            st_txt = status_tooltip(self._status)
+            self.setToolTip(f"{self._title}\n{self._ext_label} · {st_txt}\n{self._file_path}" if self._file_path else self._title)
+
+    def set_health_state(self, state: str, reason: str = "") -> None:
+        st = state if state in ("ok", "checking", "missing", "offline") else "missing"
+        self._health_state = st
+        self._health_reason = str(reason or "").strip()
+        self._missing = st == "missing"
+        if st != "missing":
+            self._relocated_path = ""
+        self._sync_health_tooltip()
+        self.update()
 
     def relocated_path(self) -> str:
         return self._relocated_path
@@ -251,11 +352,7 @@ class _FileNodeItem(QGraphicsObject):
         val = str(path_str or "")
         if val != self._relocated_path:
             self._relocated_path = val
-            if self._missing and val:
-                kind_lbl = "Renamed" if Path(val).parent == Path(self._file_path).parent else "Moved"
-                self.setToolTip(
-                    f"{self._title}\n{kind_lbl} → {val}\nClick to review and relink (never moves real files)"
-                )
+            self._sync_health_tooltip()
             self.update()
 
     def port_local_pos(self, port: str) -> QPointF:
@@ -287,30 +384,27 @@ class _FileNodeItem(QGraphicsObject):
         self, rec: dict[str, Any] | None, *, fallback_title: str = ""
     ) -> None:
         if rec is None:
-            self._missing = True
             self._title = fallback_title or self._title or "Missing file"
             self._ext_label = "FILE"
             self._status = "unlabeled"
             self._file_path = ""
-            self.setToolTip(f"{self._title}\nMissing from database")
-            self.update()
+            self.set_health_state("missing", "Missing from database")
             return
 
         resolved = str(rec.get("resolved_path") or "")
+        path_changed = resolved != self._file_path
         self._file_path = resolved
         self._title = str(rec.get("name") or fallback_title or Path(resolved).name or "File")
         ext = (Path(self._title).suffix or str(rec.get("ext") or "")).lstrip(".").upper()
         self._ext_label = ext[:5] if ext else "FILE"
         self._status = str(rec.get("status") or "unlabeled")
-        exists = bool(resolved) and os.path.isfile(resolved)
-        self._missing = not exists
-        if not self._missing:
-            self._relocated_path = ""
-        st_txt = "Missing file" if self._missing else status_tooltip(self._status)
-        if self._missing and self._relocated_path:
-            st_txt = f"Found at {Path(self._relocated_path).name}"
-        self.setToolTip(f"{self._title}\n{self._ext_label} · {st_txt}\n{resolved}" if resolved else self._title)
-        self.update()
+        if not resolved:
+            self.set_health_state("missing", "No path recorded")
+        elif path_changed:
+            self.set_health_state("checking")
+        else:
+            self._sync_health_tooltip()
+            self.update()
 
     def set_pixmap(self, pixmap: QPixmap | None) -> None:
         self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
@@ -347,6 +441,9 @@ class _FileNodeItem(QGraphicsObject):
         elif self._hovered:
             border_col = QColor(c["wf_node_hover_border"])
             border_w = 1.4
+        elif self._health_state == "offline":
+            border_col = QColor(c["wf_minimap_node_unlabeled"])
+            border_w = 1.4
         elif self._missing:
             border_col = QColor(c["wf_status_relocated"] if self._relocated_path else c["wf_status_missing"])
             border_w = 1.5
@@ -365,11 +462,15 @@ class _FileNodeItem(QGraphicsObject):
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
         accent_hex = (
-            c["wf_status_relocated"]
-            if (self._missing and self._relocated_path)
-            else _status_accent_hex(self._status, self._missing, c)
+            c["wf_minimap_node_unlabeled"]
+            if self._health_state == "offline"
+            else (
+                c["wf_status_relocated"]
+                if (self._missing and self._relocated_path)
+                else _status_accent_hex(self._status, self._missing, c)
+            )
         )
-        if self._missing or self._status in ("done", "in_progress"):
+        if self._missing or self._health_state == "offline" or self._status in ("done", "in_progress"):
             clip = QPainterPath()
             clip.addRoundedRect(card_rect, 8.0, 8.0)
             painter.save()
@@ -406,7 +507,16 @@ class _FileNodeItem(QGraphicsObject):
         painter.setBrush(badge_ring)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(badge_bg_rect)
-        if self._missing:
+        if self._health_state == "offline":
+            badge_bg = QColor(c["wf_minimap_node_unlabeled"])
+            painter.setBrush(badge_bg)
+            painter.drawEllipse(QRectF(9.0, 11.0, 12.0, 12.0))
+            wf = QFont("Segoe UI", 7)
+            wf.setBold(True)
+            painter.setFont(wf)
+            painter.setPen(QColor(c["wf_node_badge_text"]))
+            painter.drawText(QRectF(9.0, 11.0, 12.0, 12.0), Qt.AlignmentFlag.AlignCenter, "⊘")
+        elif self._missing:
             is_ren = bool(self._relocated_path)
             badge_bg = QColor(c["wf_status_relocated"] if is_ren else c["wf_status_missing"])
             painter.setBrush(badge_bg)
@@ -430,7 +540,13 @@ class _FileNodeItem(QGraphicsObject):
 
         sub_font = QFont("Segoe UI", 7)
         painter.setFont(sub_font)
-        if self._missing:
+        if self._health_state == "offline":
+            sub_txt = f"{self._ext_label} · Offline (unreachable)"
+            painter.setPen(QColor(c["wf_minimap_node_unlabeled"]))
+        elif self._health_state == "checking":
+            sub_txt = f"{self._ext_label} · Checking…"
+            painter.setPen(QColor(c["muted"]))
+        elif self._missing:
             if self._relocated_path:
                 is_same_dir = Path(self._relocated_path).parent == Path(self._file_path).parent
                 sub_txt = "Renamed · click to relink" if is_same_dir else "Moved · click to relink"
@@ -1616,6 +1732,34 @@ class WorkflowCanvasPane(QWidget):
         self._nudge_undo_timer.setInterval(450)
         self._nudge_undo_timer.timeout.connect(self._commit_nudge_undo)
 
+        # Isolated async file-health pools & bounded SHA-256 relocation scanner (Phase 3)
+        self._health_bridge = _HealthBridge(self)
+        self._health_bridge.probe_done.connect(self._on_probe_done)
+        self._health_bridge.reloc_done.connect(self._on_reloc_done)
+        self._health_bridge.reloc_scan_finished.connect(self._on_reloc_scan_finished)
+
+        self._health_local_pool = QThreadPool(self)
+        self._health_local_pool.setMaxThreadCount(2)
+        self._health_net_pool = QThreadPool(self)
+        self._health_net_pool.setMaxThreadCount(1)
+        self._reloc_pool = QThreadPool(self)
+        self._reloc_pool.setMaxThreadCount(1)
+
+        self._local_probe_timeout_ms = 3000
+        self._net_probe_timeout_ms = 6000
+        self._reloc_timeout_s = 15.0
+        self._health_gen = 0
+        self._reloc_gen = 0
+        self._node_probe_gen: dict[str, int] = {}
+        self._probe_timers: dict[str, QTimer] = {}
+        self._health_cancel_event = threading.Event()
+        self._reloc_cancel_event = threading.Event()
+        self._reloc_scanning = False
+        self._reloc_pending = False
+        self._shutting_down = False
+        self._net_roots: set[str] = get_network_drive_roots()
+        self._probe_fn: Callable[[str], tuple[str, str]] = _default_file_probe
+
         self._build_ui()
         self.apply_theme()
         self.apply_shortcuts()
@@ -2016,6 +2160,24 @@ class WorkflowCanvasPane(QWidget):
         self.relink_locate_btn.setToolTip("Browse for this missing file without moving or editing originals")
         self.relink_locate_btn.clicked.connect(self._locate_missing_file_dialog)
         rb_btns.addWidget(self.relink_locate_btn)
+        self.relink_retry_btn = QPushButton("Retry")
+        self.relink_retry_btn.setFixedHeight(24)
+        self.relink_retry_btn.setToolTip("Re-check whether this file or network drive is reachable")
+        self.relink_retry_btn.clicked.connect(self._retry_active_file_probe)
+        self.relink_retry_btn.setVisible(False)
+        rb_btns.addWidget(self.relink_retry_btn)
+        self.relink_rescan_btn = QPushButton("Rescan")
+        self.relink_rescan_btn.setFixedHeight(24)
+        self.relink_rescan_btn.setToolTip("Scan library folder read-only for moved or renamed matches")
+        self.relink_rescan_btn.clicked.connect(self._scan_missing_file_relocations)
+        self.relink_rescan_btn.setVisible(False)
+        rb_btns.addWidget(self.relink_rescan_btn)
+        self.relink_cancel_scan_btn = QPushButton("Cancel Scan")
+        self.relink_cancel_scan_btn.setFixedHeight(24)
+        self.relink_cancel_scan_btn.setToolTip("Stop the background relocation scan")
+        self.relink_cancel_scan_btn.clicked.connect(self._cancel_relocation_scan)
+        self.relink_cancel_scan_btn.setVisible(False)
+        rb_btns.addWidget(self.relink_cancel_scan_btn)
         rb_btns.addStretch(1)
         rb_lay.addLayout(rb_btns)
         fp_lay.addWidget(self.relink_banner)
@@ -3139,10 +3301,13 @@ class WorkflowCanvasPane(QWidget):
         done = 0
         in_prog = 0
         issues = 0
+        offline = 0
         for it in self._nodes_by_id.values():
             if isinstance(it, _FileNodeItem):
                 total += 1
-                if it.is_missing():
+                if it.is_offline():
+                    offline += 1
+                elif it.is_missing():
                     issues += 1
                 st = it.status()
                 if st == "done":
@@ -3156,13 +3321,154 @@ class WorkflowCanvasPane(QWidget):
                     done += 1
                 elif st == "in_progress":
                     in_prog += 1
-        self.progress_pill.set_counts(total=total, done=done, in_progress=in_prog, issues=issues)
+        self.progress_pill.set_counts(total=total, done=done, in_progress=in_prog, issues=issues, offline=offline)
+
+    def _stop_probe_timer(self, node_id: str) -> None:
+        tm = self._probe_timers.pop(node_id, None)
+        if tm is not None:
+            tm.stop()
+            tm.deleteLater()
+
+    def _cancel_relocation_scan(self) -> None:
+        self._reloc_gen += 1
+        self._reloc_cancel_event.set()
+        self._reloc_scanning = False
+        if self._editing_file_node_id and self.file_panel.isVisible():
+            f_it = self._nodes_by_id.get(self._editing_file_node_id)
+            if isinstance(f_it, _FileNodeItem):
+                self._refresh_relink_banner(f_it)
+
+    def _cancel_async_checks(self) -> None:
+        self._health_gen += 1
+        self._health_cancel_event.set()
+        self._health_cancel_event = threading.Event()
+        for nid in list(self._probe_timers.keys()):
+            self._stop_probe_timer(nid)
+        self._node_probe_gen.clear()
+        self._reloc_gen += 1
+        self._reloc_cancel_event.set()
+        self._reloc_cancel_event = threading.Event()
+        self._reloc_scanning = False
+        self._reloc_pending = False
+
+    def _probe_file_node(self, item: _FileNodeItem, *, force: bool = False) -> None:
+        if self._shutting_down:
+            return
+        p_str = item.file_path()
+        if not p_str:
+            item.set_health_state("missing", "No path recorded")
+            return
+        if force:
+            item.set_health_state("checking")
+        nid = item.node_id
+        self._stop_probe_timer(nid)
+        h_gen = self._health_gen
+        n_gen = self._node_probe_gen.get(nid, 0) + 1
+        self._node_probe_gen[nid] = n_gen
+        cancel_ev = self._health_cancel_event
+        is_net = is_network_or_unc_path(p_str, self._net_roots)
+        pool = self._health_net_pool if is_net else self._health_local_pool
+        timeout_ms = self._net_probe_timeout_ms if is_net else self._local_probe_timeout_ms
+        probe_fn = self._probe_fn
+        bridge = self._health_bridge
+
+        tm = QTimer(self)
+        tm.setSingleShot(True)
+        tm.setInterval(max(50, int(timeout_ms)))
+        tm.timeout.connect(
+            lambda _h=h_gen, _n=n_gen, _nid=nid, _net=is_net: self._on_probe_timeout(_h, _n, _nid, _net)
+        )
+        self._probe_timers[nid] = tm
+        tm.start()
+
+        def _work() -> None:
+            if cancel_ev.is_set():
+                return
+            try:
+                st, why = probe_fn(p_str)
+            except Exception as exc:
+                st, why = ("offline" if is_net else "missing"), str(exc)
+            if cancel_ev.is_set():
+                return
+            try:
+                bridge.probe_done.emit(h_gen, n_gen, nid, st, why)
+            except RuntimeError:
+                pass
+
+        pool.start(_FnRunnable(_work))
+
+    def _probe_all_file_nodes(self) -> None:
+        if self._shutting_down:
+            return
+        self._net_roots = get_network_drive_roots()
+        for it in list(self._nodes_by_id.values()):
+            if isinstance(it, _FileNodeItem):
+                self._probe_file_node(it)
+
+    def _on_probe_timeout(self, h_gen: int, n_gen: int, node_id: str, is_net: bool) -> None:
+        if self._shutting_down or h_gen != self._health_gen or self._node_probe_gen.get(node_id) != n_gen:
+            return
+        self._stop_probe_timer(node_id)
+        # Bump token so any late hung SMB result is silently discarded
+        self._node_probe_gen[node_id] = n_gen + 1
+        it = self._nodes_by_id.get(node_id)
+        if not isinstance(it, _FileNodeItem):
+            return
+        reason = "Network path timed out (drive may be sleeping or disconnected)" if is_net else "Timed out checking file"
+        it.set_health_state("offline", reason)
+        self._refresh_progress_pill()
+        if self._editing_file_node_id == node_id and self.file_panel.isVisible():
+            self._refresh_relink_banner(it)
+            if self.file_inspector is not None:
+                self.file_inspector.setEnabled(False)
+                self.file_inspector.meta_label.setText(f"Offline · {it.file_path()}")
+
+    def _on_probe_done(self, h_gen: int, n_gen: int, node_id: str, state: str, reason: str) -> None:
+        if self._shutting_down or h_gen != self._health_gen or self._node_probe_gen.get(node_id) != n_gen:
+            return
+        self._stop_probe_timer(node_id)
+        it = self._nodes_by_id.get(node_id)
+        if not isinstance(it, _FileNodeItem):
+            return
+        prev = it.health_state()
+        it.set_health_state(state, reason)
+        self._refresh_progress_pill()
+        self._schedule_minimap_refresh()
+        if self._editing_file_node_id == node_id and self.file_panel.isVisible():
+            self._refresh_relink_banner(it)
+            if self.file_inspector is not None:
+                if state == "ok":
+                    self.file_inspector.setEnabled(True)
+                    self.file_inspector.show_selection([Path(it.file_path())])
+                elif state == "offline":
+                    self.file_inspector.setEnabled(False)
+                    self.file_inspector.meta_label.setText(f"Offline · {it.file_path()}")
+                else:
+                    self.file_inspector.setEnabled(False)
+                    self.file_inspector.meta_label.setText(f"Missing · {it.file_path()}")
+        if state == "missing" and (prev != "missing" or not it.relocated_path()):
+            if self._probe_timers or self._reloc_scanning:
+                self._reloc_pending = True
+            else:
+                self._scan_missing_file_relocations()
+        elif not self._probe_timers and self._reloc_pending and not self._reloc_scanning:
+            self._reloc_pending = False
+            self._scan_missing_file_relocations()
+
+    def _retry_active_file_probe(self) -> None:
+        item = self._nodes_by_id.get(self._editing_file_node_id)
+        if isinstance(item, _FileNodeItem):
+            self._probe_file_node(item, force=True)
+            self._refresh_relink_banner(item)
 
     def _scan_missing_file_relocations(self) -> None:
-        """Read-only SHA-256 lookup for missing file nodes inside library_root (size-filtered)."""
+        """Async bounded read-only SHA-256 lookup for confirmed-missing nodes (never offline SMB)."""
+        if self._shutting_down:
+            return
         lib_root = self.store.library_root
         if not lib_root:
             return
+        targets: list[tuple[str, dict[str, Any]]] = []
         for it in self._nodes_by_id.values():
             if not isinstance(it, _FileNodeItem) or not it.is_missing():
                 continue
@@ -3170,14 +3476,119 @@ class WorkflowCanvasPane(QWidget):
             if rec is None:
                 it.set_relocated_path("")
                 continue
-            found = find_relocated_file_for_record(rec, lib_root)
-            it.set_relocated_path(str(found) if found is not None else "")
+            targets.append((it.node_id, dict(rec)))
+
+        self._reloc_gen += 1
+        self._reloc_cancel_event.set()
+        cancel_ev = threading.Event()
+        self._reloc_cancel_event = cancel_ev
+        r_gen = self._reloc_gen
+        if not targets:
+            self._reloc_scanning = False
+            if self._editing_file_node_id and self.file_panel.isVisible():
+                f_it = self._nodes_by_id.get(self._editing_file_node_id)
+                if isinstance(f_it, _FileNodeItem):
+                    self._refresh_relink_banner(f_it)
+            return
+
+        self._reloc_scanning = True
+        self._reloc_pending = False
+        if self._editing_file_node_id and self.file_panel.isVisible():
+            f_it = self._nodes_by_id.get(self._editing_file_node_id)
+            if isinstance(f_it, _FileNodeItem):
+                self._refresh_relink_banner(f_it)
+
+        deadline = time.monotonic() + float(self._reloc_timeout_s)
+        bridge = self._health_bridge
+
+        def _work() -> None:
+            aborted = False
+            for nid, rec in targets:
+                if cancel_ev.is_set() or time.monotonic() >= deadline:
+                    aborted = True
+                    break
+                found = find_relocated_file_for_record(
+                    rec,
+                    lib_root,
+                    cancel_event=cancel_ev,
+                    deadline=deadline,
+                )
+                if cancel_ev.is_set():
+                    aborted = True
+                    break
+                try:
+                    bridge.reloc_done.emit(r_gen, nid, str(found) if found is not None else "")
+                except RuntimeError:
+                    return
+            try:
+                bridge.reloc_scan_finished.emit(r_gen, aborted)
+            except RuntimeError:
+                pass
+
+        self._reloc_pool.start(_FnRunnable(_work))
+
+    def _on_reloc_done(self, r_gen: int, node_id: str, relocated_path: str) -> None:
+        if self._shutting_down or r_gen != self._reloc_gen:
+            return
+        it = self._nodes_by_id.get(node_id)
+        if not isinstance(it, _FileNodeItem) or not it.is_missing():
+            return
+        it.set_relocated_path(relocated_path)
+        if self._editing_file_node_id == node_id and self.file_panel.isVisible():
+            self._refresh_relink_banner(it)
+
+    def _on_reloc_scan_finished(self, r_gen: int, _aborted: bool) -> None:
+        if self._shutting_down or r_gen != self._reloc_gen:
+            return
+        self._reloc_scanning = False
+        if self._reloc_pending and not self._probe_timers:
+            self._reloc_pending = False
+            self._scan_missing_file_relocations()
+            return
+        if self._editing_file_node_id and self.file_panel.isVisible():
+            f_it = self._nodes_by_id.get(self._editing_file_node_id)
+            if isinstance(f_it, _FileNodeItem):
+                self._refresh_relink_banner(f_it)
+
+    def wait_for_async_checks(self, timeout_ms: int = 3000) -> bool:
+        """Pump Qt events until pending health probes & relocation scan finish (for deterministic tests)."""
+        app = QApplication.instance()
+        deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            if not self._probe_timers and not self._reloc_scanning and not self._reloc_pending:
+                return True
+            time.sleep(0.01)
+        return not self._probe_timers and not self._reloc_scanning and not self._reloc_pending
 
     def _refresh_relink_banner(self, item: _FileNodeItem) -> None:
-        if not item.is_missing():
+        st = item.health_state()
+        if st in ("ok", "checking"):
             self.relink_banner.setVisible(False)
             return
         _eff, c = _current_palette_colors()
+        self.relink_confirm_btn.setVisible(False)
+        self.relink_locate_btn.setVisible(False)
+        self.relink_retry_btn.setVisible(False)
+        self.relink_rescan_btn.setVisible(False)
+        self.relink_cancel_scan_btn.setVisible(False)
+
+        if st == "offline":
+            why = item.health_reason() or "Drive may be disconnected or sleeping"
+            self.relink_banner.setStyleSheet(
+                f"QFrame#relinkBanner {{ background: {c['chip_bg']}; "
+                f"border: 1px solid {c['wf_minimap_node_unlabeled']}; border-radius: 6px; }}"
+                f"QFrame#relinkBanner QLabel {{ color: {c['text']}; background: transparent; border: none; }}"
+            )
+            self.relink_msg_lbl.setText(
+                f"⊘ Offline / unreachable network path — drive may be disconnected.\n{item.title()}"
+            )
+            self.relink_msg_lbl.setToolTip(f"{why}\n{item.file_path()}")
+            self.relink_retry_btn.setVisible(True)
+            self.relink_banner.setVisible(True)
+            return
+
         reloc = item.relocated_path()
         if reloc:
             old_p = item.file_path()
@@ -3194,6 +3605,19 @@ class WorkflowCanvasPane(QWidget):
             )
             self.relink_msg_lbl.setToolTip(f"Exact match at:\n{reloc}")
             self.relink_confirm_btn.setVisible(True)
+            self.relink_locate_btn.setVisible(True)
+        elif self._reloc_scanning:
+            self.relink_banner.setStyleSheet(
+                f"QFrame#relinkBanner {{ background: {c['wf_banner_found_bg']}; "
+                f"border: 1px solid {c['wf_banner_found_border']}; border-radius: 6px; }}"
+                f"QFrame#relinkBanner QLabel {{ color: {c['wf_banner_found_fg']}; background: transparent; border: none; }}"
+            )
+            self.relink_msg_lbl.setText(
+                f"Scanning for moved/renamed match…\n{item.title()}"
+            )
+            self.relink_msg_lbl.setToolTip(f"Read-only SHA-256 scan running for:\n{item.file_path()}")
+            self.relink_cancel_scan_btn.setVisible(True)
+            self.relink_locate_btn.setVisible(True)
         else:
             self.relink_banner.setStyleSheet(
                 f"QFrame#relinkBanner {{ background: {c['wf_banner_missing_bg']}; "
@@ -3203,7 +3627,9 @@ class WorkflowCanvasPane(QWidget):
             self.relink_msg_lbl.setText(
                 f"! Missing file on disk:\n{item.title()}\nLocate it to relink without losing labels."
             )
-            self.relink_confirm_btn.setVisible(False)
+            self.relink_msg_lbl.setToolTip(item.file_path())
+            self.relink_locate_btn.setVisible(True)
+            self.relink_rescan_btn.setVisible(True)
         self.relink_banner.setVisible(True)
 
     def _load_file_panel(self, item: _FileNodeItem) -> None:
@@ -3211,15 +3637,24 @@ class WorkflowCanvasPane(QWidget):
         self._refresh_relink_banner(item)
         if self.file_inspector is not None:
             p_str = item.file_path()
-            if p_str and os.path.isfile(p_str):
+            st = item.health_state()
+            if st == "ok" and p_str:
                 self.file_inspector.setEnabled(True)
                 self.file_inspector.show_selection([Path(p_str)])
-            else:
-                rec = self.store.get_file_record(item.ref_id) if item.ref_id else None
+            elif st == "checking" and p_str:
                 self.file_inspector.setEnabled(False)
-                if rec is not None:
-                    self.file_inspector.file_title.setText(item.title())
-                    self.file_inspector.meta_label.setText(f"Missing · {p_str}")
+                self.file_inspector.file_title.setText(item.title())
+                self.file_inspector.meta_label.setText(f"Checking… · {p_str}")
+                if item.node_id not in self._probe_timers:
+                    self._probe_file_node(item)
+            elif st == "offline":
+                self.file_inspector.setEnabled(False)
+                self.file_inspector.file_title.setText(item.title())
+                self.file_inspector.meta_label.setText(f"Offline · {p_str}")
+            else:
+                self.file_inspector.setEnabled(False)
+                self.file_inspector.file_title.setText(item.title())
+                self.file_inspector.meta_label.setText(f"Missing · {p_str}")
         self.details_stack.setCurrentWidget(self.file_panel)
         self.details_panel.setVisible(True)
         self.details_panel.raise_()
@@ -3249,6 +3684,7 @@ class WorkflowCanvasPane(QWidget):
             return False
         updated = self.store.relink_file_path(item.ref_id, target)
         item.update_from_record(updated, fallback_title=target.name)
+        item.set_health_state("ok")
         item.set_relocated_path("")
         self.sync_all_nodes()
         self._load_file_panel(item)
@@ -4357,7 +4793,8 @@ class WorkflowCanvasPane(QWidget):
         self.details_panel.setVisible(False)
         self.label_popup.setVisible(False)
         self.search_bar.setVisible(False)
-        self._scan_missing_file_relocations()
+        self._cancel_async_checks()
+        self._probe_all_file_nodes()
         self._relayout_rework_edges()
         self._layout_edge_labels()
         self.refresh_sources()
@@ -4757,6 +5194,7 @@ class WorkflowCanvasPane(QWidget):
                 skipped += 1
                 continue
             item = _FileNodeItem(nd, theme_eff=eff, colors=c)
+            item.set_health_state("ok")
             self._register_node_item(item)
             created_items.append(item)
             added += 1
@@ -5494,7 +5932,7 @@ class WorkflowCanvasPane(QWidget):
                 norm = os.path.normcase(os.path.normpath(p_str))
                 self._nodes_by_path.setdefault(norm, []).append(item)
                 self._attach_node_thumbnail(item, Path(p_str))
-        self._scan_missing_file_relocations()
+        self._probe_all_file_nodes()
         self._refresh_progress_pill()
         self._schedule_minimap_refresh()
         if self._editing_file_node_id and self.file_panel.isVisible():
@@ -5787,7 +6225,22 @@ class WorkflowCanvasPane(QWidget):
         self.set_save_state("saved")
         return True
 
+    def shutdown(self) -> None:
+        """Stop all timers, cancel async probes/scans, clear interaction state & wait briefly on pools."""
+        self._shutting_down = True
+        self._save_timer.stop()
+        self._nudge_undo_timer.stop()
+        self._minimap_timer.stop()
+        self._cancel_async_checks()
+        self.view._clear_interaction_state()
+        self.search_bar.setVisible(False)
+        self.label_popup.setVisible(False)
+        self._dismiss_mention_popups()
+        for pool in (self._health_local_pool, self._health_net_pool, self._reloc_pool):
+            pool.waitForDone(350)
+
     def close_canvas(self) -> None:
+        self._cancel_async_checks()
         self.flush_save()
         self.closed.emit()
 

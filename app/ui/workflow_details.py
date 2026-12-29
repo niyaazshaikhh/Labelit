@@ -8,8 +8,11 @@ Pure PySide6 (LGPL-3.0, zero extra dependencies). Never moves, renames, or modif
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -368,15 +371,44 @@ class WorkflowMentionNoteEdit(QTextEdit):
 # ----------------------------------------------------------------------
 
 
+def _sha256_cancellable(
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
+    chunk_size: int = 256 * 1024,
+) -> str | None:
+    """Compute SHA-256 read-only, aborting promptly on cancel_event or deadline."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def find_relocated_file_for_record(
     rec: dict[str, Any],
     search_root: str | Path,
     *,
     max_scanned_files: int = 8000,
     max_hash_bytes: int = 250 * 1024 * 1024,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
+    progress_cb: Callable[[int], None] | None = None,
 ) -> Path | None:
     """Scan `search_root` read-only for a renamed/moved file matching `rec`'s exact byte size & SHA-256."""
     if not rec or not search_root:
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
         return None
     root = Path(search_root)
     if not root.is_dir():
@@ -391,13 +423,26 @@ def find_relocated_file_for_record(
     stack: list[Path] = [root]
     candidates: list[Path] = []
     while stack and scanned < max_scanned_files:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         folder = stack.pop()
         try:
             with os.scandir(folder) as it:
                 for entry in it:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return None
                     scanned += 1
                     if scanned > max_scanned_files:
                         break
+                    if progress_cb is not None and (scanned % 128 == 0):
+                        try:
+                            progress_cb(scanned)
+                        except Exception:
+                            pass
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             name_l = entry.name.lower()
@@ -415,8 +460,18 @@ def find_relocated_file_for_record(
     # Check exact filename match first (instant for moved-without-rename)
     candidates.sort(key=lambda p: (0 if p.name.lower() == want_name else 1, len(str(p))))
     for cand in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         try:
-            if compute_sha256(cand).lower() == want_hash:
+            if cancel_event is not None or deadline is not None:
+                got = _sha256_cancellable(cand, cancel_event=cancel_event, deadline=deadline)
+                if got is None:
+                    return None
+                if got.lower() == want_hash:
+                    return cand
+            elif compute_sha256(cand).lower() == want_hash:
                 return cand
         except OSError:
             continue
@@ -439,6 +494,7 @@ class WorkflowProgressPill(QFrame):
         self._done = 0
         self._in_prog = 0
         self._issues = 0
+        self._offline = 0
         self._eff_theme = "dark"
         self._colors = theme_colors("dark")
 
@@ -458,11 +514,20 @@ class WorkflowProgressPill(QFrame):
         )
         self.update()
 
-    def set_counts(self, *, total: int, done: int, in_progress: int, issues: int = 0) -> None:
+    def set_counts(
+        self,
+        *,
+        total: int,
+        done: int,
+        in_progress: int,
+        issues: int = 0,
+        offline: int = 0,
+    ) -> None:
         self._total = max(0, int(total))
         self._done = max(0, int(done))
         self._in_prog = max(0, int(in_progress))
         self._issues = max(0, int(issues))
+        self._offline = max(0, int(offline))
         if self._total == 0:
             self._lbl.setText("0 items")
             self.setToolTip("No file or step nodes yet")
@@ -471,6 +536,8 @@ class WorkflowProgressPill(QFrame):
             txt = f"{self._done}/{self._total} done ({pct}%)"
             if self._issues:
                 txt += f" · {self._issues} !"
+            if self._offline:
+                txt += f" · {self._offline} offline"
             self._lbl.setText(txt)
             unlab = max(0, self._total - self._done - self._in_prog)
             tip = (
@@ -479,6 +546,8 @@ class WorkflowProgressPill(QFrame):
             )
             if self._issues:
                 tip += f"\nMissing / Renamed files: {self._issues}"
+            if self._offline:
+                tip += f"\nOffline / Unreachable network files: {self._offline}"
             self.setToolTip(tip)
         self.update()
 

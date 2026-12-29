@@ -3899,6 +3899,7 @@ class MainWindow(QMainWindow):
             self._restore_pre_editor_state()
         if self._workflow_canvas is not None:
             self._workflow_canvas.flush_save()
+            self._workflow_canvas.shutdown()
         self.workspace_inspector.flush_save()
         self.inspector.flush_save()
         self.job_board.flush_save()

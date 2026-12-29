@@ -173,7 +173,7 @@ def test_workflow_phase8_unified_panel_at_refs_status_and_relink(tmp_path: Path,
         f_gone.unlink()
 
         wc.sync_all_nodes()
-        app.processEvents()
+        assert wc.wait_for_async_checks(4000)
         assert n_gone.is_missing() and n_gone.relocated_path() == ""
         assert n_ren.is_missing() and Path(n_ren.relocated_path()) == f_ren_new
         assert n_mov.is_missing() and Path(n_mov.relocated_path()) == f_mov_new
