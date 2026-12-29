@@ -2833,6 +2833,16 @@ class MainWindow(QMainWindow):
         if self.is_workflow_active():
             self._workflow_canvas.open_search()
             return
+        focus = QApplication.focusWidget()
+        if focus is not None:
+            if hasattr(self, "nav_pane") and (focus is self.nav_pane or self.nav_pane.isAncestorOf(focus)):
+                self.nav_pane.open_inline_filter()
+                return
+            if self.center_stack.currentIndex() == 0 and (
+                focus is self.explorer or self.explorer.isAncestorOf(focus)
+            ):
+                self.explorer.focus_search()
+                return
         self._switch_center_view(2)
         self.search_pane.refresh_filter_choices()
         self.search_pane.run_search()
@@ -3635,13 +3645,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "explorer"):
             self.explorer.shutdown()
         if hasattr(self, "thumbnails"):
-            self.thumbnails.clear_pending()
-            if hasattr(self.thumbnails, "_pool"):
-                self.thumbnails._pool.clear()
-                self.thumbnails._pool.waitForDone(1500)
-            if hasattr(self.thumbnails, "win_icons") and hasattr(self.thumbnails.win_icons, "_pool"):
-                self.thumbnails.win_icons._pool.clear()
-                self.thumbnails.win_icons._pool.waitForDone(1500)
+            self.thumbnails.shutdown()
         QThreadPool.globalInstance().waitForDone(500)
         if hasattr(self, "inspector") and self.inspector is not None:
             self.inspector.close()

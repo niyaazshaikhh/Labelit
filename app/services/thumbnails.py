@@ -17,6 +17,7 @@ from app.services.filesystem import (
     SVG_EXTENSIONS,
 )
 from app.services.win_icons import WindowsIconService
+from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
 
 _EXT_BADGE_COLORS = {
     ".cdr": "#1E8E5A",
@@ -261,12 +262,20 @@ class ThumbnailService(QObject):
         QPixmapCache.setCacheLimit(32 * 1024)  # 32 MB global cap
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
+        self._net_pool = QThreadPool(self)
+        self._net_pool.setMaxThreadCount(2)
+        self._network_roots: set[str] = get_network_drive_roots()
         self._mem_cache: dict[str, QIcon] = {}
         self._preview_keys: set[str] = set()
         self._pending: set[str] = set()
         self._generation: int = 0
         self._signals = _ThumbnailSignals(self)
         self._signals.ready.connect(self._on_ready)
+
+    def _pool_for_path(self, path: Path) -> QThreadPool:
+        if is_network_or_unc_path(str(path), self._network_roots):
+            return self._net_pool
+        return self._pool
 
     def _current_generation(self) -> int:
         return self._generation
@@ -284,7 +293,7 @@ class ThumbnailService(QObject):
             task = _ThumbnailTask(
                 self._generation, self._current_generation, path, self.cache_dir, max(128, size), self._signals
             )
-            self._pool.start(task)
+            self._pool_for_path(path).start(task)
         return self.win_icons.file_type_icon(ext, size=size)
 
     def request_thumbnail(self, path: Path, size: int = 128) -> bool:
@@ -299,7 +308,7 @@ class ThumbnailService(QObject):
         task = _ThumbnailTask(
             self._generation, self._current_generation, path, self.cache_dir, max(128, size), self._signals
         )
-        self._pool.start(task)
+        self._pool_for_path(path).start(task)
         return True
 
     def cached_or_win_icon_pixmap(self, path: Path, max_size: QSize) -> QPixmap:
@@ -320,7 +329,7 @@ class ThumbnailService(QObject):
             task = _ThumbnailTask(
                 self._generation, self._current_generation, path, self.cache_dir, target, self._signals
             )
-            self._pool.start(task)
+            self._pool_for_path(path).start(task)
         return self.win_icons.file_type_pixmap(ext, size=max(max_size.width(), max_size.height()))
 
     def has_cached_preview(self, path: Path) -> bool:
@@ -363,7 +372,16 @@ class ThumbnailService(QObject):
     def clear_pending(self) -> None:
         self._generation += 1
         self._pool.clear()
+        self._net_pool.clear()
         self._pending.clear()
+
+    def shutdown(self) -> None:
+        self.clear_pending()
+        self._pool.waitForDone(1500)
+        self._net_pool.waitForDone(1000)
+        if hasattr(self, "win_icons") and hasattr(self.win_icons, "_pool"):
+            self.win_icons._pool.clear()
+            self.win_icons._pool.waitForDone(1500)
 
     def load_preview_pixmap(self, path: Path, max_size: QSize) -> tuple[str | None, QPixmap]:
         """Synchronously load a crisp preview pixmap for the inspector box."""

@@ -102,7 +102,7 @@ def test_breadcrumb_drive_label_and_nav_button_disabled_states(tmp_path: Path) -
     )
     store = DataStore(data_paths["db_path"], lib)
     win = MainWindow(cfg, data_paths, store)
-    win.resize(1600, 760)
+    win.resize(1680, 760)
     win.show()
     app.processEvents()
     try:

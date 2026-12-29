@@ -126,6 +126,74 @@ def is_network_or_unc_path(path_str: str, network_roots: set[str] | None = None)
     return False
 
 
+_PROTECTED_ROOT_NAMES = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "perflogs",
+        "system volume information",
+        "$recycle.bin",
+        "recovery",
+        "boot",
+        "config.msi",
+        "msocache",
+        "onedrivetemp",
+    }
+)
+
+
+def is_drive_root(path_str: str | Path) -> bool:
+    """Return True if path_str is a filesystem root such as C:\\ or \\\\server\\share\\."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    p = Path(os.path.normpath(raw))
+    return p.parent == p
+
+
+def is_protected_system_path(path_str: str | Path) -> bool:
+    """Return True for drive roots and Windows system/protected root directories."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    norm = os.path.normpath(raw)
+    p = Path(norm)
+    if p.parent == p:
+        return True
+    parts = [pt.rstrip("\\/").lower() for pt in p.parts if pt.rstrip("\\/")]
+    if not parts:
+        return True
+    # Direct child of drive root (e.g. C:\Windows, C:\Program Files, C:\PerfLogs)
+    if len(parts) == 2 and len(parts[0]) == 2 and parts[0][1] == ":":
+        if parts[1] in _PROTECTED_ROOT_NAMES:
+            return True
+    # Special hidden system folders anywhere directly under a root
+    last = parts[-1]
+    if last in ("$recycle.bin", "system volume information"):
+        return True
+    return False
+
+
+def get_network_drive_roots() -> set[str]:
+    """Return lowercase normalized drive roots (e.g. {'w:\\', 'x:\\'}) that are DRIVE_REMOTE."""
+    roots: set[str] = set()
+    if sys.platform != "win32":
+        return roots
+    try:
+        kernel32 = ctypes.windll.kernel32
+        mask = kernel32.GetLogicalDrives()
+        for i in range(26):
+            if mask & (1 << i):
+                root = f"{chr(65 + i)}:\\"
+                if kernel32.GetDriveTypeW(wintypes.LPCWSTR(root)) == 4:  # DRIVE_REMOTE
+                    roots.add(os.path.normcase(root))
+    except Exception:
+        pass
+    return roots
+
+
 def _run_cancellable(
     cmd: list[str],
     *,

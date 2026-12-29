@@ -68,7 +68,13 @@ from app.db.store import DataStore
 from app.services.filesystem import format_size
 from app.services.thumbnails import ThumbnailService
 from app.services.win_icons import is_hidden_or_system
-from app.services.win_nav import get_local_and_mapped_drives
+from app.services.win_nav import (
+    get_local_and_mapped_drives,
+    get_network_drive_roots,
+    is_drive_root,
+    is_network_or_unc_path,
+    is_protected_system_path,
+)
 from app.ui.icons import lucide_icon, lucide_pixmap, status_icon_name_and_color
 from app.ui.theme import theme_colors
 from app.ui.visuals import status_shape_icon, status_tooltip
@@ -110,6 +116,119 @@ _STATUS_BG = {
     "in_progress": "#2A2414",
     "done": "#18281E",
 }
+
+_FALLBACK_BADGE_COLORS = {
+    ".cdr": "#1E8E5A",
+    ".ai": "#D97706",
+    ".eps": "#B45309",
+    ".pdf": "#C93B3B",
+    ".psd": "#2563EB",
+    ".zip": "#475569",
+    ".rar": "#475569",
+    ".7z": "#475569",
+    ".exe": "#334155",
+    ".msi": "#334155",
+    ".xlsx": "#15803D",
+    ".csv": "#0F766E",
+}
+
+
+class _DirLoadSignals(QObject):
+    finished = Signal(int, str, list, str, str)  # (generation, folder, entries, error_kind, error_msg)
+
+
+class _DirLoadTask(QRunnable):
+    """Off-UI-thread directory scanner supporting custom loader injection & cancellation tokens."""
+
+    def __init__(
+        self,
+        generation: int,
+        gen_fn,
+        folder: str,
+        show_hidden: bool,
+        signals: _DirLoadSignals,
+        custom_loader=None,
+    ):
+        super().__init__()
+        self.generation = generation
+        self._gen_fn = gen_fn
+        self.folder = folder
+        self.show_hidden = show_hidden
+        self.signals = signals
+        self._custom_loader = custom_loader
+
+    def run(self) -> None:
+        if self._gen_fn() != self.generation:
+            return
+        if callable(self._custom_loader):
+            try:
+                entries, err_kind, err_msg = self._custom_loader(self.folder, self.show_hidden)
+            except PermissionError as exc:
+                entries, err_kind, err_msg = [], "denied", str(exc) or "Access denied"
+            except TimeoutError as exc:
+                entries, err_kind, err_msg = [], "offline", str(exc) or "Timed out"
+            except OSError as exc:
+                kind = "denied" if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5 else "offline"
+                entries, err_kind, err_msg = [], kind, str(exc)
+            if self._gen_fn() == self.generation:
+                self.signals.finished.emit(self.generation, self.folder, list(entries), str(err_kind or ""), str(err_msg or ""))
+            return
+
+        folder_p = Path(self.folder)
+        raw_entries: list[dict] = []
+        err_kind = ""
+        err_msg = ""
+        try:
+            with os.scandir(_scan_path(folder_p)) as it:
+                for entry in it:
+                    if self._gen_fn() != self.generation:
+                        return
+                    entry_clean = _strip_extended_prefix(entry.path)
+                    p = Path(entry_clean)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        st = entry.stat(follow_symlinks=False)
+                        if not self.show_hidden and is_hidden_or_system(entry.name, st):
+                            continue
+                        size_val = 0 if is_dir else st.st_size
+                        mtime_val = st.st_mtime
+                    except OSError:
+                        if not self.show_hidden and is_hidden_or_system(entry.name, None):
+                            continue
+                        try:
+                            is_dir = p.is_dir()
+                            size_val = 0
+                            mtime_val = 0.0
+                        except OSError:
+                            continue
+                    raw_entries.append(
+                        {
+                            "path": p,
+                            "name": entry.name,
+                            "is_dir": is_dir,
+                            "ext": "" if is_dir else p.suffix.lower(),
+                            "size": size_val,
+                            "mtime": mtime_val,
+                            "status": "" if is_dir else "unlabeled",
+                        }
+                    )
+        except PermissionError as exc:
+            err_kind = "denied"
+            err_msg = str(exc) or "Access denied"
+            raw_entries = []
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if winerr == 5:
+                err_kind = "denied"
+            elif winerr in (53, 64, 67, 121, 1231, 1232, 1909) or isinstance(exc, (FileNotFoundError, TimeoutError)):
+                err_kind = "offline"
+            else:
+                err_kind = "error"
+            err_msg = str(exc)
+            raw_entries = []
+        if self._gen_fn() != self.generation:
+            return
+        self.signals.finished.emit(self.generation, self.folder, raw_entries, err_kind, err_msg)
 
 
 class _NumericItem(QTableWidgetItem):
@@ -314,6 +433,28 @@ class _BrowserGridDelegate(QStyledItemDelegate):
             painter.setBrush(QColor(dot_color))
             painter.setPen(QPen(QColor(c["browser_thumb_bg"]), 1.5))
             painter.drawEllipse(dx, dy, dot_sz, dot_sz)
+
+        # 4b. Crisp extension pill badge for non-preview design/archive/binary files
+        ext = str(index.data(_ROLE_EXT) or "").lower()
+        if not is_dir and not has_preview and ext in _FALLBACK_BADGE_COLORS:
+            badge_text = ext.lstrip(".").upper()[:4]
+            if badge_text:
+                bf = option.font
+                bf_small = painter.font()
+                bf_small.setPointSizeF(max(6.5, (bf.pointSizeF() if bf.pointSizeF() > 0 else 9.0) * 0.72))
+                bf_small.setBold(True)
+                painter.setFont(bf_small)
+                bfm = QFontMetrics(bf_small)
+                bw = bfm.horizontalAdvance(badge_text) + 8
+                bh = bfm.height() + 2
+                bx = thumb_rect.right() - bw - 4
+                by = thumb_rect.bottom() - bh - 4
+                painter.setBrush(QColor(_FALLBACK_BADGE_COLORS[ext]))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(QRect(bx, by, bw, bh), 3, 3)
+                painter.setPen(QColor("#FFFFFF"))
+                painter.drawText(QRect(bx, by, bw, bh), int(Qt.AlignmentFlag.AlignCenter), badge_text)
+                painter.setFont(bf)
 
         # 5. Always-visible aligned 2-line filename label (standard readable text — NOT yellow-only!)
         fg = QColor(c["browser_text_sel"] if is_sel else c["browser_text"])
@@ -590,6 +731,7 @@ class _SubfolderSearchTask(QRunnable):
         signals: _SubfolderSearchSignals,
         *,
         max_results: int = 500,
+        max_scanned: int = 8000,
         max_seconds: float = 20.0,
     ):
         super().__init__()
@@ -601,18 +743,20 @@ class _SubfolderSearchTask(QRunnable):
         self.cancel_event = cancel_event
         self.signals = signals
         self.max_results = max_results
+        self.max_scanned = max_scanned
         self.max_seconds = max_seconds
 
     def run(self) -> None:
         results: list[dict] = []
         deadline = time.monotonic() + self.max_seconds
         truncated = False
+        scanned = 0
         stack: list[Path] = [self.root_folder]
         root_norm = os.path.normpath(str(self.root_folder))
         while stack:
             if self.cancel_event.is_set() or self._gen_fn() != self.generation:
                 return
-            if time.monotonic() > deadline or len(results) >= self.max_results:
+            if time.monotonic() > deadline or len(results) >= self.max_results or scanned >= self.max_scanned:
                 truncated = True
                 break
             cur = stack.pop()
@@ -621,7 +765,8 @@ class _SubfolderSearchTask(QRunnable):
                     for entry in it:
                         if self.cancel_event.is_set() or self._gen_fn() != self.generation:
                             return
-                        if time.monotonic() > deadline or len(results) >= self.max_results:
+                        scanned += 1
+                        if time.monotonic() > deadline or len(results) >= self.max_results or scanned >= self.max_scanned:
                             truncated = True
                             break
                         entry_clean = _strip_extended_prefix(entry.path)
@@ -727,6 +872,38 @@ class ExplorerPane(QWidget):
         self._syncing_tree: bool = False
         self._pending_tree_path: str = ""
         self._last_error: str = ""
+        self._dir_error_kind: str = ""
+        self._dir_loading: bool = False
+        self._dir_showing_spinner: bool = False
+        self._dir_gen: int = 0
+        self._dir_pending_preserve_scroll: bool = False
+        self._dir_pending_saved_scroll: int = 0
+        self._dir_pending_restore_scroll: int | None = None
+        self._dir_local_pool = QThreadPool(self)
+        self._dir_local_pool.setMaxThreadCount(2)
+        self._dir_net_pool = QThreadPool(self)
+        self._dir_net_pool.setMaxThreadCount(1)
+        self._dir_signals = _DirLoadSignals(self)
+        self._dir_signals.finished.connect(self._on_dir_loaded)
+        self._network_roots: set[str] = get_network_drive_roots()
+        self._custom_dir_loader = None
+        self._local_load_timeout_ms: int = 3000
+        self._net_load_timeout_ms: int = 6000
+        self._loading_delay_ms: int = 150
+        self._dir_timeout_timer = QTimer(self)
+        self._dir_timeout_timer.setSingleShot(True)
+        self._dir_timeout_timer.timeout.connect(self._on_dir_load_timeout)
+        self._dir_loading_delay_timer = QTimer(self)
+        self._dir_loading_delay_timer.setSingleShot(True)
+        self._dir_loading_delay_timer.timeout.connect(self._on_dir_loading_delay)
+        self._search_scope: str = "subfolders"
+        self._search_max_results: int = 500
+        self._search_max_scanned: int = 8000
+        self._search_truncated: bool = False
+        self._search_spin_angle: int = 0
+        self._search_spinner_timer = QTimer(self)
+        self._search_spinner_timer.setInterval(120)
+        self._search_spinner_timer.timeout.connect(self._tick_search_spinner)
         self._ext_nav_state: tuple[bool, bool] | None = None
         self._crumb_parts: list[tuple[str, str]] = []
         self._search_pool = QThreadPool(self)
@@ -798,7 +975,7 @@ class ExplorerPane(QWidget):
 
         # Wide address bar: PC icon + clickable breadcrumbs + click empty space to edit (no pencil)
         self.addr_stack = QStackedWidget()
-        self.addr_stack.setMinimumWidth(90)
+        self.addr_stack.setMinimumWidth(160)
         self.addr_stack.setFixedHeight(28)
         self.crumb_widget = QWidget()
         self.crumb_widget.setObjectName("crumbBar")
@@ -840,12 +1017,12 @@ class ExplorerPane(QWidget):
         self.addr_stack.addWidget(self.path_edit)
         nav_bar.addWidget(self.addr_stack, 1)
 
-        # Windows Explorer-style "Search <folder name>" box (recursive background search)
+        # Windows Explorer-style "Search <folder name>" box with scope toggle chip
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search folder")
-        self.search_edit.setToolTip("Search this folder and its subfolders (Esc clears)")
+        self.search_edit.setToolTip("Search current folder (Ctrl+F · Esc clears)")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(96)
+        self.search_edit.setMinimumWidth(112)
         self.search_edit.setMaximumWidth(185)
         self.search_edit.setFixedHeight(28)
         self._search_icon_action = QAction(lucide_icon("search", size=13, color="#8B8B8B"), "", self.search_edit)
@@ -853,6 +1030,16 @@ class ExplorerPane(QWidget):
         self.search_edit.textChanged.connect(self._on_search_text_changed)
         self.search_edit.installEventFilter(self)
         nav_bar.addWidget(self.search_edit)
+
+        self.search_scope_btn = QPushButton("Subfolders")
+        self.search_scope_btn.setObjectName("iconBtn")
+        self.search_scope_btn.setCheckable(True)
+        self.search_scope_btn.setChecked(True)
+        self.search_scope_btn.setFixedHeight(26)
+        self.search_scope_btn.setStyleSheet("padding: 0 5px; font-size: 7.5pt; border-radius: 4px;")
+        self.search_scope_btn.clicked.connect(self._toggle_search_scope)
+        nav_bar.addWidget(self.search_scope_btn)
+        self._sync_search_scope_btn()
 
         self.sort_combo = QComboBox()
         self.sort_combo.setVisible(False)
@@ -892,6 +1079,15 @@ class ExplorerPane(QWidget):
         nav_bar.addWidget(self.grid_view_btn)
 
         outer.addLayout(nav_bar)
+
+        self.search_cap_label = QLabel("")
+        self.search_cap_label.setObjectName("mutedLabel")
+        self.search_cap_label.setStyleSheet(
+            "padding: 2px 8px; font-size: 8pt; background-color: rgba(204, 167, 0, 28); "
+            "border-bottom: 1px solid rgba(204, 167, 0, 80); color: #E2C66D;"
+        )
+        self.search_cap_label.setVisible(False)
+        outer.addWidget(self.search_cap_label)
 
         # Splitter: Left folder tree + Right list/grid stack
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -1005,14 +1201,50 @@ class ExplorerPane(QWidget):
         gw_lay.addWidget(self.grid, 1)
         self.view_stack.addWidget(self.grid_wrap)
 
-        self.empty_label = QLabel(
-            "This folder is empty — or clear the filter box above to see all files."
-        )
+        # Dedicated state widget (Loading / Empty / No matches / Offline / Access Denied / Error)
+        self.state_widget = QWidget()
+        st_lay = QVBoxLayout(self.state_widget)
+        st_lay.setContentsMargins(24, 24, 24, 24)
+        st_lay.setSpacing(8)
+        st_lay.addStretch(1)
+        self.state_icon_label = QLabel()
+        self.state_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        st_lay.addWidget(self.state_icon_label)
+        self.empty_label = QLabel("This folder is empty")
         self.empty_label.setObjectName("mutedLabel")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_label.setWordWrap(True)
-        self.empty_label.setVisible(False)
-        self.view_stack.addWidget(self.empty_label)
+        self.empty_label.setStyleSheet("font-size: 10pt; font-weight: 600;")
+        st_lay.addWidget(self.empty_label)
+        self.state_detail_label = QLabel("")
+        self.state_detail_label.setObjectName("mutedLabel")
+        self.state_detail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.state_detail_label.setWordWrap(True)
+        self.state_detail_label.setVisible(False)
+        st_lay.addWidget(self.state_detail_label)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        self.state_retry_btn = QPushButton("Retry")
+        self.state_retry_btn.setIcon(lucide_icon("refresh-cw", size=13))
+        self.state_retry_btn.setVisible(False)
+        self.state_retry_btn.clicked.connect(self.refresh)
+        btn_row.addWidget(self.state_retry_btn)
+        self.state_clear_search_btn = QPushButton("Clear Search")
+        self.state_clear_search_btn.setIcon(lucide_icon("x", size=13))
+        self.state_clear_search_btn.setVisible(False)
+        self.state_clear_search_btn.clicked.connect(self._clear_search)
+        btn_row.addWidget(self.state_clear_search_btn)
+        self.state_search_sub_btn = QPushButton("Search Subfolders")
+        self.state_search_sub_btn.setIcon(lucide_icon("folder-search", size=13))
+        self.state_search_sub_btn.setVisible(False)
+        self.state_search_sub_btn.clicked.connect(self._switch_to_subfolders_and_search)
+        btn_row.addWidget(self.state_search_sub_btn)
+        btn_row.addStretch(1)
+        st_lay.addLayout(btn_row)
+        st_lay.addStretch(1)
+        self._state_kind: str = "empty"
+        self.view_stack.addWidget(self.state_widget)
 
         if self._detach_folder_tree:
             outer.addWidget(self.view_stack, 1)
@@ -1100,7 +1332,12 @@ class ExplorerPane(QWidget):
                     st_item.setToolTip(tip)
 
     def shutdown(self) -> None:
-        """Stop all timers, marquee auto-scroll, and background search cleanly."""
+        """Stop all timers, marquee auto-scroll, directory loaders, and background search cleanly."""
+        self._dir_gen += 1
+        self._dir_loading = False
+        self._dir_timeout_timer.stop()
+        self._dir_loading_delay_timer.stop()
+        self._search_spinner_timer.stop()
         if hasattr(self, "grid"):
             self.grid.stop_marquee()
         self._typeahead_timer.stop()
@@ -1112,6 +1349,120 @@ class ExplorerPane(QWidget):
         if hasattr(self, "_search_pool"):
             self._search_pool.clear()
             self._search_pool.waitForDone(1500)
+        if hasattr(self, "_dir_local_pool"):
+            self._dir_local_pool.clear()
+            self._dir_local_pool.waitForDone(1500)
+        if hasattr(self, "_dir_net_pool"):
+            self._dir_net_pool.clear()
+            self._dir_net_pool.waitForDone(1000)
+
+    def wait_for_load(self, timeout_ms: int = 5000) -> bool:
+        """Pump Qt events until the active directory load completes or timeout expires."""
+        app = QApplication.instance()
+        deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+        while self._dir_loading and time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            time.sleep(0.005)
+        if app is not None:
+            app.processEvents()
+        return not self._dir_loading
+
+    def focus_search(self) -> None:
+        self.search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def search_scope(self) -> str:
+        return self._search_scope
+
+    def set_search_scope(self, scope: str) -> None:
+        new_scope = "this" if scope == "this" else "subfolders"
+        if new_scope == self._search_scope:
+            return
+        self._search_scope = new_scope
+        self._sync_search_scope_btn()
+        q = self.search_edit.text().strip()
+        if q:
+            if new_scope == "this":
+                self._cancel_search()
+                self._apply_filter_and_sort()
+            else:
+                self._search_results = None
+                self._search_timer.start()
+
+    def _toggle_search_scope(self) -> None:
+        self.set_search_scope("this" if self._search_scope == "subfolders" else "subfolders")
+
+    def _switch_to_subfolders_and_search(self) -> None:
+        self._search_scope = "subfolders"
+        self._sync_search_scope_btn()
+        if self.search_edit.text().strip():
+            self._start_subfolder_search()
+
+    def _sync_search_scope_btn(self) -> None:
+        if not hasattr(self, "search_scope_btn"):
+            return
+        is_sub = self._search_scope == "subfolders"
+        self.search_scope_btn.setChecked(is_sub)
+        self.search_scope_btn.setText("Subfolders" if is_sub else "This folder")
+        self.search_scope_btn.setToolTip(
+            "Search scope: Subfolders (recursive, capped for safety) — click to switch to This folder"
+            if is_sub
+            else "Search scope: This folder only — click to include Subfolders"
+        )
+
+    def _tick_search_spinner(self) -> None:
+        if not self._search_active:
+            self._search_spinner_timer.stop()
+            self._search_icon_action.setIcon(lucide_icon("search", size=13, color="#8B8B8B"))
+            return
+        self._search_spin_angle = (self._search_spin_angle + 45) % 360
+        base = lucide_pixmap("loader-circle", size=13, color=self._colors["primary"], dpr=2.0)
+        if not base.isNull():
+            canvas = QPixmap(base.size())
+            canvas.fill(Qt.GlobalColor.transparent)
+            canvas.setDevicePixelRatio(base.devicePixelRatio())
+            p = QPainter(canvas)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            lw = base.width() / base.devicePixelRatio()
+            lh = base.height() / base.devicePixelRatio()
+            p.translate(lw / 2, lh / 2)
+            p.rotate(self._search_spin_angle)
+            p.drawPixmap(int(-lw / 2), int(-lh / 2), base)
+            p.end()
+            ic = QIcon()
+            ic.addPixmap(canvas)
+            self._search_icon_action.setIcon(ic)
+
+    def _show_state_view(
+        self,
+        kind: str,
+        title: str,
+        detail: str = "",
+        *,
+        show_retry: bool = False,
+        show_clear_search: bool = False,
+        show_search_subfolders: bool = False,
+    ) -> None:
+        self._state_kind = kind
+        icon_map = {
+            "loading": ("loader-circle", self._colors["primary"]),
+            "empty": ("folder-open", "#8B8B8B"),
+            "no_matches": ("search-x", "#8B8B8B"),
+            "offline": ("wifi-off", "#CCA700"),
+            "denied": ("shield-alert", "#E57373"),
+            "error": ("alert-triangle", "#E57373"),
+        }
+        ic_name, ic_col = icon_map.get(kind, ("folder-open", "#8B8B8B"))
+        self.state_icon_label.setPixmap(lucide_pixmap(ic_name, color=ic_col, size=32, dpr=2.0))
+        self.empty_label.setText(title)
+        self.empty_label.setVisible(True)
+        self.state_detail_label.setText(detail)
+        self.state_detail_label.setVisible(bool(detail))
+        self.state_retry_btn.setVisible(show_retry)
+        self.state_clear_search_btn.setVisible(show_clear_search)
+        self.state_search_sub_btn.setVisible(show_search_subfolders)
+        self.view_stack.setCurrentIndex(2)
 
     def visible_paths(self) -> list[Path]:
         """Return ordered visible Paths (dirs + files) matching the active view."""
@@ -1582,17 +1933,18 @@ class ExplorerPane(QWidget):
 
         folder_label = Path(resolved).name or resolved.rstrip("\\/") or "folder"
         self.search_edit.setPlaceholderText(f"Search {folder_label}")
-        self.search_edit.setToolTip(f"Search {folder_label} and its subfolders (Esc clears)")
+        # Default to "This folder" on drive roots & network/UNC/WSL paths to prevent slow crawls
+        if is_drive_root(resolved) or is_network_or_unc_path(resolved, self._network_roots):
+            self._search_scope = "this"
+        else:
+            self._search_scope = "subfolders"
+        self._sync_search_scope_btn()
+        self.search_edit.setToolTip(f"Search {folder_label} (Ctrl+F · Esc clears)")
         self._update_nav_buttons()
         self._rebuild_breadcrumbs(resolved)
         self.addr_stack.setCurrentIndex(0)
-        # Refresh file list FIRST so it never lags behind the address bar even on slow SMB drives
-        self.refresh(preserve_scroll=False)
-        if restore_scroll is not None:
-            self.set_scroll_value(restore_scroll)
-        else:
-            self.grid.verticalScrollBar().setValue(0)
-            self.table.verticalScrollBar().setValue(0)
+        # Refresh file list asynchronously so navigation never blocks the UI thread
+        self.refresh(preserve_scroll=False, restore_scroll=restore_scroll)
         self._watch_current_folder(resolved)
         self._sync_tree_to(resolved)
         self.selection_changed.emit([])
@@ -1858,6 +2210,7 @@ class ExplorerPane(QWidget):
 
     def _cancel_search(self) -> None:
         self._search_timer.stop()
+        self._search_spinner_timer.stop()
         self._search_gen += 1
         if self._search_cancel is not None:
             self._search_cancel.set()
@@ -1865,6 +2218,11 @@ class ExplorerPane(QWidget):
         self._search_pool.clear()
         self._search_active = False
         self._search_results = None
+        self._search_truncated = False
+        if hasattr(self, "_search_icon_action"):
+            self._search_icon_action.setIcon(lucide_icon("search", size=13, color="#8B8B8B"))
+        if hasattr(self, "search_cap_label"):
+            self.search_cap_label.setVisible(False)
 
     def _on_search_text_changed(self, text: str) -> None:
         q = (text or "").strip()
@@ -1872,17 +2230,19 @@ class ExplorerPane(QWidget):
             self._cancel_search()
             self._apply_filter_and_sort()
             return
-        self._search_results = None
+        self._cancel_search()
         self._apply_filter_and_sort()
-        self._search_timer.start()
+        if self._search_scope == "subfolders":
+            self._search_timer.start()
 
     def _start_subfolder_search(self) -> None:
         q = self.search_edit.text().strip()
-        if not q or not self._current_folder:
+        if not q or not self._current_folder or self._search_scope != "subfolders":
             return
         self._cancel_search()
         self._search_cancel = threading.Event()
         self._search_active = True
+        self._search_spinner_timer.start()
         self.status_message.emit(f"Searching for '{q}' in subfolders…")
         task = _SubfolderSearchTask(
             self._search_gen,
@@ -1892,6 +2252,8 @@ class ExplorerPane(QWidget):
             self._show_hidden_items,
             self._search_cancel,
             self._search_signals,
+            max_results=self._search_max_results,
+            max_scanned=self._search_max_scanned,
         )
         self._search_pool.start(task)
 
@@ -1899,6 +2261,9 @@ class ExplorerPane(QWidget):
         if generation != self._search_gen:
             return
         self._search_active = False
+        self._search_spinner_timer.stop()
+        self._search_icon_action.setIcon(lucide_icon("search", size=13, color="#8B8B8B"))
+        self._search_truncated = bool(truncated)
         fpaths = [e["path"] for e in results if not e["is_dir"]]
         try:
             statuses = self.store.get_statuses_for_paths(fpaths)
@@ -1910,8 +2275,14 @@ class ExplorerPane(QWidget):
         self._search_results = results
         self._apply_filter_and_sort()
         q = self.search_edit.text().strip()
-        suffix = " (first 500 shown)" if truncated else ""
-        self.status_message.emit(f"Found {len(results)} item(s) for '{q}'{suffix}")
+        if truncated:
+            msg = f"Showing first {len(results)} matches — refine query"
+            self.search_cap_label.setText(msg)
+            self.search_cap_label.setVisible(True)
+            self.status_message.emit(msg)
+        else:
+            self.search_cap_label.setVisible(False)
+            self.status_message.emit(f"Found {len(results)} item(s) for '{q}'")
 
     def _clear_search(self) -> None:
         self._cancel_search()
@@ -1962,55 +2333,43 @@ class ExplorerPane(QWidget):
                 git.setForeground(QBrush(QColor(_STATUS_COLOR.get(new_st, "#CCCCCC"))))
         self.grid.viewport().update()
 
-    def refresh(self, *, preserve_scroll: bool = True) -> None:
-        if not self._current_folder:
-            return
-        saved_scroll = self.current_scroll_value() if preserve_scroll else 0
-        self.refresh_requested.emit()
-        self.thumbnails.clear_pending()
-        folder = Path(self._current_folder)
-        raw_entries: list[dict] = []
-        file_paths: list[Path] = []
-        self._last_error = ""
-        try:
-            with os.scandir(_scan_path(folder)) as it:
-                for entry in it:
-                    entry_clean = _strip_extended_prefix(entry.path)
-                    p = Path(entry_clean)
-                    try:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                        st = entry.stat(follow_symlinks=False)
-                        if not self._show_hidden_items and is_hidden_or_system(entry.name, st):
-                            continue
-                        size_val = 0 if is_dir else st.st_size
-                        mtime_val = st.st_mtime
-                    except OSError:
-                        if not self._show_hidden_items and is_hidden_or_system(entry.name, None):
-                            continue
-                        # Retry once via Path/stat without hiding valid files on SMB quirks
-                        try:
-                            is_dir = p.is_dir()
-                            size_val = 0
-                            mtime_val = 0.0
-                        except OSError:
-                            continue
-                    if not is_dir:
-                        file_paths.append(p)
-                    raw_entries.append(
-                        {
-                            "path": p,
-                            "name": entry.name,
-                            "is_dir": is_dir,
-                            "ext": "" if is_dir else p.suffix.lower(),
-                            "size": size_val,
-                            "mtime": mtime_val,
-                            "status": "" if is_dir else "unlabeled",
-                        }
-                    )
-        except OSError as exc:
-            self._last_error = str(exc)
-            raw_entries = []
+    def _dir_generation(self) -> int:
+        return self._dir_gen
 
+    def _on_dir_loading_delay(self) -> None:
+        if self._dir_loading:
+            self._dir_showing_spinner = True
+            self._show_state_view("loading", "Loading folder…", self._current_folder)
+
+    def _on_dir_load_timeout(self) -> None:
+        if not self._dir_loading:
+            return
+        self._dir_gen += 1
+        self._dir_loading = False
+        self._dir_loading_delay_timer.stop()
+        self._dir_error_kind = "offline"
+        self._last_error = "Timed out waiting for this folder (drive offline or unreachable)."
+        self._entries = []
+        self._apply_filter_and_sort()
+
+    def _on_dir_loaded(
+        self,
+        generation: int,
+        folder_str: str,
+        raw_entries: list[dict],
+        err_kind: str,
+        err_msg: str,
+    ) -> None:
+        if generation != self._dir_gen:
+            return
+        self._dir_timeout_timer.stop()
+        self._dir_loading_delay_timer.stop()
+        self._dir_loading = False
+        self._dir_showing_spinner = False
+        self._dir_error_kind = err_kind or ""
+        self._last_error = err_msg or ""
+
+        file_paths = [e["path"] for e in raw_entries if not e["is_dir"]]
         try:
             statuses = self.store.get_statuses_for_paths(file_paths)
         except Exception as exc:
@@ -2024,8 +2383,48 @@ class ExplorerPane(QWidget):
 
         self._entries = raw_entries
         self._apply_filter_and_sort()
-        if preserve_scroll:
-            self.set_scroll_value(saved_scroll)
+        if self._dir_pending_restore_scroll is not None:
+            self.set_scroll_value(self._dir_pending_restore_scroll)
+        elif self._dir_pending_preserve_scroll:
+            self.set_scroll_value(self._dir_pending_saved_scroll)
+        else:
+            self.grid.verticalScrollBar().setValue(0)
+            self.table.verticalScrollBar().setValue(0)
+        self._dir_pending_restore_scroll = None
+
+    def refresh(self, *, preserve_scroll: bool = True, restore_scroll: int | None = None) -> None:
+        if not self._current_folder:
+            return
+        saved_scroll = self.current_scroll_value() if preserve_scroll else 0
+        self.refresh_requested.emit()
+        self.thumbnails.clear_pending()
+        self._dir_gen += 1
+        gen = self._dir_gen
+        self._dir_loading = True
+        self._dir_showing_spinner = False
+        self._dir_error_kind = ""
+        self._last_error = ""
+        self._dir_pending_preserve_scroll = bool(preserve_scroll)
+        self._dir_pending_saved_scroll = saved_scroll
+        self._dir_pending_restore_scroll = restore_scroll
+        self._dir_timeout_timer.stop()
+        self._dir_loading_delay_timer.stop()
+
+        is_net = is_network_or_unc_path(self._current_folder, self._network_roots)
+        timeout_ms = self._net_load_timeout_ms if is_net else self._local_load_timeout_ms
+        self._dir_timeout_timer.start(max(50, int(timeout_ms)))
+        self._dir_loading_delay_timer.start(max(10, int(self._loading_delay_ms)))
+
+        pool = self._dir_net_pool if is_net else self._dir_local_pool
+        task = _DirLoadTask(
+            gen,
+            self._dir_generation,
+            self._current_folder,
+            self._show_hidden_items,
+            self._dir_signals,
+            custom_loader=self._custom_dir_loader,
+        )
+        pool.start(task)
 
     def _filtered_sorted_entries(self) -> list[dict]:
         query = self.search_edit.text().strip().lower()
@@ -2064,7 +2463,6 @@ class ExplorerPane(QWidget):
         self._row_by_path.clear()
         self._grid_by_path.clear()
 
-        self.empty_label.setVisible(len(entries) == 0)
         if len(entries) == 0:
             self.table.blockSignals(True)
             self.table.clearSelection()
@@ -2074,15 +2472,40 @@ class ExplorerPane(QWidget):
             self.grid.clearSelection()
             self.grid.clear()
             self.grid.blockSignals(False)
-            if self._last_error:
-                self.empty_label.setText(f"Could not read this folder:\n{self._last_error}")
-            elif self.search_edit.text().strip():
-                self.empty_label.setText(
-                    f"No files match '{self.search_edit.text().strip()}'. Clear the filter box to see everything."
+            q = self.search_edit.text().strip()
+            if self._dir_loading and self._dir_showing_spinner:
+                self._show_state_view("loading", "Loading folder…", self._current_folder)
+            elif self._dir_error_kind == "offline":
+                self._show_state_view(
+                    "offline",
+                    "Folder unreachable or timed out",
+                    self._last_error,
+                    show_retry=True,
+                )
+            elif self._dir_error_kind == "denied":
+                self._show_state_view(
+                    "denied",
+                    "Access denied",
+                    self._last_error or "You don't have permission to open this folder.",
+                    show_retry=True,
+                )
+            elif self._last_error:
+                self._show_state_view(
+                    "error",
+                    "Could not read this folder",
+                    self._last_error,
+                    show_retry=True,
+                )
+            elif q:
+                self._show_state_view(
+                    "no_matches",
+                    f"No matches for '{q}'",
+                    "Try a different keyword or expand your search scope.",
+                    show_clear_search=True,
+                    show_search_subfolders=(self._search_scope == "this"),
                 )
             else:
-                self.empty_label.setText("This folder is empty. Choose another folder on the left.")
-            self.view_stack.setCurrentIndex(2)
+                self._show_state_view("empty", "This folder is empty")
             return
         self.view_stack.setCurrentIndex(1 if self._view_mode == "grid" else 0)
         if self._view_mode == "list":
@@ -2102,6 +2525,12 @@ class ExplorerPane(QWidget):
                     name_item.setToolTip(f"{e['name']}  ·  {rel_p}")
                 if e["is_dir"]:
                     name_item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=20))
+                    if is_protected_system_path(p):
+                        tip_parts = [e["name"]]
+                        if rel_p:
+                            tip_parts.append(rel_p)
+                        tip_parts.append("System / protected folder (read-only)")
+                        name_item.setToolTip("  ·  ".join(tip_parts))
                 else:
                     name_item.setIcon(self.thumbnails.win_icons.file_type_icon(e["ext"], size=20))
                     st_key = e["status"] or "unlabeled"
@@ -2148,8 +2577,10 @@ class ExplorerPane(QWidget):
                 sub_tip = f"  ·  {rel_p}" if rel_p else ""
                 if not e["is_dir"]:
                     item.setToolTip(f"{e['name']}{sub_tip}  ·  {self._status_tip_for(st_key)}")
-                elif rel_p:
-                    item.setToolTip(f"{e['name']}{sub_tip}")
+                else:
+                    prot_tip = "  ·  System / protected folder (read-only)" if is_protected_system_path(p) else ""
+                    if rel_p or prot_tip:
+                        item.setToolTip(f"{e['name']}{sub_tip}{prot_tip}")
                 if e["is_dir"]:
                     item.setIcon(self.thumbnails.win_icons.folder_icon_for_path(p, size=120))
                 else:
@@ -2491,7 +2922,7 @@ class ExplorerPane(QWidget):
                     ):
                         event.accept()
                         return True
-                    if has_ctrl and key in (Qt.Key.Key_R, Qt.Key.Key_A):
+                    if has_ctrl and key in (Qt.Key.Key_R, Qt.Key.Key_A, Qt.Key.Key_F):
                         event.accept()
                         return True
             if etype == QEvent.Type.KeyPress:
@@ -2511,6 +2942,9 @@ class ExplorerPane(QWidget):
                         return True
                     if key == Qt.Key.Key_R and has_ctrl:
                         self.refresh()
+                        return True
+                    if key == Qt.Key.Key_F and has_ctrl:
+                        self.focus_search()
                         return True
                     if key == Qt.Key.Key_A and has_ctrl:
                         if has_shift:
