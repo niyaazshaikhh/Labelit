@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -109,11 +111,76 @@ def get_drive_icon(drive_kind: str, drive_path: str = "", size: int = 20) -> QIc
     return _extract_icon_from_resource(res, size=size)
 
 
-def fetch_quick_access_pinned() -> list[dict[str, Any]]:
+def is_network_or_unc_path(path_str: str, network_roots: set[str] | None = None) -> bool:
+    """Return True for UNC/WSL paths or paths on mapped network drive roots."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return True
+    if network_roots:
+        norm = os.path.normcase(os.path.normpath(raw))
+        if len(norm) >= 2 and norm[1] == ":":
+            root = norm[:2] + "\\"
+            return root in network_roots
+    return False
+
+
+def _run_cancellable(
+    cmd: list[str],
+    *,
+    timeout: float = 10.0,
+    cancel_event: threading.Event | None = None,
+) -> bytes | None:
+    """Run a subprocess with polling cancel support so shutdown never orphans or hangs."""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except OSError:
+        return None
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                try:
+                    proc.communicate(timeout=0.5)
+                except Exception:
+                    pass
+                return None
+            if time.monotonic() >= deadline:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=0.5)
+                except Exception:
+                    pass
+                return None
+            try:
+                stdout, _stderr = proc.communicate(timeout=0.08)
+                return stdout if proc.returncode == 0 else stdout
+            except subprocess.TimeoutExpired:
+                continue
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return None
+
+
+def fetch_quick_access_pinned(
+    *,
+    cancel_event: threading.Event | None = None,
+    timeout: float = 10.0,
+) -> list[dict[str, Any]]:
     """Read real Quick Access folders (pinned + frequent) from Windows File Explorer.
 
     Matches Windows 11 Explorer's top navigation section without duplicating paths.
-    Each entry includes `name`, `path`, and `pinned` (`True` when explicitly pinned).
+    Each entry includes `name`, `path`, `pinned` (`True` when explicitly pinned), and `exists`.
     """
     if sys.platform != "win32":
         return []
@@ -130,14 +197,14 @@ def fetch_quick_access_pinned() -> list[dict[str, Any]]:
         "$out|ConvertTo-Json -Compress"
     )
     try:
-        r = subprocess.run(
+        raw_bytes = _run_cancellable(
             ["powershell.exe", "-NoProfile", "-Command", ps],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            creationflags=_CREATE_NO_WINDOW,
+            timeout=timeout,
+            cancel_event=cancel_event,
         )
-        raw = (r.stdout or "").strip()
+        if raw_bytes is None:
+            return []
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
         if not raw:
             return []
         data = json.loads(raw)
@@ -153,11 +220,20 @@ def fetch_quick_access_pinned() -> list[dict[str, Any]]:
             if key in seen:
                 continue
             seen.add(key)
+            # Only stat local paths here; avoid stalling Quick Access refresh on offline SMB
+            if is_network_or_unc_path(raw_path):
+                exists = True
+            else:
+                try:
+                    exists = os.path.isdir(raw_path)
+                except OSError:
+                    exists = False
             results.append(
                 {
                     "name": str(d.get("name") or Path(raw_path).name),
                     "path": raw_path,
                     "pinned": bool(d.get("pinned", True)),
+                    "exists": exists,
                 }
             )
         return results
@@ -165,23 +241,26 @@ def fetch_quick_access_pinned() -> list[dict[str, Any]]:
         return []
 
 
-def fetch_wsl_distros() -> list[str]:
+def fetch_wsl_distros(
+    *,
+    cancel_event: threading.Event | None = None,
+    timeout: float = 5.0,
+) -> list[str]:
     """Return installed WSL distro names without waking WSL VMs."""
     if sys.platform != "win32":
         return []
     try:
-        r = subprocess.run(
+        raw_bytes = _run_cancellable(
             ["wsl.exe", "-l", "-q"],
-            capture_output=True,
-            timeout=5,
-            creationflags=_CREATE_NO_WINDOW,
+            timeout=timeout,
+            cancel_event=cancel_event,
         )
-        if r.returncode != 0 or not r.stdout:
+        if not raw_bytes:
             return []
         # wsl.exe outputs UTF-16LE on Windows
-        text = r.stdout.decode("utf-16-le", errors="ignore").replace("\x00", "")
+        text = raw_bytes.decode("utf-16-le", errors="ignore").replace("\x00", "")
         if not text.strip():
-            text = r.stdout.decode("utf-8", errors="ignore")
+            text = raw_bytes.decode("utf-8", errors="ignore")
         return [line.strip() for line in text.splitlines() if line.strip()]
     except Exception:
         return []

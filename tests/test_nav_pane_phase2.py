@@ -72,9 +72,7 @@ def test_single_tab_stop_and_accessibility_metadata(tmp_path: Path) -> None:
         assert nav.tree.focusPolicy() == Qt.FocusPolicy.StrongFocus
         assert "Explorer" in nav.tree.accessibleName()
     finally:
-        nav._refresh_timer.stop()
-        nav._pool.clear()
-        nav._pool.waitForDone(1500)
+        nav.shutdown()
         nav.close()
         app.processEvents()
 
@@ -146,9 +144,7 @@ def test_chevron_click_vs_row_click_vs_double_click_and_virtual_root(tmp_path: P
         assert pc_item.isExpanded() is (not pc_was_exp)
         assert errors == []
     finally:
-        nav._refresh_timer.stop()
-        nav._pool.clear()
-        nav._pool.waitForDone(1500)
+        nav.shutdown()
         nav.close()
         app.processEvents()
 
@@ -230,6 +226,10 @@ def test_keyboard_matrix_enter_space_typeahead_and_skip_non_interactive(tmp_path
         _send_key(tree, Qt.Key.Key_Right)
         assert alpha_item.isExpanded() is True
         assert tree.currentItem() is alpha_item
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and nav.is_node_loading(alpha_item):
+            app.processEvents()
+            time.sleep(0.015)
         _send_key(tree, Qt.Key.Key_Right)
         assert Path(str(tree.currentItem().data(0, _ROLE_PATH))) == alpha_sub
         _send_key(tree, Qt.Key.Key_Left)
@@ -299,9 +299,7 @@ def test_keyboard_matrix_enter_space_typeahead_and_skip_non_interactive(tmp_path
         if orig_has_focus is not None:
             tree.hasFocus = orig_has_focus  # type: ignore[method-assign]
     finally:
-        nav._refresh_timer.stop()
-        nav._pool.clear()
-        nav._pool.waitForDone(1500)
+        nav.shutdown()
         nav.close()
         app.processEvents()
 
@@ -380,10 +378,16 @@ def test_focus_isolation_ctrl_b_and_rebuild_state_persistence(tmp_path: Path) ->
 
         p_item = nav.tree.topLevelItem(0)
         p_item.setExpanded(True)
-        app.processEvents()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (nav.is_node_loading(p_item) or p_item.childCount() == 0):
+            app.processEvents()
+            time.sleep(0.015)
         c_item = p_item.child(0)
         c_item.setExpanded(True)
-        app.processEvents()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and nav.is_node_loading(c_item):
+            app.processEvents()
+            time.sleep(0.015)
         assert c_item.isExpanded()
 
         # Set active = Parent, keyboard focus = Child (intentionally separated)
@@ -395,6 +399,10 @@ def test_focus_isolation_ctrl_b_and_rebuild_state_persistence(tmp_path: Path) ->
 
         # Trigger rebuild (same path as 60s refresh timer)
         nav._rebuild_tree()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and bool(nav._inflight_loads):
+            app.processEvents()
+            time.sleep(0.015)
         app.processEvents()
 
         new_p = nav._resolve_item_for_path(str(nested_parent), prefer_section="qa")

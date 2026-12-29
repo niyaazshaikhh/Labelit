@@ -104,9 +104,7 @@ def test_nav_pane_structure_order_and_wsl_visibility(tmp_path: Path) -> None:
     nav._on_async_loaded([], [])
     labels_no_wsl = [nav.tree.topLevelItem(i).text(0) for i in range(nav.tree.topLevelItemCount())]
     assert "Linux" not in labels_no_wsl
-    nav._refresh_timer.stop()
-    nav._pool.clear()
-    nav._pool.waitForDone(2000)
+    nav.shutdown()
     app.processEvents()
 
 

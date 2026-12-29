@@ -717,9 +717,7 @@ class MainWindow(QMainWindow):
         self.explorer_header = _ExplorerHeader(self.left_panel)
         self.explorer_header.reveal_requested.connect(self.nav_pane.reveal_active)
         self.explorer_header.collapse_all_requested.connect(self.nav_pane.collapse_all)
-        self.explorer_header.refresh_requested.connect(
-            lambda: self.nav_pane.refresh_windows_lists(force_rebuild=True)
-        )
+        self.explorer_header.refresh_requested.connect(self.nav_pane.refresh_all)
         left_lay.addWidget(self.explorer_header)
         left_lay.addWidget(self.nav_pane, 1)
 
@@ -2885,6 +2883,8 @@ class MainWindow(QMainWindow):
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _bus_on_folder_fs_changed(self, _folder: str) -> None:
+        if getattr(self, "_closing", False):
+            return
         if not self.is_editor_active():
             self.workspace.refresh()
         if self._workflow_canvas is not None and self.is_workflow_active():
@@ -3464,11 +3464,7 @@ class MainWindow(QMainWindow):
             self.corel_preview.cancel_active()
         # Stop background timers & wait briefly for owned thread pools before closing DB
         if hasattr(self, "nav_pane"):
-            if hasattr(self.nav_pane, "_refresh_timer"):
-                self.nav_pane._refresh_timer.stop()
-            if hasattr(self.nav_pane, "_pool"):
-                self.nav_pane._pool.clear()
-                self.nav_pane._pool.waitForDone(1500)
+            self.nav_pane.shutdown()
         if hasattr(self, "explorer"):
             if hasattr(self.explorer, "_search_cancel") and self.explorer._search_cancel is not None:
                 self.explorer._search_cancel.set()

@@ -8,21 +8,25 @@ Sections:
 
 (Home and Gallery are intentionally omitted from the Explorer pane; the top-bar Home icon returns to the main layout.)
 
-Phase 1 + Phase 2 scope:
+Phase 1–3 scope:
 - Visual integrity, hierarchy, subtle 1px indent guides, custom-pin/recent indicators, divider
 - Distinct tokens for Rest, Hover, Active (unfocused), Keyboard Focused, Active+Focused, Disabled
 - Shared active-path sync with dual-representation rule (prefer clicked/activated entry; otherwise QA)
-- Single Tab stop with Qt tree accessibility metadata
-- Mouse semantics: chevron-only toggles expand/collapse; row label/icon navigates; double-click toggles
-- Full focus-scoped keyboard matrix + 700ms type-ahead jump with repeated-letter cycling
-- Rebuild & restart preservation of nested expanded keys, scroll position, active & focused items
+- Single Tab stop, mouse semantics (chevron-only, row click, double-click), full keyboard matrix & type-ahead
+- Isolated async pools (Shell / Local / Network-UNC-WSL), per-node generation tokens & deadlines/timeouts
+- Inline loading spinner (replaces chevron on loading node only), caching with TTL, duplicate-read guard
+- Distinct offline/unreachable, access-denied, empty, missing-path, and error states + inline Retry row
+- F5 / Ctrl+R refresh shortcuts, safe incremental Quick Access reconciliation & clean shutdown()
 """
 
 from __future__ import annotations
 
+import errno
 import os
+import threading
+import time
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from PySide6.QtCore import (
     QEvent,
@@ -66,6 +70,7 @@ from app.services.win_nav import (
     get_known_user_folders,
     get_local_and_mapped_drives,
     get_virtual_shell_icon,
+    is_network_or_unc_path,
     pin_folder_to_quick_access,
     unpin_folder_from_quick_access,
 )
@@ -79,12 +84,25 @@ _ROLE_SECTION = Qt.ItemDataRole.UserRole + 3
 _ROLE_IS_CUSTOM_PIN = Qt.ItemDataRole.UserRole + 4
 _ROLE_IS_KNOWN = Qt.ItemDataRole.UserRole + 5
 _ROLE_DRIVE_INFO = Qt.ItemDataRole.UserRole + 6
+_ROLE_NODE_STATE = Qt.ItemDataRole.UserRole + 7     # ""|"ok"|"loading"|"offline"|"denied"|"missing"|"error"
+_ROLE_NODE_REASON = Qt.ItemDataRole.UserRole + 8
+_ROLE_BASE_TOOLTIP = Qt.ItemDataRole.UserRole + 9
 
 _PLACEHOLDER_KIND = "__placeholder__"
+_LOADING_KIND = "__loading__"
 _EMPTY_INFO_KIND = "__empty_info__"
-_NON_INTERACTIVE_KINDS = (_PLACEHOLDER_KIND, _EMPTY_INFO_KIND, "sep")
+_ERROR_INFO_KIND = "__error_info__"
+_RETRY_KIND = "__retry__"
+
+_NON_INTERACTIVE_KINDS = (
+    _PLACEHOLDER_KIND,
+    _LOADING_KIND,
+    _EMPTY_INFO_KIND,
+    _ERROR_INFO_KIND,
+    "sep",
+)
 _VIRTUAL_ROOT_KINDS = ("this_pc", "network", "linux")
-_EXPANDABLE_KINDS = (
+_ENUMERABLE_KINDS = (
     "pinned",
     "quick_access",
     "user_folder",
@@ -92,8 +110,8 @@ _EXPANDABLE_KINDS = (
     "network_share",
     "wsl_distro",
     "folder",
-    *_VIRTUAL_ROOT_KINDS,
 )
+_EXPANDABLE_KINDS = (*_ENUMERABLE_KINDS, *_VIRTUAL_ROOT_KINDS)
 
 _ROW_HEIGHT = 24
 _SEP_ROW_HEIGHT = 13
@@ -101,6 +119,13 @@ _SECTION_PRIORITY = {"qa": 0, "pc": 1, "net": 2, "linux": 3}
 _TYPEAHEAD_RESET_MS = 700
 _TYPEAHEAD_ALLOWED = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
 _MAX_PERSISTED_EXPANDED = 500
+_CACHE_TTL_LOCAL_S = 30.0
+_CACHE_TTL_NET_S = 45.0
+_DEFAULT_LOCAL_TIMEOUT_MS = 3000
+_DEFAULT_NET_TIMEOUT_MS = 6000
+_SPINNER_INTERVAL_MS = 90
+
+_NET_WINERRORS = {53, 64, 67, 1203, 1219, 1222, 1231, 1236, 1265, 1326}
 
 
 def _norm_path_key(path_str: str) -> str:
@@ -127,6 +152,39 @@ def _item_node_key(item: QTreeWidgetItem) -> str:
         return ""
     section = str(item.data(0, _ROLE_SECTION) or "pc")
     return f"{section}:{pkey}"
+
+
+def _classify_os_error(exc: OSError, is_net: bool) -> tuple[str, str]:
+    """Map an OSError to a distinct node state ('offline'|'denied'|'missing'|'error') + plain reason."""
+    winerr = getattr(exc, "winerror", None)
+    err = getattr(exc, "errno", None)
+    if isinstance(exc, PermissionError) or err in (errno.EACCES, errno.EPERM) or winerr == 5:
+        return "denied", f"Access denied ({exc.strerror or exc})"
+    if winerr in _NET_WINERRORS or err in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT, errno.ECONNRESET):
+        return "offline", f"Network location unreachable ({exc.strerror or exc})"
+    if isinstance(exc, FileNotFoundError) or err == errno.ENOENT or winerr in (2, 3):
+        if is_net:
+            return "offline", f"Network path unreachable ({exc.strerror or exc})"
+        return "missing", f"Folder not found or moved ({exc.strerror or exc})"
+    return "error", str(exc) or exc.__class__.__name__
+
+
+def _default_list_subdirs(path_str: str, show_hidden: bool) -> list[tuple[str, str]]:
+    """Enumerate up to 300 sorted child directories (safe to call from worker threads)."""
+    with os.scandir(path_str) as it:
+        subdirs: list[tuple[str, str]] = []
+        for entry in it:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if not show_hidden and is_hidden_or_system(entry.name, st):
+                    continue
+                subdirs.append((entry.name, entry.path))
+            except OSError:
+                continue
+    subdirs.sort(key=lambda pair: pair[0].lower())
+    return subdirs[:300]
 
 
 def _item_depth(index: QModelIndex) -> int:
@@ -160,7 +218,7 @@ def _is_typing_focus(widget: QObject | None) -> bool:
 
 
 class _ExplorerItemDelegate(QStyledItemDelegate):
-    """Paints Explorer row icon, elided label, and subtle badge for custom Quick Access folders."""
+    """Paints Explorer row icon, elided label, state badge, and inline Retry/status rows."""
 
     def __init__(self, pane: "ExplorerNavPane"):
         super().__init__(pane.tree)
@@ -180,9 +238,10 @@ class _ExplorerItemDelegate(QStyledItemDelegate):
         tree = self.pane.tree
         colors = self.pane._colors
         item = tree.itemFromIndex(index)
+        node_state = str(index.data(_ROLE_NODE_STATE) or "")
         is_disabled = (
             not bool(option.state & QStyle.StateFlag.State_Enabled)
-            or kind in (_PLACEHOLDER_KIND, _EMPTY_INFO_KIND)
+            or kind in (_PLACEHOLDER_KIND, _LOADING_KIND, _EMPTY_INFO_KIND, _ERROR_INFO_KIND)
             or (item is not None and not bool(item.flags() & Qt.ItemFlag.ItemIsEnabled))
         )
         is_active = (item is not None) and (item is self.pane._active_item) and not is_disabled
@@ -194,31 +253,68 @@ class _ExplorerItemDelegate(QStyledItemDelegate):
         icon_size = tree.iconSize().width()
         x = rect.left() + 2
 
-        # Draw native icon vertically centered
-        icon = index.data(Qt.ItemDataRole.DecorationRole)
-        if isinstance(icon, QIcon) and not icon.isNull():
-            iy = rect.top() + (rect.height() - icon_size) // 2
-            mode = QIcon.Mode.Disabled if is_disabled else QIcon.Mode.Normal
-            icon.paint(painter, QRect(x, iy, icon_size, icon_size), Qt.AlignmentFlag.AlignCenter, mode)
-            x += icon_size + 6
+        # Draw icon vertically centered (smaller 13px Lucide icon for inline status/retry rows)
+        if kind in (_ERROR_INFO_KIND, _RETRY_KIND):
+            ic_sz = 13
+            icon = index.data(Qt.ItemDataRole.DecorationRole)
+            if isinstance(icon, QIcon) and not icon.isNull():
+                iy = rect.top() + (rect.height() - ic_sz) // 2
+                icon.paint(painter, QRect(x + 2, iy, ic_sz, ic_sz), Qt.AlignmentFlag.AlignCenter)
+                x += ic_sz + 8
         else:
-            x += 4
+            icon = index.data(Qt.ItemDataRole.DecorationRole)
+            if isinstance(icon, QIcon) and not icon.isNull():
+                iy = rect.top() + (rect.height() - icon_size) // 2
+                mode = (
+                    QIcon.Mode.Disabled
+                    if (is_disabled or node_state == "missing")
+                    else QIcon.Mode.Normal
+                )
+                icon.paint(painter, QRect(x, iy, icon_size, icon_size), Qt.AlignmentFlag.AlignCenter, mode)
+                x += icon_size + 6
+            else:
+                x += 4
 
-        # Reserve right edge slot for subtle indicator on custom Quick Access folders (not Windows known folders)
-        is_custom_pin = bool(index.data(_ROLE_IS_CUSTOM_PIN))
-        is_known = bool(index.data(_ROLE_IS_KNOWN))
-        is_qa_custom = (not is_known) and (kind in ("pinned", "quick_access"))
+        # Reserve right edge slot for state badge (offline/denied/missing/error) OR QA pin/clock badge
+        badge_name = ""
+        badge_color = ""
+        if node_state == "offline":
+            badge_name = "wifi-off"
+            badge_color = colors["unsaved_fg"]
+        elif node_state == "denied":
+            badge_name = "lock"
+            badge_color = colors["dlg_danger"]
+        elif node_state == "missing":
+            badge_name = "info"
+            badge_color = colors["unsaved_fg"]
+        elif node_state == "error":
+            badge_name = "info"
+            badge_color = colors["dlg_danger"]
+        else:
+            is_custom_pin = bool(index.data(_ROLE_IS_CUSTOM_PIN))
+            is_known = bool(index.data(_ROLE_IS_KNOWN))
+            if (not is_known) and (kind in ("pinned", "quick_access")):
+                badge_name = "pin" if is_custom_pin else "clock"
+                badge_color = (
+                    colors["nav_pin_hover_fg"] if (is_hovered or is_active) else colors["nav_pin_fg"]
+                )
+
         right_pad = 6
         badge_size = 11
         badge_rect: QRect | None = None
-        if is_qa_custom:
+        if badge_name:
             bx = rect.right() - badge_size - 6
             by = rect.top() + (rect.height() - badge_size) // 2
             badge_rect = QRect(bx, by, badge_size, badge_size)
             right_pad = badge_size + 12
 
         text_rect = QRect(x, rect.top(), max(0, rect.right() - x - right_pad), rect.height())
-        if is_disabled:
+        if kind == _RETRY_KIND:
+            fg = QColor(colors["link_fg"])
+        elif kind == _ERROR_INFO_KIND:
+            err_kind = str(index.data(_ROLE_NODE_STATE) or "")
+            fg = QColor(colors["dlg_danger"] if err_kind in ("denied", "error") else colors["unsaved_fg"])
+        elif is_disabled or node_state == "missing":
             fg = QColor(colors["nav_disabled_fg"])
         elif is_active and has_focus:
             fg = QColor(colors["nav_active_focused_fg"])
@@ -238,11 +334,8 @@ class _ExplorerItemDelegate(QStyledItemDelegate):
             elided,
         )
 
-        # Draw subtle pin icon for pinned custom folders, or muted clock icon for frequent/recent QA folders
-        if badge_rect is not None and not is_disabled:
-            badge_color = colors["nav_pin_hover_fg"] if (is_hovered or is_active) else colors["nav_pin_fg"]
-            icon_name = "pin" if is_custom_pin else "clock"
-            pix = lucide_pixmap(icon_name, color=badge_color, size=badge_size)
+        if badge_rect is not None and badge_name:
+            pix = lucide_pixmap(badge_name, color=badge_color, size=badge_size)
             if not pix.isNull():
                 painter.drawPixmap(badge_rect, pix)
 
@@ -250,7 +343,7 @@ class _ExplorerItemDelegate(QStyledItemDelegate):
 
 
 class _ExplorerTreeWidget(QTreeWidget):
-    """QTreeWidget with Phase 1 visual painting and Phase 2 mouse & keyboard navigation engine."""
+    """QTreeWidget with Phase 1 visuals, Phase 2 mouse/keyboard engine, and Phase 3 spinner/refresh."""
 
     def __init__(self, pane: "ExplorerNavPane"):
         super().__init__(pane)
@@ -292,10 +385,12 @@ class _ExplorerTreeWidget(QTreeWidget):
         if not _is_item_alive(item):
             return False
         kind = str(item.data(0, _ROLE_KIND) or "")
+        if kind == _RETRY_KIND:
+            return False
         return kind in _EXPANDABLE_KINDS or item.childCount() > 0
 
     def _visible_interactive_items(self) -> list[QTreeWidgetItem]:
-        """Return all currently visible interactive items in visual top-to-bottom order."""
+        """Return all currently visible interactive items (including inline Retry rows)."""
         out: list[QTreeWidgetItem] = []
 
         def _walk(item: QTreeWidgetItem) -> None:
@@ -329,7 +424,7 @@ class _ExplorerTreeWidget(QTreeWidget):
         self.viewport().update()
 
     def _is_chevron_hit(self, pos, index: QModelIndex) -> bool:
-        """Return True when pointer `pos` lands inside the expand/collapse chevron branch area."""
+        """Return True strictly inside this row's own chevron slot `[vr.left() - indent, vr.left())`."""
         if not index.isValid():
             return False
         item = self.itemFromIndex(index)
@@ -338,30 +433,31 @@ class _ExplorerTreeWidget(QTreeWidget):
         vr = self.visualRect(index)
         if not vr.isValid():
             return False
-        return 0 <= pos.x() < vr.left() and vr.top() <= pos.y() <= vr.bottom()
+        left_edge = max(0, vr.left() - self.indentation())
+        return left_edge <= pos.x() < vr.left() and vr.top() <= pos.y() <= vr.bottom()
 
     def _handle_typeahead(self, ch: str) -> bool:
         ch_low = ch.lower()
-        items = self._visible_interactive_items()
+        # Exclude inline Retry rows from random type-ahead jumps
+        items = [
+            it
+            for it in self._visible_interactive_items()
+            if str(it.data(0, _ROLE_KIND) or "") != _RETRY_KIND
+        ]
         if not items:
             return False
 
         cur = self.currentItem()
         cur_idx = items.index(cur) if cur in items else -1
 
-        # Repeating the same single letter cycles through matching visible nodes
         if len(ch_low) == 1 and self._typeahead_buf == ch_low:
             matches = [it for it in items if it.text(0).lower().startswith(ch_low)]
             if matches:
-                if cur in matches:
-                    nxt = matches[(matches.index(cur) + 1) % len(matches)]
-                else:
-                    nxt = matches[0]
+                nxt = matches[(matches.index(cur) + 1) % len(matches)] if cur in matches else matches[0]
                 self._focus_item(nxt)
             self._typeahead_timer.start()
             return True
 
-        # Start or extend prefix buffer
         candidate = self._typeahead_buf + ch_low
         start = (cur_idx + 1) if (not self._typeahead_buf and cur_idx >= 0) else 0
         ordered = items[start:] + items[:start] if start else items
@@ -371,15 +467,22 @@ class _ExplorerTreeWidget(QTreeWidget):
             self._typeahead_timer.start()
             self._focus_item(match)
             return True
-        # No match for extended buffer — keep timer alive briefly so user can press Esc or pause
         self._typeahead_buf = candidate
         self._typeahead_timer.start()
         return True
 
     def event(self, event) -> bool:  # noqa: N802
-        # When the tree has focus, keep Esc scoped here (clears type-ahead, never leaks or loses focus)
+        # Keep Esc, F5, and Ctrl+R scoped to the tree while focused (don't steal/leak to MainWindow)
         if event.type() == QEvent.Type.ShortcutOverride and self.hasFocus():
-            if event.key() == Qt.Key.Key_Escape:
+            k = event.key()
+            m = event.modifiers()
+            if k == Qt.Key.Key_Escape:
+                event.accept()
+                return True
+            if k == Qt.Key.Key_F5 and m == Qt.KeyboardModifier.NoModifier:
+                event.accept()
+                return True
+            if k == Qt.Key.Key_R and m == Qt.KeyboardModifier.ControlModifier:
                 event.accept()
                 return True
         return super().event(event)
@@ -392,10 +495,28 @@ class _ExplorerTreeWidget(QTreeWidget):
         key = event.key()
         mods = event.modifiers()
         alt_only = mods == Qt.KeyboardModifier.AltModifier
+        ctrl_only = mods == Qt.KeyboardModifier.ControlModifier
         no_mods = mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
         shift_only = mods == Qt.KeyboardModifier.ShiftModifier
 
-        # History / Parent navigation shortcuts (also wired in MainWindow menus)
+        # F5 / Ctrl+R: refresh focused node or full tree
+        if (key == Qt.Key.Key_F5 and no_mods) or (key == Qt.Key.Key_R and ctrl_only):
+            self._clear_typeahead()
+            cur = self.currentItem()
+            if cur is not None and _is_item_alive(cur):
+                ckind = str(cur.data(0, _ROLE_KIND) or "")
+                if ckind == _RETRY_KIND and cur.parent() is not None:
+                    self.pane.refresh_node(cur.parent())
+                elif ckind in _ENUMERABLE_KINDS:
+                    self.pane.refresh_node(cur)
+                else:
+                    self.pane.refresh_all()
+            else:
+                self.pane.refresh_all()
+            event.accept()
+            return
+
+        # History / Parent navigation shortcuts
         if alt_only:
             if key == Qt.Key.Key_Left:
                 self._clear_typeahead()
@@ -415,7 +536,7 @@ class _ExplorerTreeWidget(QTreeWidget):
             super().keyPressEvent(event)
             return
 
-        # Leave Ctrl/Meta shortcuts (like Ctrl+B, Ctrl+K, Ctrl+F) to MainWindow
+        # Leave other Ctrl/Meta shortcuts (Ctrl+B, Ctrl+K, Ctrl+F, etc.) to MainWindow
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
             super().keyPressEvent(event)
             return
@@ -441,15 +562,17 @@ class _ExplorerTreeWidget(QTreeWidget):
             return
 
         if key == Qt.Key.Key_Space and no_mods:
-            # Space mid-buffer continues type-ahead; empty buffer toggles expand/collapse only
             if self._typeahead_buf and self._typeahead_timer.isActive():
                 self._handle_typeahead(" ")
                 event.accept()
                 return
             cur = self.currentItem()
-            if cur is not None and self._is_expandable_item(cur):
-                cur.setExpanded(not cur.isExpanded())
-                self.viewport().update()
+            if cur is not None and _is_item_alive(cur):
+                if str(cur.data(0, _ROLE_KIND) or "") == _RETRY_KIND:
+                    self.pane.activate_item(cur)
+                elif self._is_expandable_item(cur):
+                    cur.setExpanded(not cur.isExpanded())
+                    self.viewport().update()
             event.accept()
             return
 
@@ -527,7 +650,6 @@ class _ExplorerTreeWidget(QTreeWidget):
             event.accept()
             return
 
-        # Type-ahead jump: a-z, 0-9, -, _
         if no_mods or shift_only:
             txt = event.text()
             if len(txt) == 1 and txt.lower() in _TYPEAHEAD_ALLOWED:
@@ -538,7 +660,6 @@ class _ExplorerTreeWidget(QTreeWidget):
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        # Never swallow mouse side buttons (test_unified_navigation.py uses global filter)
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
@@ -582,7 +703,6 @@ class _ExplorerTreeWidget(QTreeWidget):
             return
         item = self.itemFromIndex(idx)
         if item is not None and self._is_interactive_item(item) and self._is_expandable_item(item):
-            # Navigation already happened on 1st click; double-click toggles expand/collapse cleanly
             item.setExpanded(not item.isExpanded())
             self.viewport().update()
             event.accept()
@@ -604,7 +724,6 @@ class _ExplorerTreeWidget(QTreeWidget):
 
     def focusInEvent(self, event) -> None:  # noqa: N802
         super().focusInEvent(event)
-        # Ensure a valid interactive row holds the keyboard focus ring when entering via Tab
         cur = self.currentItem()
         if cur is None or not self._is_interactive_item(cur):
             target = self.pane.active_item()
@@ -627,7 +746,6 @@ class _ExplorerTreeWidget(QTreeWidget):
         vw = self.viewport().width()
         row_rect = QRect(0, option.rect.top(), vw, option.rect.height())
 
-        # Clean crisp 1px horizontal divider separating Quick Access from This PC
         if kind == "sep":
             painter.save()
             mid_y = row_rect.top() + row_rect.height() // 2
@@ -637,8 +755,9 @@ class _ExplorerTreeWidget(QTreeWidget):
             return
 
         item = self.itemFromIndex(index)
+        node_state = str(index.data(_ROLE_NODE_STATE) or "")
         is_disabled = (
-            kind in (_PLACEHOLDER_KIND, _EMPTY_INFO_KIND)
+            kind in (_PLACEHOLDER_KIND, _LOADING_KIND, _EMPTY_INFO_KIND, _ERROR_INFO_KIND)
             or (item is not None and not bool(item.flags() & Qt.ItemFlag.ItemIsEnabled))
         )
         has_focus = self.hasFocus()
@@ -647,21 +766,25 @@ class _ExplorerTreeWidget(QTreeWidget):
         is_kb_focused = has_focus and (item is not None) and (item is self.currentItem()) and not is_disabled
 
         # 1. Full-width state background & thin left accent bar
+        row_bg: QColor | None = None
         painter.save()
         if is_active and has_focus:
-            painter.fillRect(row_rect, QColor(colors["nav_active_focused_bg"]))
+            row_bg = QColor(colors["nav_active_focused_bg"])
+            painter.fillRect(row_rect, row_bg)
             painter.fillRect(
                 QRect(0, row_rect.top() + 2, 2, max(1, row_rect.height() - 4)),
                 QColor(colors["nav_active_accent"]),
             )
         elif is_active:
-            painter.fillRect(row_rect, QColor(colors["nav_active_bg"]))
+            row_bg = QColor(colors["nav_active_bg"])
+            painter.fillRect(row_rect, row_bg)
             painter.fillRect(
                 QRect(0, row_rect.top() + 2, 2, max(1, row_rect.height() - 4)),
                 QColor(colors["nav_active_accent"]),
             )
         elif is_hovered:
-            painter.fillRect(row_rect, QColor(colors["nav_hover_bg"]))
+            row_bg = QColor(colors["nav_hover_bg"])
+            painter.fillRect(row_rect, row_bg)
 
         # 2. Subtle 1px vertical indent guides for expanded levels (depth >= 1)
         depth = _item_depth(index)
@@ -688,13 +811,33 @@ class _ExplorerTreeWidget(QTreeWidget):
                 painter.drawLine(12, row_rect.top(), max(12, vw - 12), row_rect.top())
                 painter.restore()
 
-        # 3. Suppress default Qt selection/focus fill and let Qt draw branch chevron + our delegate
+        # 3. Suppress default Qt selection/focus fill and let Qt draw branch chevron + delegate
         opt = QStyleOptionViewItem(option)
         opt.state &= ~QStyle.StateFlag.State_Selected
         opt.state &= ~QStyle.StateFlag.State_HasFocus
         super().drawRow(painter, opt, index)
 
-        # 4. Crisp 1px inset keyboard focus ring
+        # 4. Replace branch chevron with inline rotating spinner ONLY on actively loading node
+        if node_state == "loading" and kind in _ENUMERABLE_KINDS:
+            vr = self.visualRect(index)
+            indent = self.indentation()
+            slot_x = max(0, vr.left() - indent)
+            slot_rect = QRect(slot_x + 1, row_rect.top() + 1, max(10, indent - 2), row_rect.height() - 2)
+            painter.save()
+            painter.fillRect(slot_rect, row_bg or QColor(colors["side"]))
+            sz = 10
+            cx = slot_rect.center().x()
+            cy = slot_rect.center().y()
+            arc_rect = QRect(cx - sz // 2, cy - sz // 2, sz, sz)
+            pen = QPen(QColor(colors["nav_active_accent"]), 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(pen)
+            start_angle = -self.pane._spinner_frame * 45 * 16
+            painter.drawArc(arc_rect, start_angle, 240 * 16)
+            painter.restore()
+
+        # 5. Crisp 1px inset keyboard focus ring
         if is_kb_focused:
             painter.save()
             painter.setPen(QPen(QColor(colors["nav_focus_ring"]), 1))
@@ -703,18 +846,88 @@ class _ExplorerTreeWidget(QTreeWidget):
 
 
 class _NavLoadSignals(QObject):
-    loaded = Signal(list, list)  # (pinned_folders, wsl_distros)
+    loaded = Signal(int, list, list)  # (shell_gen, pinned_folders, wsl_distros)
 
 
 class _NavLoadTask(QRunnable):
-    def __init__(self, signals: _NavLoadSignals):
+    def __init__(
+        self,
+        shell_gen: int,
+        cancel_event: threading.Event,
+        signals: _NavLoadSignals,
+    ):
         super().__init__()
+        self.shell_gen = shell_gen
+        self.cancel_event = cancel_event
         self.signals = signals
 
     def run(self) -> None:
-        pinned = fetch_quick_access_pinned()
-        distros = fetch_wsl_distros()
-        self.signals.loaded.emit(pinned, distros)
+        if self.cancel_event.is_set():
+            return
+        pinned = fetch_quick_access_pinned(cancel_event=self.cancel_event)
+        if self.cancel_event.is_set():
+            return
+        distros = fetch_wsl_distros(cancel_event=self.cancel_event)
+        if self.cancel_event.is_set():
+            return
+        self.signals.loaded.emit(self.shell_gen, pinned, distros)
+
+
+class _ChildLoadSignals(QObject):
+    # (node_key, node_gen, global_gen, path_str, ok, subdirs, err_state, err_reason)
+    done = Signal(str, int, int, str, bool, list, str, str)
+
+
+class _ChildLoadTask(QRunnable):
+    def __init__(
+        self,
+        node_key: str,
+        node_gen: int,
+        global_gen: int,
+        path_str: str,
+        show_hidden: bool,
+        is_net: bool,
+        dir_lister: Callable[[str], list[tuple[str, str]]] | None,
+        cancel_event: threading.Event,
+        signals: _ChildLoadSignals,
+    ):
+        super().__init__()
+        self.node_key = node_key
+        self.node_gen = node_gen
+        self.global_gen = global_gen
+        self.path_str = path_str
+        self.show_hidden = show_hidden
+        self.is_net = is_net
+        self.dir_lister = dir_lister
+        self.cancel_event = cancel_event
+        self.signals = signals
+
+    def run(self) -> None:
+        if self.cancel_event.is_set():
+            return
+        try:
+            if self.dir_lister is not None:
+                subdirs = list(self.dir_lister(self.path_str))
+            else:
+                subdirs = _default_list_subdirs(self.path_str, self.show_hidden)
+            if self.cancel_event.is_set():
+                return
+            self.signals.done.emit(
+                self.node_key, self.node_gen, self.global_gen, self.path_str, True, subdirs, "ok", ""
+            )
+        except OSError as exc:
+            if self.cancel_event.is_set():
+                return
+            state, reason = _classify_os_error(exc, self.is_net)
+            self.signals.done.emit(
+                self.node_key, self.node_gen, self.global_gen, self.path_str, False, [], state, reason
+            )
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                return
+            self.signals.done.emit(
+                self.node_key, self.node_gen, self.global_gen, self.path_str, False, [], "error", str(exc)
+            )
 
 
 class _PinOpSignals(QObject):
@@ -722,19 +935,23 @@ class _PinOpSignals(QObject):
 
 
 class _PinOpTask(QRunnable):
-    def __init__(self, path: Path, pin: bool, signals: _PinOpSignals):
+    def __init__(self, path: Path, pin: bool, cancel_event: threading.Event, signals: _PinOpSignals):
         super().__init__()
         self.path = path
         self.pin = pin
+        self.cancel_event = cancel_event
         self.signals = signals
 
     def run(self) -> None:
+        if self.cancel_event.is_set():
+            return
         ok, msg = (
             pin_folder_to_quick_access(self.path)
             if self.pin
             else unpin_folder_from_quick_access(self.path)
         )
-        self.signals.done.emit(ok, msg)
+        if not self.cancel_event.is_set():
+            self.signals.done.emit(ok, msg)
 
 
 class ExplorerNavPane(QWidget):
@@ -753,21 +970,30 @@ class ExplorerNavPane(QWidget):
         *,
         show_hidden_items: bool = False,
         initial_expanded_keys: list[str] | None = None,
+        dir_lister: Callable[[str], list[tuple[str, str]]] | None = None,
+        local_timeout_ms: int = _DEFAULT_LOCAL_TIMEOUT_MS,
+        net_timeout_ms: int = _DEFAULT_NET_TIMEOUT_MS,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.win_icons = win_icons
         self.library_root = library_root
         self._show_hidden_items = bool(show_hidden_items)
+        self._dir_lister = dir_lister
+        self._local_timeout_ms = max(20, int(local_timeout_ms))
+        self._net_timeout_ms = max(20, int(net_timeout_ms))
         self._colors = dict(theme_colors("dark"))
+
         known_folders = get_known_user_folders()
         self._known_folder_keys: set[str] = {_norm_path_key(d["path"]) for d in known_folders}
         # Seed local Windows known folders immediately so frame 1 is never empty before async Shell load
-        self._pinned: list[dict[str, str]] = [
-            {"name": d["name"], "path": d["path"], "pinned": True} for d in known_folders
+        self._pinned: list[dict] = [
+            {"name": d["name"], "path": d["path"], "pinned": True, "exists": True}
+            for d in known_folders
         ]
         self._pinned_keys: set[str] = set(self._known_folder_keys)
         self._wsl_distros: list[str] = []
+        self._network_roots: set[str] = set()
         self._current_path: str = ""
         self._active_item: QTreeWidgetItem | None = None
         self._active_section_pref: str | None = None
@@ -776,20 +1002,43 @@ class ExplorerNavPane(QWidget):
         if "__root__:this_pc" not in self._expanded_keys and not initial_expanded_keys:
             self._expanded_keys.add("__root__:this_pc")
         self._rebuilding = False
-        self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(2)
+        self._shutting_down = False
+        self._global_gen = 0
+        self._shell_gen = 0
+        self._node_gen: dict[str, int] = {}
+        self._inflight_loads: dict[str, tuple[int, QTimer]] = {}
+        self._children_cache: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+        self._node_states: dict[str, tuple[str, str]] = {}
+        self._cancel_event = threading.Event()
+        self._spinner_frame = 0
+
+        # Isolated thread pools: hung SMB calls never starve local drives or Shell updates
+        self._shell_pool = QThreadPool(self)
+        self._shell_pool.setMaxThreadCount(1)
+        self._local_pool = QThreadPool(self)
+        self._local_pool.setMaxThreadCount(2)
+        self._net_pool = QThreadPool(self)
+        self._net_pool.setMaxThreadCount(2)
+
         self._load_signals = _NavLoadSignals(self)
         self._load_signals.loaded.connect(self._on_async_loaded)
+        self._child_signals = _ChildLoadSignals(self)
+        self._child_signals.done.connect(self._on_children_loaded)
         self._pin_signals = _PinOpSignals(self)
         self._pin_signals.done.connect(self._on_pin_op_done)
         self.win_icons.path_icon_ready.connect(self._on_path_icon_ready)
         self._items_by_path: dict[str, list[QTreeWidgetItem]] = {}
+        self._items_by_node_key: dict[str, QTreeWidgetItem] = {}
 
         # Load native virtual icons once (fast registry + ExtractIconExW)
         self._ic_this_pc = get_virtual_shell_icon(CLSID_THIS_PC, 20)
         self._ic_network = get_virtual_shell_icon(CLSID_NETWORK, 20)
         self._ic_linux = get_virtual_shell_icon(CLSID_LINUX, 20)
         self._ic_folder = self.win_icons.generic_folder_icon(20)
+
+        self._spinner_timer = QTimer(self)
+        self._spinner_timer.setInterval(_SPINNER_INTERVAL_MS)
+        self._spinner_timer.timeout.connect(self._on_spinner_tick)
 
         self._build_ui()
         self._rebuild_tree()
@@ -801,6 +1050,36 @@ class ExplorerNavPane(QWidget):
         self._refresh_timer.timeout.connect(self.refresh_windows_lists)
         self._refresh_timer.start()
 
+    def shutdown(self) -> None:
+        """Cancel all timers, bump generation tokens, kill in-flight subprocesses & join pools."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._global_gen += 1
+        self._cancel_event.set()
+        if hasattr(self, "_refresh_timer"):
+            self._refresh_timer.stop()
+        if hasattr(self, "_spinner_timer"):
+            self._spinner_timer.stop()
+        for _nk, (_g, t) in list(self._inflight_loads.items()):
+            t.stop()
+            t.deleteLater()
+        self._inflight_loads.clear()
+        for pool in (self._shell_pool, self._local_pool, self._net_pool):
+            pool.clear()
+            pool.waitForDone(800)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
+
+    def _on_spinner_tick(self) -> None:
+        if not self._inflight_loads:
+            self._spinner_timer.stop()
+            return
+        self._spinner_frame = (self._spinner_frame + 1) % 8
+        self.tree.viewport().update()
+
     def apply_theme(self, effective: Literal["light", "dark"]) -> None:
         self._colors = dict(theme_colors(effective))
         self.tree.viewport().update()
@@ -810,6 +1089,7 @@ class ExplorerNavPane(QWidget):
 
     def set_show_hidden_items(self, show: bool) -> None:
         self._show_hidden_items = bool(show)
+        self._children_cache.clear()
 
     def active_item(self) -> QTreeWidgetItem | None:
         return self._active_item if _is_item_alive(self._active_item) else None
@@ -819,6 +1099,15 @@ class ExplorerNavPane(QWidget):
         if item is None:
             return None
         return str(item.data(0, _ROLE_SECTION) or "") or None
+
+    def node_state(self, item: QTreeWidgetItem) -> str:
+        if not _is_item_alive(item):
+            return ""
+        return str(item.data(0, _ROLE_NODE_STATE) or "")
+
+    def is_node_loading(self, item: QTreeWidgetItem) -> bool:
+        nk = _item_node_key(item)
+        return nk in self._inflight_loads
 
     def get_expanded_keys(self) -> list[str]:
         """Return persisted expanded node keys (stable across rebuilds & app restarts)."""
@@ -866,9 +1155,42 @@ class ExplorerNavPane(QWidget):
 
     def refresh_windows_lists(self, *, force_rebuild: bool = False) -> None:
         """Asynchronously refresh Windows Quick Access pinned folders and WSL distros."""
+        if self._shutting_down:
+            return
         if force_rebuild:
             self._rebuild_tree()
-        self._pool.start(_NavLoadTask(self._load_signals))
+        self._shell_gen += 1
+        self._shell_pool.start(
+            _NavLoadTask(self._shell_gen, self._cancel_event, self._load_signals)
+        )
+
+    def refresh_all(self) -> None:
+        """Clear all caches/error states, re-probe drives & Quick Access, and reload open folders."""
+        if self._shutting_down:
+            return
+        self._children_cache.clear()
+        self._node_states.clear()
+        self._cancel_all_inflight()
+        self._rebuild_tree()
+        self.refresh_windows_lists(force_rebuild=False)
+
+    def refresh_node(self, item: QTreeWidgetItem) -> None:
+        """Invalidate cache & error state for `item` and reload its children asynchronously."""
+        if self._shutting_down or not _is_item_alive(item):
+            return
+        kind = str(item.data(0, _ROLE_KIND) or "")
+        if kind not in _ENUMERABLE_KINDS:
+            return
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        pkey = _norm_path_key(path_str)
+        if pkey:
+            self._children_cache.pop(pkey, None)
+            self._node_states.pop(pkey, None)
+        nk = _item_node_key(item)
+        self._cancel_node_load(nk)
+        item.setData(0, _ROLE_LOADED, False)
+        self._set_node_visual_state(item, "", "")
+        self._start_node_load(item, force=True)
 
     def reveal_active(self) -> bool:
         """Expand already-loaded ancestors, focus the active row, and scroll it into view."""
@@ -888,12 +1210,311 @@ class ExplorerNavPane(QWidget):
         return True
 
     def collapse_all(self) -> None:
-        """Collapse all expanded nodes in the Explorer tree."""
+        """Collapse all expanded nodes and cancel any pending in-flight loads."""
+        self._cancel_all_inflight()
         self.tree.collapseAll()
         self._expanded_keys.clear()
         self.tree.viewport().update()
 
-    def _on_async_loaded(self, pinned: list[dict], distros: list[str]) -> None:
+    def _is_network_path(self, path_str: str, item: QTreeWidgetItem | None = None) -> bool:
+        if item is not None and _is_item_alive(item):
+            kind = str(item.data(0, _ROLE_KIND) or "")
+            if kind in ("network_share", "wsl_distro"):
+                return True
+            if str(item.data(0, _ROLE_SECTION) or "") in ("net", "linux"):
+                return True
+        return is_network_or_unc_path(path_str, self._network_roots)
+
+    def _set_node_visual_state(self, item: QTreeWidgetItem, state: str, reason: str) -> None:
+        if not _is_item_alive(item):
+            return
+        item.setData(0, _ROLE_NODE_STATE, state)
+        item.setData(0, _ROLE_NODE_REASON, reason)
+        base_tip = str(item.data(0, _ROLE_BASE_TOOLTIP) or item.toolTip(0) or "")
+        if state == "offline":
+            tip = f"{base_tip}\nUnreachable: {reason}" if reason else f"{base_tip}\nUnreachable"
+        elif state == "denied":
+            tip = f"{base_tip}\nAccess denied: {reason}" if reason else f"{base_tip}\nAccess denied"
+        elif state == "missing":
+            tip = f"{base_tip}\nFolder missing or moved: {reason}" if reason else f"{base_tip}\nFolder missing or moved"
+        elif state == "error":
+            tip = f"{base_tip}\nError: {reason}" if reason else f"{base_tip}\nError reading folder"
+        elif state == "loading":
+            tip = f"{base_tip}\nLoading…"
+        else:
+            tip = base_tip
+        item.setToolTip(0, tip)
+        self.tree.viewport().update()
+
+    def _clear_children(self, item: QTreeWidgetItem) -> None:
+        while item.childCount():
+            child = item.removeChild(item.child(0)) if False else item.takeChild(0)
+            if child is not None:
+                # Prune stale pointers from path & node-key maps
+                self._unindex_subtree(child)
+
+    def _unindex_subtree(self, item: QTreeWidgetItem) -> None:
+        for i in range(item.childCount()):
+            self._unindex_subtree(item.child(i))
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        pkey = _norm_path_key(path_str)
+        if pkey and pkey in self._items_by_path:
+            self._items_by_path[pkey] = [x for x in self._items_by_path[pkey] if x is not item]
+            if not self._items_by_path[pkey]:
+                self._items_by_path.pop(pkey, None)
+        nk = _item_node_key(item)
+        if nk and self._items_by_node_key.get(nk) is item:
+            self._items_by_node_key.pop(nk, None)
+        if item is self._active_item:
+            self._active_item = None
+
+    def _cancel_node_load(self, node_key: str) -> None:
+        if not node_key:
+            return
+        entry = self._inflight_loads.pop(node_key, None)
+        if entry is not None:
+            _gen, timer = entry
+            timer.stop()
+            timer.deleteLater()
+        self._node_gen[node_key] = self._node_gen.get(node_key, 0) + 1
+        if not self._inflight_loads and self._spinner_timer.isActive():
+            self._spinner_timer.stop()
+
+    def _cancel_all_inflight(self) -> None:
+        for nk in list(self._inflight_loads.keys()):
+            self._cancel_node_load(nk)
+
+    def _populate_item_with_subdirs(
+        self,
+        item: QTreeWidgetItem,
+        subdirs: list[tuple[str, str]],
+        expanded_to_restore: set[str] | None = None,
+    ) -> None:
+        self._clear_children(item)
+        item.setData(0, _ROLE_LOADED, True)
+        self._set_node_visual_state(item, "ok", "")
+        section = str(item.data(0, _ROLE_SECTION) or "pc")
+        if not subdirs:
+            empty = QTreeWidgetItem(item, ["(no subfolders)"])
+            empty.setData(0, _ROLE_KIND, _EMPTY_INFO_KIND)
+            empty.setToolTip(0, "This folder contains no visible subfolders")
+            empty.setFlags(Qt.ItemFlag.NoItemFlags)
+        else:
+            restore_set = expanded_to_restore if expanded_to_restore is not None else self._expanded_keys
+            for name, full_path in subdirs:
+                child = self._make_folder_item(
+                    item,
+                    name,
+                    full_path,
+                    kind="folder",
+                    section=section,
+                    icon=self._ic_folder,
+                    expandable=True,
+                )
+                ck = _item_node_key(child)
+                if ck and ck in restore_set:
+                    self._start_node_load(child)
+                    child.setExpanded(True)
+
+        # Sync active highlight if newly revealed child matches `_current_path`
+        if not self._rebuilding and self._current_path:
+            cur_key = _norm_path_key(self._current_path)
+            if (
+                self._active_item is None
+                or not _is_item_alive(self._active_item)
+                or _norm_path_key(str(self._active_item.data(0, _ROLE_PATH) or "")) != cur_key
+            ):
+                target = self._resolve_item_for_path(
+                    self._current_path,
+                    prefer_section=self._active_section_pref or "qa",
+                )
+                if target is not None:
+                    self._set_active_item(target)
+
+    def _populate_item_with_error(self, item: QTreeWidgetItem, state: str, reason: str) -> None:
+        if not _is_item_alive(item):
+            return
+        self._clear_children(item)
+        item.setData(0, _ROLE_LOADED, True)
+        self._set_node_visual_state(item, state, reason)
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        pkey = _norm_path_key(path_str)
+        if pkey:
+            self._node_states[pkey] = (state, reason)
+
+        if state == "offline":
+            label = "Unreachable / timed out"
+            ic = lucide_icon("wifi-off", color=self._colors["unsaved_fg"], size=13)
+        elif state == "denied":
+            label = "Access denied"
+            ic = lucide_icon("lock", color=self._colors["dlg_danger"], size=13)
+        elif state == "missing":
+            label = "Folder not found"
+            ic = lucide_icon("info", color=self._colors["unsaved_fg"], size=13)
+        else:
+            label = "Could not read folder"
+            ic = lucide_icon("info", color=self._colors["dlg_danger"], size=13)
+
+        err = QTreeWidgetItem(item, [label])
+        err.setData(0, _ROLE_KIND, _ERROR_INFO_KIND)
+        err.setData(0, _ROLE_NODE_STATE, state)
+        err.setIcon(0, ic)
+        err.setToolTip(0, f"{label}\n{path_str}\n{reason}" if reason else f"{label}\n{path_str}")
+        err.setFlags(Qt.ItemFlag.NoItemFlags)
+
+        retry = QTreeWidgetItem(item, ["Retry"])
+        retry.setData(0, _ROLE_KIND, _RETRY_KIND)
+        retry.setData(0, _ROLE_PATH, path_str)
+        retry.setIcon(0, lucide_icon("rotate-ccw", color=self._colors["link_fg"], size=13))
+        retry.setToolTip(0, f"Retry loading {path_str}")
+        self.tree.viewport().update()
+
+    def _start_node_load(self, item: QTreeWidgetItem, *, force: bool = False) -> None:
+        if self._shutting_down or not _is_item_alive(item):
+            return
+        kind = str(item.data(0, _ROLE_KIND) or "")
+        if kind not in _ENUMERABLE_KINDS:
+            return
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        if not path_str:
+            return
+        node_key = _item_node_key(item)
+        if not node_key:
+            return
+        # Duplicate-read guard
+        if node_key in self._inflight_loads:
+            return
+
+        pkey = _norm_path_key(path_str)
+        is_net = self._is_network_path(path_str, item)
+        ttl = _CACHE_TTL_NET_S if is_net else _CACHE_TTL_LOCAL_S
+
+        if not force and pkey in self._children_cache:
+            ts, cached_subdirs = self._children_cache[pkey]
+            if (time.monotonic() - ts) < ttl:
+                self._populate_item_with_subdirs(item, cached_subdirs)
+                return
+
+        gen = self._node_gen.get(node_key, 0) + 1
+        self._node_gen[node_key] = gen
+        global_gen = self._global_gen
+
+        self._clear_children(item)
+        loading = QTreeWidgetItem(item, ["Loading…"])
+        loading.setData(0, _ROLE_KIND, _LOADING_KIND)
+        loading.setToolTip(0, f"Loading {path_str}…")
+        loading.setFlags(Qt.ItemFlag.NoItemFlags)
+        self._set_node_visual_state(item, "loading", "")
+
+        timeout_ms = self._net_timeout_ms if is_net else self._local_timeout_ms
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(timeout_ms)
+        timer.timeout.connect(
+            lambda nk=node_key, g=gen, gg=global_gen, net=is_net, tms=timeout_ms: self._on_node_load_timeout(
+                nk, g, gg, net, tms
+            )
+        )
+        self._inflight_loads[node_key] = (gen, timer)
+        timer.start()
+        if not self._spinner_timer.isActive():
+            self._spinner_timer.start()
+
+        pool = self._net_pool if is_net else self._local_pool
+        pool.start(
+            _ChildLoadTask(
+                node_key,
+                gen,
+                global_gen,
+                path_str,
+                self._show_hidden_items,
+                is_net,
+                self._dir_lister,
+                self._cancel_event,
+                self._child_signals,
+            )
+        )
+
+    def _on_node_load_timeout(
+        self,
+        node_key: str,
+        node_gen: int,
+        global_gen: int,
+        is_net: bool,
+        timeout_ms: int,
+    ) -> None:
+        if self._shutting_down or global_gen != self._global_gen:
+            return
+        if self._node_gen.get(node_key) != node_gen:
+            return
+        # Advance generation so late worker result is silently discarded
+        self._node_gen[node_key] = node_gen + 1
+        entry = self._inflight_loads.pop(node_key, None)
+        if entry is not None:
+            entry[1].deleteLater()
+        if not self._inflight_loads and self._spinner_timer.isActive():
+            self._spinner_timer.stop()
+
+        item = self._items_by_node_key.get(node_key)
+        if item is None or not _is_item_alive(item):
+            return
+        secs = timeout_ms / 1000.0
+        label = f"{secs:g}s" if secs >= 1.0 else f"{timeout_ms}ms"
+        if is_net:
+            self._populate_item_with_error(item, "offline", f"Timed out reaching network location ({label})")
+        else:
+            self._populate_item_with_error(item, "error", f"Timed out reading folder ({label})")
+
+    def _on_children_loaded(
+        self,
+        node_key: str,
+        node_gen: int,
+        global_gen: int,
+        path_str: str,
+        ok: bool,
+        subdirs: list,
+        err_state: str,
+        err_reason: str,
+    ) -> None:
+        if self._shutting_down or global_gen != self._global_gen:
+            return
+        if self._node_gen.get(node_key) != node_gen:
+            # Stale result (collapsed, cancelled, retried, or timed out) -> silently discard
+            return
+        entry = self._inflight_loads.pop(node_key, None)
+        if entry is not None:
+            entry[1].stop()
+            entry[1].deleteLater()
+        if not self._inflight_loads and self._spinner_timer.isActive():
+            self._spinner_timer.stop()
+
+        item = self._items_by_node_key.get(node_key)
+        if item is None or not _is_item_alive(item):
+            return
+        if ok:
+            pkey = _norm_path_key(path_str)
+            if pkey:
+                self._children_cache[pkey] = (time.monotonic(), list(subdirs))
+                self._node_states.pop(pkey, None)
+            self._populate_item_with_subdirs(item, subdirs)
+        else:
+            self._populate_item_with_error(item, err_state or "error", err_reason)
+
+    def _on_async_loaded(
+        self,
+        shell_gen: int | list[dict],
+        pinned: list[dict] | list[str],
+        distros: list[str] | None = None,
+    ) -> None:
+        """Safely reconcile Quick Access & WSL updates without wiping live expanded items."""
+        # Support direct 2-arg calls from legacy tests: _on_async_loaded(pinned, distros)
+        if isinstance(shell_gen, list):
+            return self._apply_shell_snapshot(shell_gen, list(pinned))  # type: ignore[arg-type]
+        if self._shutting_down or shell_gen < self._shell_gen:
+            return
+        self._apply_shell_snapshot(list(pinned), list(distros or []))  # type: ignore[arg-type]
+
+    def _apply_shell_snapshot(self, pinned: list[dict], distros: list[str]) -> None:
         deduped: list[dict] = []
         seen: set[str] = set()
         for d in pinned:
@@ -909,23 +1530,180 @@ class ExplorerNavPane(QWidget):
                     "name": str(d.get("name") or Path(raw_path).name),
                     "path": raw_path,
                     "pinned": bool(d.get("pinned", True)),
+                    "exists": bool(d.get("exists", True)),
                 }
             )
-        new_sig = [(_norm_path_key(d["path"]), bool(d["pinned"])) for d in deduped]
-        old_sig = [(_norm_path_key(d["path"]), bool(d.get("pinned", True))) for d in self._pinned]
-        if new_sig != old_sig or distros != self._wsl_distros:
-            self._pinned = deduped
-            self._pinned_keys = {
-                _norm_path_key(d["path"]) for d in deduped if d.get("pinned", True)
-            }
-            self._wsl_distros = list(distros)
+        new_sig = [
+            (_norm_path_key(d["path"]), bool(d["pinned"]), bool(d.get("exists", True)))
+            for d in deduped
+        ]
+        old_sig = [
+            (_norm_path_key(d["path"]), bool(d.get("pinned", True)), bool(d.get("exists", True)))
+            for d in self._pinned
+        ]
+        if new_sig == old_sig and distros == self._wsl_distros:
+            return
+        self._pinned = deduped
+        self._pinned_keys = {
+            _norm_path_key(d["path"]) for d in deduped if d.get("pinned", True)
+        }
+        self._wsl_distros = list(distros)
+
+        # Incremental reconciliation keeps live `This PC`, `Network`, and expanded subtrees intact
+        if self.tree.topLevelItemCount() > 0:
+            self._reconcile_quick_access_and_linux()
+        else:
             self._rebuild_tree()
+
+    def _reconcile_quick_access_and_linux(self) -> None:
+        """Update Quick Access top-level entries and Linux root in place without clearing the tree."""
+        sep_idx = -1
+        existing_qa: dict[str, QTreeWidgetItem] = {}
+        linux_item_ref: QTreeWidgetItem | None = None
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            kind = str(top.data(0, _ROLE_KIND) or "")
+            if kind == "sep":
+                sep_idx = i
+            elif sep_idx == -1 and kind in ("pinned", "quick_access"):
+                pk = _norm_path_key(str(top.data(0, _ROLE_PATH) or ""))
+                if pk:
+                    existing_qa[pk] = top
+            elif kind == "linux":
+                linux_item_ref = top
+        if sep_idx == -1:
+            self._rebuild_tree()
+            return
+
+        self.tree.blockSignals(True)
+        try:
+            desired_keys = [_norm_path_key(p["path"]) for p in self._pinned]
+            desired_set = set(desired_keys)
+
+            # Remove QA rows no longer in Windows list (skipping any row currently mid-load)
+            for pk, item in list(existing_qa.items()):
+                if pk not in desired_set:
+                    nk = _item_node_key(item)
+                    if nk in self._inflight_loads:
+                        continue
+                    idx = self.tree.indexOfTopLevelItem(item)
+                    if idx >= 0:
+                        self._unindex_subtree(item)
+                        self.tree.takeTopLevelItem(idx)
+                        existing_qa.pop(pk, None)
+                        sep_idx -= 1
+
+            # Update existing rows in place, insert new ones right before `sep`, reorder gently
+            insert_pos = 0
+            for p in self._pinned:
+                pk = _norm_path_key(p["path"])
+                is_pin = bool(p.get("pinned", True))
+                is_known = pk in self._known_folder_keys
+                is_custom_pin = is_pin and not is_known
+                exists = bool(p.get("exists", True))
+                kind = "pinned" if is_pin else "quick_access"
+                if pk in existing_qa:
+                    it = existing_qa[pk]
+                    it.setText(0, p["name"])
+                    it.setData(0, _ROLE_KIND, kind)
+                    it.setData(0, _ROLE_IS_KNOWN, is_known)
+                    it.setData(0, _ROLE_IS_CUSTOM_PIN, is_custom_pin)
+                    base_tip = self._build_tooltip(
+                        p["name"], p["path"], kind=kind, is_known=is_known, is_custom_pin=is_custom_pin
+                    )
+                    it.setData(0, _ROLE_BASE_TOOLTIP, base_tip)
+                    if not exists:
+                        self._set_node_visual_state(it, "missing", "Folder no longer exists")
+                    elif self.node_state(it) == "missing":
+                        self._set_node_visual_state(it, "ok", "")
+                    else:
+                        it.setToolTip(0, base_tip)
+                    cur_idx = self.tree.indexOfTopLevelItem(it)
+                    if cur_idx != insert_pos and insert_pos <= sep_idx:
+                        # Reorder only when needed without deleting item or children
+                        was_exp = it.isExpanded()
+                        self.tree.takeTopLevelItem(cur_idx)
+                        self.tree.insertTopLevelItem(insert_pos, it)
+                        it.setExpanded(was_exp)
+                else:
+                    new_it = self._make_folder_item(
+                        None,
+                        p["name"],
+                        p["path"],
+                        kind=kind,
+                        section="qa",
+                        expandable=True,
+                        is_known=is_known,
+                        is_custom_pin=is_custom_pin,
+                        exists=exists,
+                    )
+                    self.tree.insertTopLevelItem(insert_pos, new_it)
+                    sep_idx += 1
+                    existing_qa[pk] = new_it
+                insert_pos += 1
+
+            # Reconcile Linux root in place (using item ref so QA inserts/removals never shift index)
+            if self._wsl_distros:
+                if linux_item_ref is None:
+                    linux_item = QTreeWidgetItem(self.tree, ["Linux"])
+                    linux_item.setData(0, _ROLE_KIND, "linux")
+                    linux_item.setData(0, _ROLE_SECTION, "linux")
+                    linux_item.setIcon(0, self._ic_linux if not self._ic_linux.isNull() else self._ic_folder)
+                    linux_item.setToolTip(0, "Linux\nWindows Subsystem for Linux (WSL)")
+                    linux_item.setData(0, _ROLE_BASE_TOOLTIP, "Linux\nWindows Subsystem for Linux (WSL)")
+                    for distro in self._wsl_distros:
+                        wsl_path = f"\\\\wsl.localhost\\{distro}"
+                        self._make_folder_item(
+                            linux_item,
+                            distro,
+                            wsl_path,
+                            kind="wsl_distro",
+                            section="linux",
+                            icon=self._ic_linux if not self._ic_linux.isNull() else self._ic_folder,
+                            expandable=True,
+                            drive_info="WSL distribution",
+                        )
+                    linux_item.setExpanded("__root__:linux" in self._expanded_keys)
+                else:
+                    # Sync distros under existing Linux node
+                    litem = linux_item_ref
+                    existing_d = {
+                        str(litem.child(j).text(0)): litem.child(j) for j in range(litem.childCount())
+                    }
+                    for dname in list(existing_d.keys()):
+                        if dname not in self._wsl_distros:
+                            ch = existing_d.pop(dname)
+                            self._unindex_subtree(ch)
+                            litem.removeChild(ch)
+                    for distro in self._wsl_distros:
+                        if distro not in existing_d:
+                            self._make_folder_item(
+                                litem,
+                                distro,
+                                f"\\\\wsl.localhost\\{distro}",
+                                kind="wsl_distro",
+                                section="linux",
+                                icon=self._ic_linux if not self._ic_linux.isNull() else self._ic_folder,
+                                expandable=True,
+                                drive_info="WSL distribution",
+                            )
+            elif linux_item_ref is not None:
+                cur_li = self.tree.indexOfTopLevelItem(linux_item_ref)
+                self._unindex_subtree(linux_item_ref)
+                if cur_li >= 0:
+                    self.tree.takeTopLevelItem(cur_li)
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.viewport().update()
 
     def _register_item_path(self, item: QTreeWidgetItem, path_str: str) -> None:
         key = _norm_path_key(path_str)
         if not key:
             return
         self._items_by_path.setdefault(key, []).append(item)
+        nk = _item_node_key(item)
+        if nk:
+            self._items_by_node_key[nk] = item
 
     def _on_path_icon_ready(self, path_str: str, icon: QIcon) -> None:
         key = _norm_path_key(path_str)
@@ -965,7 +1743,7 @@ class ExplorerNavPane(QWidget):
 
     def _make_folder_item(
         self,
-        parent: QTreeWidgetItem | QTreeWidget,
+        parent: QTreeWidgetItem | QTreeWidget | None,
         label: str,
         path_str: str,
         *,
@@ -976,8 +1754,9 @@ class ExplorerNavPane(QWidget):
         is_known: bool = False,
         is_custom_pin: bool = False,
         drive_info: str = "",
+        exists: bool = True,
     ) -> QTreeWidgetItem:
-        item = QTreeWidgetItem(parent, [label])
+        item = QTreeWidgetItem(parent, [label]) if parent is not None else QTreeWidgetItem([label])
         item.setData(0, _ROLE_PATH, path_str)
         item.setData(0, _ROLE_KIND, kind)
         item.setData(0, _ROLE_LOADED, False)
@@ -985,17 +1764,16 @@ class ExplorerNavPane(QWidget):
         item.setData(0, _ROLE_IS_KNOWN, bool(is_known))
         item.setData(0, _ROLE_IS_CUSTOM_PIN, bool(is_custom_pin))
         item.setData(0, _ROLE_DRIVE_INFO, drive_info)
-        item.setToolTip(
-            0,
-            self._build_tooltip(
-                label,
-                path_str,
-                kind=kind,
-                is_known=is_known,
-                is_custom_pin=is_custom_pin,
-                drive_info=drive_info,
-            ),
+        base_tip = self._build_tooltip(
+            label,
+            path_str,
+            kind=kind,
+            is_known=is_known,
+            is_custom_pin=is_custom_pin,
+            drive_info=drive_info,
         )
+        item.setData(0, _ROLE_BASE_TOOLTIP, base_tip)
+        item.setToolTip(0, base_tip)
         if icon is not None and not icon.isNull():
             item.setIcon(0, icon)
         else:
@@ -1003,82 +1781,15 @@ class ExplorerNavPane(QWidget):
         self._register_item_path(item, path_str)
         if expandable:
             self._add_placeholder(item)
+        pkey = _norm_path_key(path_str)
+        if not exists:
+            self._set_node_visual_state(item, "missing", "Folder no longer exists")
+        elif pkey in self._node_states:
+            st, rsn = self._node_states[pkey]
+            self._set_node_visual_state(item, st, rsn)
         return item
 
-    def _populate_children(self, item: QTreeWidgetItem) -> None:
-        if item.data(0, _ROLE_LOADED):
-            return
-        kind = str(item.data(0, _ROLE_KIND) or "")
-        if kind not in (
-            "pinned",
-            "quick_access",
-            "user_folder",
-            "drive",
-            "network_share",
-            "wsl_distro",
-            "folder",
-        ):
-            return
-        path_str = str(item.data(0, _ROLE_PATH) or "")
-        if not path_str:
-            return
-        section = str(item.data(0, _ROLE_SECTION) or "pc")
-        item.setData(0, _ROLE_LOADED, True)
-        # Clear placeholder
-        while item.childCount():
-            item.removeChild(item.child(0))
-        try:
-            with os.scandir(path_str) as it:
-                subdirs = []
-                for entry in it:
-                    try:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                        if not self._show_hidden_items and is_hidden_or_system(entry.name, st):
-                            continue
-                        subdirs.append((entry.name, entry.path))
-                    except OSError:
-                        continue
-            subdirs.sort(key=lambda pair: pair[0].lower())
-            for name, full_path in subdirs[:300]:
-                self._make_folder_item(
-                    item,
-                    name,
-                    full_path,
-                    kind="folder",
-                    section=section,
-                    icon=self._ic_folder,
-                    expandable=True,
-                )
-        except OSError as exc:
-            err = QTreeWidgetItem(item, ["(Unavailable)"])
-            err.setData(0, _ROLE_KIND, _EMPTY_INFO_KIND)
-            err.setToolTip(0, f"Unavailable\n{path_str}\n{exc}")
-            err.setFlags(Qt.ItemFlag.NoItemFlags)
-
-    def _restore_expanded_subtree(
-        self,
-        item: QTreeWidgetItem,
-        expanded_keys: set[str],
-        *,
-        depth: int = 0,
-    ) -> None:
-        if depth > 12:
-            return
-        nk = _item_node_key(item)
-        if not nk or nk not in expanded_keys:
-            return
-        self._populate_children(item)
-        item.setExpanded(True)
-        for i in range(item.childCount()):
-            child = item.child(i)
-            ck = _item_node_key(child)
-            if ck and ck in expanded_keys:
-                self._restore_expanded_subtree(child, expanded_keys, depth=depth + 1)
-
     def _rebuild_tree(self) -> None:
-        # Snapshot nested expanded keys, scroll position, active item & keyboard-focused item
         self._rebuilding = True
         try:
             current_expanded = self._collect_expanded_keys()
@@ -1101,9 +1812,11 @@ class ExplorerNavPane(QWidget):
             prev_cur_path = str(prev_cur.data(0, _ROLE_PATH) or "") if prev_cur_alive else ""
             prev_cur_section = str(prev_cur.data(0, _ROLE_SECTION) or "") if prev_cur_alive else ""
 
+            self._cancel_all_inflight()
             self.tree.blockSignals(True)
             self.tree.clear()
             self._items_by_path.clear()
+            self._items_by_node_key.clear()
             self._active_item = None
 
             # 1. Quick Access folders: Windows known folders + custom pinned/frequent (no duplicates)
@@ -1118,6 +1831,7 @@ class ExplorerNavPane(QWidget):
                 is_pin = bool(p.get("pinned", True))
                 is_known = pkey in self._known_folder_keys
                 is_custom_pin = is_pin and not is_known
+                exists = bool(p.get("exists", True))
                 it = self._make_folder_item(
                     self.tree,
                     label,
@@ -1127,9 +1841,12 @@ class ExplorerNavPane(QWidget):
                     expandable=True,
                     is_known=is_known,
                     is_custom_pin=is_custom_pin,
+                    exists=exists,
                 )
-                it.setIcon(0, self.win_icons.folder_icon_for_path(Path(path_str), size=20))
-                self._restore_expanded_subtree(it, expanded_to_restore)
+                nk = _item_node_key(it)
+                if nk in expanded_to_restore:
+                    self._start_node_load(it)
+                    it.setExpanded(True)
 
             # Visual divider row before This PC (rendered as crisp 1px horizontal line)
             sep = QTreeWidgetItem(self.tree, ["─"])
@@ -1141,8 +1858,12 @@ class ExplorerNavPane(QWidget):
             pc_item.setData(0, _ROLE_KIND, "this_pc")
             pc_item.setData(0, _ROLE_SECTION, "pc")
             pc_item.setToolTip(0, "This PC\nLocal and mapped drives")
+            pc_item.setData(0, _ROLE_BASE_TOOLTIP, "This PC\nLocal and mapped drives")
             pc_item.setIcon(0, self._ic_this_pc if not self._ic_this_pc.isNull() else self._ic_folder)
             drives = get_local_and_mapped_drives()
+            self._network_roots = {
+                _norm_path_key(d["path"]) for d in drives if d["kind"] == "network"
+            }
             for drv in drives:
                 d_ic = get_drive_icon(drv["kind"], drv["path"], size=20)
                 if drv["kind"] == "network":
@@ -1162,7 +1883,10 @@ class ExplorerNavPane(QWidget):
                     drive_info=drv_info,
                 )
                 if "__root__:this_pc" in expanded_to_restore:
-                    self._restore_expanded_subtree(drv_item, expanded_to_restore)
+                    dk = _item_node_key(drv_item)
+                    if dk in expanded_to_restore:
+                        self._start_node_load(drv_item)
+                        drv_item.setExpanded(True)
             pc_item.setExpanded("__root__:this_pc" in expanded_to_restore)
 
             # 3. Network (mapped SMB shares/hosts)
@@ -1171,6 +1895,7 @@ class ExplorerNavPane(QWidget):
             net_item.setData(0, _ROLE_SECTION, "net")
             net_item.setIcon(0, self._ic_network if not self._ic_network.isNull() else self._ic_folder)
             net_item.setToolTip(0, "Network\nMapped network drives and SMB shares")
+            net_item.setData(0, _ROLE_BASE_TOOLTIP, "Network\nMapped network drives and SMB shares")
             net_drives = [d for d in drives if d["kind"] == "network"]
             if net_drives:
                 for drv in net_drives:
@@ -1187,7 +1912,10 @@ class ExplorerNavPane(QWidget):
                         drive_info=f"Mapped drive {drv['name']}" if drv["remote"] else "Network share",
                     )
                     if "__root__:network" in expanded_to_restore:
-                        self._restore_expanded_subtree(net_child, expanded_to_restore)
+                        nk = _item_node_key(net_child)
+                        if nk in expanded_to_restore:
+                            self._start_node_load(net_child)
+                            net_child.setExpanded(True)
             else:
                 empty_net = QTreeWidgetItem(net_item, ["(No mapped network drives)"])
                 empty_net.setData(0, _ROLE_KIND, _EMPTY_INFO_KIND)
@@ -1202,6 +1930,7 @@ class ExplorerNavPane(QWidget):
                 linux_item.setData(0, _ROLE_SECTION, "linux")
                 linux_item.setIcon(0, self._ic_linux if not self._ic_linux.isNull() else self._ic_folder)
                 linux_item.setToolTip(0, "Linux\nWindows Subsystem for Linux (WSL)")
+                linux_item.setData(0, _ROLE_BASE_TOOLTIP, "Linux\nWindows Subsystem for Linux (WSL)")
                 for distro in self._wsl_distros:
                     wsl_path = f"\\\\wsl.localhost\\{distro}"
                     linux_child = self._make_folder_item(
@@ -1215,7 +1944,10 @@ class ExplorerNavPane(QWidget):
                         drive_info="WSL distribution",
                     )
                     if "__root__:linux" in expanded_to_restore:
-                        self._restore_expanded_subtree(linux_child, expanded_to_restore)
+                        lk = _item_node_key(linux_child)
+                        if lk in expanded_to_restore:
+                            self._start_node_load(linux_child)
+                            linux_child.setExpanded(True)
                 linux_item.setExpanded("__root__:linux" in expanded_to_restore)
 
             # Restore active item (persistent highlight)
@@ -1258,21 +1990,7 @@ class ExplorerNavPane(QWidget):
         if nk:
             self._expanded_keys.add(nk)
         if not item.data(0, _ROLE_LOADED):
-            self._populate_children(item)
-        # If currentPath matches one of the newly expanded children, sync highlight smoothly
-        if not self._rebuilding and self._current_path:
-            cur_key = _norm_path_key(self._current_path)
-            if (
-                self._active_item is None
-                or not _is_item_alive(self._active_item)
-                or _norm_path_key(str(self._active_item.data(0, _ROLE_PATH) or "")) != cur_key
-            ):
-                target = self._resolve_item_for_path(
-                    self._current_path,
-                    prefer_section=self._active_section_pref or "qa",
-                )
-                if target is not None:
-                    self._set_active_item(target)
+            self._start_node_load(item)
 
     def _on_item_collapsed(self, item: QTreeWidgetItem) -> None:
         if self._rebuilding:
@@ -1280,13 +1998,25 @@ class ExplorerNavPane(QWidget):
         nk = _item_node_key(item)
         if nk:
             self._expanded_keys.discard(nk)
+            if nk in self._inflight_loads:
+                # Cancel/abandon pending load and restore placeholder for clean re-expand
+                self._cancel_node_load(nk)
+                self._clear_children(item)
+                self._add_placeholder(item)
+                item.setData(0, _ROLE_LOADED, False)
+                self._set_node_visual_state(item, "", "")
 
     def activate_item(self, item: QTreeWidgetItem) -> None:
-        """Activate a tree node (used by both row left-click and Enter/Return)."""
+        """Activate a tree node (row click, Enter/Return, or inline Retry)."""
         if not _is_item_alive(item):
             return
         kind = str(item.data(0, _ROLE_KIND) or "")
         if kind in _NON_INTERACTIVE_KINDS:
+            return
+        if kind == _RETRY_KIND:
+            parent = item.parent()
+            if parent is not None:
+                self.refresh_node(parent)
             return
         if kind in _VIRTUAL_ROOT_KINDS:
             item.setExpanded(not item.isExpanded())
@@ -1295,19 +2025,26 @@ class ExplorerNavPane(QWidget):
         path_str = str(item.data(0, _ROLE_PATH) or "")
         if not path_str:
             return
-        if Path(path_str).is_dir():
-            key = _norm_path_key(path_str)
-            self._current_path = path_str
-            section = str(item.data(0, _ROLE_SECTION) or "qa")
-            self._active_section_pref = section
-            if section in ("pc", "net", "linux"):
-                self._pending_tree_nav_key = key
-            else:
-                self._pending_tree_nav_key = None
-            self._set_active_item(item)
-            self.folder_selected.emit(path_str)
-        else:
+        if self._is_network_path(path_str, item):
+            # Avoid synchronous SMB stat blocking on click — delegate to explorer / report offline if known
+            st = self.node_state(item)
+            if st == "offline":
+                self.status_message.emit(f"Network location unreachable: {path_str}")
+                return
+        elif not Path(path_str).is_dir():
+            self._set_node_visual_state(item, "missing", "Folder not found or moved")
             self.status_message.emit(f"Folder unavailable: {path_str}")
+            return
+        key = _norm_path_key(path_str)
+        self._current_path = path_str
+        section = str(item.data(0, _ROLE_SECTION) or "qa")
+        self._active_section_pref = section
+        if section in ("pc", "net", "linux"):
+            self._pending_tree_nav_key = key
+        else:
+            self._pending_tree_nav_key = None
+        self._set_active_item(item)
+        self.folder_selected.emit(path_str)
 
     def _on_item_clicked(self, item: QTreeWidgetItem) -> None:
         if self.tree._suppress_next_click:
@@ -1347,13 +2084,7 @@ class ExplorerNavPane(QWidget):
             self.tree.viewport().update()
 
     def sync_to_path(self, path_str: str, *, source: str = "external") -> None:
-        """Highlight the matching node for `path_str` with dual-representation preference.
-
-        - If navigated through a tree click/Enter (`source="tree"` or echoed back right after
-          activating a row under This PC/Network/Linux), keep that entry highlighted as primary.
-        - If navigated via breadcrumb, search, Back/Forward, or external change (`source="external"`),
-          prefer the Quick Access entry when the path exists in both Quick Access and This PC.
-        """
+        """Highlight the matching node for `path_str` with dual-representation preference."""
         self._current_path = path_str
         key = _norm_path_key(path_str)
         if not key:
@@ -1361,7 +2092,6 @@ class ExplorerNavPane(QWidget):
             self._set_active_item(None)
             return
 
-        # Respect the exact entry the user just activated inside the tree when folder_changed echoes back
         if (
             source == "external"
             and self._pending_tree_nav_key == key
@@ -1372,16 +2102,9 @@ class ExplorerNavPane(QWidget):
             return
 
         self._pending_tree_nav_key = None
-        if source == "tree":
-            prefer = self._active_section_pref or "qa"
-        else:
-            prefer = "qa"
+        prefer = (self._active_section_pref or "qa") if source == "tree" else "qa"
         target = self._resolve_item_for_path(path_str, prefer_section=prefer)
-        if target is not None:
-            self._set_active_item(target)
-        else:
-            # Clear stale highlight if the new folder is not currently represented in the loaded tree
-            self._set_active_item(None)
+        self._set_active_item(target)
 
     def _is_pinned(self, path_str: str) -> bool:
         return _norm_path_key(path_str) in self._pinned_keys
@@ -1392,7 +2115,7 @@ class ExplorerNavPane(QWidget):
             return
         kind = item.data(0, _ROLE_KIND)
         path_str = str(item.data(0, _ROLE_PATH) or "")
-        if kind in _NON_INTERACTIVE_KINDS or kind in _VIRTUAL_ROOT_KINDS or not path_str:
+        if kind in _NON_INTERACTIVE_KINDS or kind in _VIRTUAL_ROOT_KINDS or kind == _RETRY_KIND or not path_str:
             return
         p = Path(path_str)
         menu = QMenu(self)
@@ -1405,13 +2128,15 @@ class ExplorerNavPane(QWidget):
         a_refresh = menu.addAction(lucide_icon("refresh-cw", size=14), "Refresh Pinned List")
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if chosen is a_pin:
-            self._pool.start(_PinOpTask(p, not pinned, self._pin_signals))
+            self._shell_pool.start(_PinOpTask(p, not pinned, self._cancel_event, self._pin_signals))
         elif chosen is a_open:
             open_in_default_app(p)
         elif chosen is a_refresh:
-            self.refresh_windows_lists(force_rebuild=True)
+            self.refresh_all()
 
     def _on_pin_op_done(self, ok: bool, msg: str) -> None:
+        if self._shutting_down:
+            return
         self.status_message.emit(msg)
         if ok:
             QTimer.singleShot(300, self.refresh_windows_lists)
