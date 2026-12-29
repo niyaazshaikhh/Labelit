@@ -52,6 +52,7 @@ from app.db.store import DataStore
 from app.services.image_render import apply_pixelate_blur, draw_single_mark, mark_bounds
 from app.ui.editor_controls import ColorSwatchButton, ThicknessDropdown
 from app.ui.icons import lucide_icon, lucide_pixmap
+from app.ui.theme import theme_colors
 from app.ui.visuals import (
     element_badge_info,
     mark_kind_icon_and_color,
@@ -241,7 +242,9 @@ class _EditorCanvas(QWidget):
         self._arrow_style = "end"
         self._font_size = 14
         self._bold = True
-        self._text_bg = "#181818"
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
+        self._text_bg = self._colors["ed_text_bg_default"]
 
         self._selected_id: str = ""
         self._selected_ids: set[str] = set()
@@ -251,8 +254,53 @@ class _EditorCanvas(QWidget):
         self._drag_start_img = QPointF()
         self._drag_start_pan = QPointF()
         self._move_snapshots: dict[str, dict[str, Any]] = {}
+        self._resize_snapshot: dict[str, Any] | None = None
+        self._crop_snapshot: dict[str, Any] | None = None
         self._temp_mark: dict[str, Any] | None = None
         self._polygon_pts: list[list[float]] = []
+
+    def apply_theme(self, eff: str, colors: dict[str, str] | None = None) -> None:
+        old_default_bg = self._colors.get("ed_text_bg_default", "#181818").upper()
+        self._eff_theme = "light" if eff == "light" else "dark"
+        self._colors = colors or theme_colors(self._eff_theme)
+        if (self._text_bg or "").upper() == old_default_bg:
+            self._text_bg = self._colors["ed_text_bg_default"]
+        self.update()
+
+    def _restore_tool_cursor(self) -> None:
+        tool = self._active_tool
+        if tool == "pan":
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif tool == "select":
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _abort_active_drag(self) -> None:
+        """Safely cancel any in-flight drag on focus loss/hide, restoring pre-drag geometry."""
+        if not self._dragging and self._temp_mark is None:
+            return
+        mode = self._drag_mode
+        if mode == "move" and self._move_snapshots:
+            for mid, snap in self._move_snapshots.items():
+                cur = self.editor.find_mark(mid)
+                if cur is not None:
+                    cur["geometry"] = copy.deepcopy(snap["geometry"])
+        elif mode == "resize" and self._resize_snapshot is not None:
+            cur = self.editor.find_mark(str(self._resize_snapshot.get("id") or ""))
+            if cur is not None:
+                cur["geometry"] = copy.deepcopy(self._resize_snapshot["geometry"])
+        elif mode == "crop":
+            self.editor._crop = copy.deepcopy(self._crop_snapshot)
+        elif mode == "draw":
+            self._temp_mark = None
+        self._dragging = False
+        self._drag_mode = ""
+        self._move_snapshots.clear()
+        self._resize_snapshot = None
+        self._crop_snapshot = None
+        self._restore_tool_cursor()
+        self.update()
 
     def set_image(self, image_path: Path) -> None:
         self._image = QImage(str(image_path)).convertToFormat(QImage.Format.Format_ARGB32)
@@ -357,10 +405,11 @@ class _EditorCanvas(QWidget):
         self.selection_changed.emit(self._selected_id)
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        c = self._colors
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#181818"))
+        p.fillRect(self.rect(), QColor(c["ed_canvas_bg"]))
         if self._image.isNull():
-            p.setPen(QColor("#8B8B8B"))
+            p.setPen(QColor(c["ed_canvas_empty_fg"]))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No image loaded.")
             p.end()
             return
@@ -414,20 +463,21 @@ class _EditorCanvas(QWidget):
                 handle = QPointF(float(g.get("tx", 0)), float(g.get("ty", 0)))
             if handle is not None:
                 sz = 8.0 / max(0.2, self._zoom)
-                p.setBrush(QColor("#FFFFFF"))
-                p.setPen(QPen(QColor("#0078D4"), 1.6 / max(0.2, self._zoom)))
+                p.setBrush(QColor(c["ed_handle_bg"]))
+                p.setPen(QPen(QColor(c["ed_handle_border"]), 1.6 / max(0.2, self._zoom)))
                 p.drawRect(QRectF(handle.x() - sz / 2, handle.y() - sz / 2, sz, sz))
 
         crop = self.editor._crop
         if crop and float(crop.get("w", 0)) > 2 and float(crop.get("h", 0)) > 2:
             cr = QRectF(float(crop["x"]), float(crop["y"]), float(crop["w"]), float(crop["h"]))
             full = QRectF(0, 0, self._image.width(), self._image.height())
-            dim = QColor(0, 0, 0, 145)
+            dim = QColor(c["ed_crop_dim"])
+            dim.setAlpha(145)
             p.fillRect(QRectF(full.left(), full.top(), full.width(), max(0, cr.top())), dim)
             p.fillRect(QRectF(full.left(), cr.bottom(), full.width(), max(0, full.bottom() - cr.bottom())), dim)
             p.fillRect(QRectF(full.left(), cr.top(), max(0, cr.left()), cr.height()), dim)
             p.fillRect(QRectF(cr.right(), cr.top(), max(0, full.right() - cr.right()), cr.height()), dim)
-            p.setPen(QPen(QColor("#0078D4"), max(2.0, 2.0 / self._zoom), Qt.PenStyle.DashLine))
+            p.setPen(QPen(QColor(c["ed_crop_border"]), max(2.0, 2.0 / self._zoom), Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(cr)
         p.restore()
@@ -482,6 +532,7 @@ class _EditorCanvas(QWidget):
                 self._dragging = True
                 self._drag_mode = "resize"
                 self._drag_start_img = ipt
+                self._resize_snapshot = copy.deepcopy(cur)
                 return
             hit = self._hit_mark(ipt)
             if hit:
@@ -550,6 +601,7 @@ class _EditorCanvas(QWidget):
             self._dragging = True
             self._drag_mode = "crop"
             self._drag_start_img = ipt
+            self._crop_snapshot = copy.deepcopy(self.editor._crop)
             self.editor._crop = {"x": ipt.x(), "y": ipt.y(), "w": 1.0, "h": 1.0}
             self.update()
             return
@@ -649,6 +701,8 @@ class _EditorCanvas(QWidget):
         self._dragging = False
         self._drag_mode = ""
         self._move_snapshots.clear()
+        self._resize_snapshot = None
+        self._crop_snapshot = None
         if mode == "pan":
             self.setCursor(Qt.CursorShape.OpenHandCursor if self._active_tool == "pan" else Qt.CursorShape.ArrowCursor)
             return
@@ -752,18 +806,26 @@ class _EditorCanvas(QWidget):
                 return
         super().keyPressEvent(event)
 
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._abort_active_drag()
+        super().focusOutEvent(event)
 
-def _v_sep() -> QFrame:
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._abort_active_drag()
+        super().hideEvent(event)
+
+
+def _v_sep(color_hex: str = "#2B2B2B") -> QFrame:
     f = QFrame()
     f.setFrameShape(QFrame.Shape.VLine)
-    f.setStyleSheet("color: #2B2B2B;")
+    f.setStyleSheet(f"color: {color_hex};")
     return f
 
 
-def _h_sep() -> QFrame:
+def _h_sep(color_hex: str = "#2B2B2B") -> QFrame:
     f = QFrame()
     f.setFrameShape(QFrame.Shape.HLine)
-    f.setStyleSheet("color: #2B2B2B;")
+    f.setStyleSheet(f"color: {color_hex};")
     return f
 
 
@@ -788,6 +850,12 @@ class ScreenshotEditorPane(QWidget):
         self._owner_kind = "screenshot"
         self._owner_id = ""
         self._source_path = Path()
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
+        self._seps: list[QFrame] = []
+        self._quick_action_btns: list[tuple[str, QPushButton]] = []
+        self._mark_action_btns: list[tuple[str, QPushButton]] = []
+        self._zoom_btns: list[tuple[str, QPushButton]] = []
         self._marks: list[dict[str, Any]] = []
         self._crop: dict[str, float] | None = None
         self._undo_stack: list[tuple[list[dict[str, Any]], dict[str, float] | None]] = []
@@ -836,7 +904,9 @@ class ScreenshotEditorPane(QWidget):
         sc = self._tool_sc_text(key)
         txt = f"{label} ({sc})" if sc else label
         self.active_tool_badge.setText("")
-        self.active_tool_badge.setIcon(lucide_icon(TOOL_ICON_MAP.get(key, "square"), color="#FFFFFF", size=15))
+        self.active_tool_badge.setIcon(
+            lucide_icon(TOOL_ICON_MAP.get(key, "square"), color=self._colors["ed_active_tool_fg"], size=15)
+        )
         self.active_tool_badge.setFixedSize(30, 26)
         self.active_tool_badge.setToolTip(f"{txt}\n{TOOL_HINT_MAP.get(key, '')}\n(Space toggles Select / last tool)")
         short_hint = TOOL_HINT_MAP.get(key, "").split("·")[0].strip()
@@ -856,16 +926,13 @@ class ScreenshotEditorPane(QWidget):
         top_scroll.setFixedHeight(40)
         top_scroll.setMinimumWidth(0)
         top_holder = QWidget()
-        top_holder.setObjectName("sidePanel")
+        top_holder.setObjectName("edOptionsBar")
+        self.top_holder = top_holder
         top_bar = QHBoxLayout(top_holder)
         top_bar.setContentsMargins(8, 5, 8, 5)
         top_bar.setSpacing(6)
 
         self.active_tool_badge = QPushButton()
-        self.active_tool_badge.setStyleSheet(
-            "background-color: #04395E; border: 1px solid #0078D4; color: #FFFFFF; "
-            "font-weight: 600; padding: 2px; border-radius: 4px;"
-        )
         self.active_tool_badge.setFixedSize(30, 26)
         self.active_tool_badge.setToolTip("Active tool (Space toggles Select / last tool)")
         self.active_tool_badge.clicked.connect(self.toggle_select_tool)
@@ -873,12 +940,11 @@ class ScreenshotEditorPane(QWidget):
 
         # Colour swatch (icon label instead of word)
         self.color_lbl = QLabel()
-        self.color_lbl.setPixmap(lucide_pixmap("pencil", color="#8B8B8B", size=13))
         self.color_lbl.setToolTip("Stroke / mark colour")
         self.color_btn = ColorSwatchButton(
             "#FF3B30", allow_none=False, recent_colors=self._recent_colors
         )
-        self.color_btn.setToolTip("Stroke / mark colour (common, recent, or custom)")
+        self.color_btn.set_tooltip_prefix("Stroke colour")
         self.color_btn.color_changed.connect(self._on_color_changed)
         top_bar.addWidget(self.color_lbl)
         top_bar.addWidget(self.color_btn)
@@ -888,25 +954,22 @@ class ScreenshotEditorPane(QWidget):
         self.thickness_lbl.setFixedWidth(0)
         self.thickness_lbl.setVisible(False)
         self.thickness_btn = ThicknessDropdown(3)
-        self.thickness_btn.setToolTip("Line thickness (px)")
         self.thickness_btn.thickness_changed.connect(self._on_thickness_changed)
         top_bar.addWidget(self.thickness_btn)
 
         # Fill colour (icon label)
         self.fill_lbl = QLabel()
-        self.fill_lbl.setPixmap(lucide_pixmap("palette", color="#8B8B8B", size=13))
         self.fill_lbl.setToolTip("Fill colour (optional)")
         self.fill_btn = ColorSwatchButton(
             "", allow_none=True, recent_colors=self._recent_colors
         )
-        self.fill_btn.setToolTip("Fill colour (optional, transparent when None)")
+        self.fill_btn.set_tooltip_prefix("Fill colour")
         self.fill_btn.color_changed.connect(self._on_fill_changed)
         top_bar.addWidget(self.fill_lbl)
         top_bar.addWidget(self.fill_btn)
 
         # Opacity % (icon label)
         self.opacity_lbl = QLabel()
-        self.opacity_lbl.setPixmap(lucide_pixmap("droplets", color="#8B8B8B", size=13))
         self.opacity_lbl.setToolTip("Opacity")
         self.opacity_combo = QComboBox()
         for pct in _OPACITY_OPTIONS:
@@ -946,7 +1009,6 @@ class ScreenshotEditorPane(QWidget):
 
         # Text / Callout options (icon labels)
         self.font_size_lbl = QLabel()
-        self.font_size_lbl.setPixmap(lucide_pixmap("type", color="#8B8B8B", size=13))
         self.font_size_lbl.setToolTip("Text size (pt)")
         self.font_size_combo = QComboBox()
         for fs in _FONT_SIZE_OPTIONS:
@@ -964,12 +1026,11 @@ class ScreenshotEditorPane(QWidget):
         self.bold_btn.setToolTip("Bold text")
         self.bold_btn.toggled.connect(self._on_bold_toggled)
         self.text_bg_lbl = QLabel()
-        self.text_bg_lbl.setPixmap(lucide_pixmap("square", color="#8B8B8B", size=12))
         self.text_bg_lbl.setToolTip("Text background colour")
         self.text_bg_btn = ColorSwatchButton(
-            "#181818", allow_none=True, recent_colors=self._recent_colors
+            self._colors["ed_text_bg_default"], allow_none=True, recent_colors=self._recent_colors
         )
-        self.text_bg_btn.setToolTip("Text background colour (optional)")
+        self.text_bg_btn.set_tooltip_prefix("Text background")
         self.text_bg_btn.color_changed.connect(self._on_text_bg_changed)
         top_bar.addWidget(self.font_size_lbl)
         top_bar.addWidget(self.font_size_combo)
@@ -998,11 +1059,11 @@ class ScreenshotEditorPane(QWidget):
             b.setToolTip(tip)
             b.setFixedSize(26, 26)
             b.clicked.connect(fn)
+            self._quick_action_btns.append((ico, b))
             top_bar.addWidget(b)
 
         self.toggle_side_btn = QPushButton()
         self.toggle_side_btn.setObjectName("iconBtn")
-        self.toggle_side_btn.setIcon(lucide_icon("panel-right", size=14))
         self.toggle_side_btn.setCheckable(True)
         self.toggle_side_btn.setChecked(True)
         self.toggle_side_btn.setFixedSize(26, 26)
@@ -1010,12 +1071,11 @@ class ScreenshotEditorPane(QWidget):
         self.toggle_side_btn.clicked.connect(self.set_side_panel_visible)
         top_bar.addWidget(self.toggle_side_btn)
 
-        done_btn = QPushButton("Done")
-        done_btn.setIcon(lucide_icon("check", color="#FFFFFF", size=14))
-        done_btn.setToolTip("Return to home layout (Esc)")
-        done_btn.setObjectName("primaryBtn")
-        done_btn.clicked.connect(self.close_editor)
-        top_bar.addWidget(done_btn)
+        self.done_btn = QPushButton("Done")
+        self.done_btn.setToolTip("Return to home layout (Esc)")
+        self.done_btn.setObjectName("primaryBtn")
+        self.done_btn.clicked.connect(self.close_editor)
+        top_bar.addWidget(self.done_btn)
 
         top_scroll.setWidget(top_holder)
         outer.addWidget(top_scroll)
@@ -1032,7 +1092,8 @@ class ScreenshotEditorPane(QWidget):
         toolbox_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         toolbox_scroll.setFixedWidth(44)
         toolbox_holder = QWidget()
-        toolbox_holder.setObjectName("sidePanel")
+        toolbox_holder.setObjectName("edToolbox")
+        self.toolbox_holder = toolbox_holder
         toolbox_lay = QVBoxLayout(toolbox_holder)
         toolbox_lay.setContentsMargins(6, 6, 6, 6)
         toolbox_lay.setSpacing(3)
@@ -1042,7 +1103,9 @@ class ScreenshotEditorPane(QWidget):
         labels_map = dict(TOOLS)
         for gi, group in enumerate(TOOL_GROUPS):
             if gi > 0:
-                toolbox_lay.addWidget(_h_sep())
+                sp = _h_sep(self._colors["ed_border"])
+                self._seps.append(sp)
+                toolbox_lay.addWidget(sp)
             for key in group:
                 btn = QPushButton()
                 btn.setObjectName("iconBtn")
@@ -1072,7 +1135,8 @@ class ScreenshotEditorPane(QWidget):
         center_lay.addWidget(self.canvas, 1)
 
         zoom_bar = QWidget()
-        zoom_bar.setObjectName("sidePanel")
+        zoom_bar.setObjectName("edZoomBar")
+        self.zoom_bar = zoom_bar
         zoom_bar.setFixedHeight(30)
         zl = QHBoxLayout(zoom_bar)
         zl.setContentsMargins(8, 2, 8, 2)
@@ -1084,20 +1148,20 @@ class ScreenshotEditorPane(QWidget):
         zl.addStretch()
         btn_z_out = QPushButton()
         btn_z_out.setObjectName("iconBtn")
-        btn_z_out.setIcon(lucide_icon("zoom-out", size=14))
         btn_z_out.setToolTip("Zoom Out (F3 / Ctrl+-)")
         btn_z_out.setFixedSize(24, 24)
         btn_z_out.clicked.connect(lambda: self.canvas.set_zoom(self.canvas._zoom / 1.2))
+        self._zoom_btns.append(("zoom-out", btn_z_out))
         self.zoom_lbl = QLabel("100%")
         self.zoom_lbl.setObjectName("mutedLabel")
         self.zoom_lbl.setMinimumWidth(42)
         self.zoom_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         btn_z_in = QPushButton()
         btn_z_in.setObjectName("iconBtn")
-        btn_z_in.setIcon(lucide_icon("zoom-in", size=14))
         btn_z_in.setToolTip("Zoom In (Ctrl++)")
         btn_z_in.setFixedSize(24, 24)
         btn_z_in.clicked.connect(lambda: self.canvas.set_zoom(self.canvas._zoom * 1.2))
+        self._zoom_btns.append(("zoom-in", btn_z_in))
         btn_z_100 = QPushButton("1:1")
         btn_z_100.setObjectName("iconBtn")
         btn_z_100.setFixedHeight(24)
@@ -1107,9 +1171,9 @@ class ScreenshotEditorPane(QWidget):
         self.btn_z_fit = QPushButton()
         self.btn_z_fit.setObjectName("iconBtn")
         self.btn_z_fit.setFixedSize(24, 24)
-        self.btn_z_fit.setIcon(lucide_icon("maximize-2", size=14))
         self.btn_z_fit.setToolTip("Fit whole image to canvas (F4 / Ctrl+0)")
         self.btn_z_fit.clicked.connect(lambda: self.canvas.fit_to_view())
+        self._zoom_btns.append(("maximize-2", self.btn_z_fit))
         zl.addWidget(btn_z_out)
         zl.addWidget(self.zoom_lbl)
         zl.addWidget(btn_z_in)
@@ -1124,7 +1188,7 @@ class ScreenshotEditorPane(QWidget):
         self.editor_split.addWidget(center_col)
 
         self.side_panel = QWidget()
-        self.side_panel.setObjectName("sidePanel")
+        self.side_panel.setObjectName("edSidePanel")
         self.side_panel.setMinimumWidth(230)
         self.side_panel.setMaximumWidth(350)
         sl = QVBoxLayout(self.side_panel)
@@ -1156,7 +1220,7 @@ class ScreenshotEditorPane(QWidget):
         hdr.setObjectName("sectionHdr")
         hdr_row.addWidget(hdr)
         self.marks_count_pill = QLabel("0")
-        self.marks_count_pill.setStyleSheet(pill_stylesheet("#CCCCCC", font_pt=7.0))
+        self.marks_count_pill.setStyleSheet(pill_stylesheet(self._colors["ed_count_pill_fg"], font_pt=7.0))
         self.marks_count_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.marks_count_pill.setFixedHeight(18)
         self.marks_count_pill.setMinimumWidth(20)
@@ -1211,6 +1275,12 @@ class ScreenshotEditorPane(QWidget):
 
         for w in (self.btn_lock_mark, self.btn_hide_mark, btn_up, btn_dn, btn_align, self.btn_group):
             act_row.addWidget(w)
+        self._mark_action_btns.extend([
+            ("arrow-up", btn_up),
+            ("arrow-down", btn_dn),
+            ("sliders-horizontal", btn_align),
+            ("layers", self.btn_group),
+        ])
         act_row.addStretch()
         sl.addLayout(act_row)
 
@@ -1224,9 +1294,8 @@ class ScreenshotEditorPane(QWidget):
 
         el_hdr = QHBoxLayout()
         el_hdr.setSpacing(4)
-        el_ico = QLabel()
-        el_ico.setPixmap(lucide_pixmap("tag", color="#8B8B8B", size=12))
-        el_hdr.addWidget(el_ico)
+        self.el_ico = QLabel()
+        el_hdr.addWidget(self.el_ico)
         el_lbl = QLabel("Element")
         el_lbl.setObjectName("mutedLabel")
         el_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
@@ -1244,9 +1313,8 @@ class ScreenshotEditorPane(QWidget):
         tx_sec_lay.setSpacing(4)
         tx_hdr = QHBoxLayout()
         tx_hdr.setSpacing(4)
-        tx_ico = QLabel()
-        tx_ico.setPixmap(lucide_pixmap("type", color="#8B8B8B", size=12))
-        tx_hdr.addWidget(tx_ico)
+        self.tx_ico = QLabel()
+        tx_hdr.addWidget(self.tx_ico)
         tx_lbl = QLabel("Text")
         tx_lbl.setObjectName("mutedLabel")
         tx_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
@@ -1262,9 +1330,8 @@ class ScreenshotEditorPane(QWidget):
 
         mn_hdr = QHBoxLayout()
         mn_hdr.setSpacing(4)
-        mn_ico = QLabel()
-        mn_ico.setPixmap(lucide_pixmap("file-text", color="#8B8B8B", size=12))
-        mn_hdr.addWidget(mn_ico)
+        self.mn_ico = QLabel()
+        mn_hdr.addWidget(self.mn_ico)
         mn_lbl = QLabel("Note")
         mn_lbl.setObjectName("mutedLabel")
         mn_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
@@ -1286,7 +1353,73 @@ class ScreenshotEditorPane(QWidget):
         outer.addLayout(body, 1)
 
         self.set_shortcut_labels({})
+        self.apply_theme("dark")
         self._refresh_options_bar()
+
+    def apply_theme(self, eff: str) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        c = theme_colors(self._eff_theme)
+        self._colors = c
+
+        self.top_holder.setStyleSheet(
+            f"QWidget#edOptionsBar {{ background: {c['ed_options_bg']}; border-bottom: 1px solid {c['ed_border']}; }}"
+        )
+        self.toolbox_holder.setStyleSheet(
+            f"QWidget#edToolbox {{ background: {c['ed_toolbar_bg']}; border-right: 1px solid {c['ed_border']}; }}"
+        )
+        self.zoom_bar.setStyleSheet(
+            f"QWidget#edZoomBar {{ background: {c['ed_toolbar_bg']}; border-top: 1px solid {c['ed_border']}; }}"
+        )
+        self.side_panel.setStyleSheet(
+            f"QWidget#edSidePanel {{ background: {c['ed_side_bg']}; border-left: 1px solid {c['ed_border']}; }}"
+        )
+        self.active_tool_badge.setStyleSheet(
+            f"background-color: {c['ed_active_tool_bg']}; border: 1px solid {c['ed_active_tool_border']}; "
+            f"color: {c['ed_active_tool_fg']}; font-weight: 600; padding: 2px; border-radius: 4px;"
+        )
+        self.marks_count_pill.setStyleSheet(pill_stylesheet(c["ed_count_pill_fg"], font_pt=7.0))
+        self.marks_list.setStyleSheet(
+            f"QListWidget {{ background: {c['ed_control_bg']}; border: 1px solid {c['ed_border']}; border-radius: 4px; }}"
+            f"QListWidget::item {{ border-radius: 3px; }}"
+            f"QListWidget::item:hover {{ background: {c['ed_mark_row_hover']}; }}"
+            f"QListWidget::item:selected {{ background: {c['ed_mark_row_sel']}; }}"
+        )
+        for sp in self._seps:
+            sp.setStyleSheet(f"color: {c['ed_border']};")
+
+        muted_ic = c["ed_icon_muted"]
+        self.color_lbl.setPixmap(lucide_pixmap("pencil", color=muted_ic, size=13))
+        self.fill_lbl.setPixmap(lucide_pixmap("palette", color=muted_ic, size=13))
+        self.opacity_lbl.setPixmap(lucide_pixmap("droplets", color=muted_ic, size=13))
+        self.font_size_lbl.setPixmap(lucide_pixmap("type", color=muted_ic, size=13))
+        self.text_bg_lbl.setPixmap(lucide_pixmap("square", color=muted_ic, size=12))
+        self.el_ico.setPixmap(lucide_pixmap("tag", color=muted_ic, size=12))
+        self.tx_ico.setPixmap(lucide_pixmap("type", color=muted_ic, size=12))
+        self.mn_ico.setPixmap(lucide_pixmap("file-text", color=muted_ic, size=12))
+
+        for ico, btn in self._quick_action_btns:
+            btn.setIcon(lucide_icon(ico, color=c["ed_text"], size=14))
+        for ico, btn in self._mark_action_btns:
+            btn.setIcon(lucide_icon(ico, color=c["ed_text"], size=13))
+        sel_mark = self.find_mark(self.canvas._selected_id)
+        sel_st = (sel_mark.get("style") or {}) if sel_mark else {}
+        self.btn_lock_mark.setIcon(lucide_icon("unlock" if sel_st.get("locked") else "lock", color=c["ed_text"], size=13))
+        self.btn_hide_mark.setIcon(lucide_icon("eye-off" if sel_st.get("hidden") else "eye", color=c["ed_text"], size=13))
+        self.bold_btn.setStyleSheet(f"font-weight: 800; color: {c['ed_text']};")
+        for ico, btn in self._zoom_btns:
+            btn.setIcon(lucide_icon(ico, color=c["ed_text"], size=14))
+        for key, btn in self._tool_buttons.items():
+            btn.setIcon(lucide_icon(TOOL_ICON_MAP.get(key, "square"), color=c["ed_text"], size=16))
+        self.toggle_side_btn.setIcon(lucide_icon("panel-right", color=c["ed_text"], size=14))
+        self.done_btn.setIcon(lucide_icon("check", color="#FFFFFF", size=14))
+
+        self.color_btn.apply_theme(self._eff_theme, c)
+        self.fill_btn.apply_theme(self._eff_theme, c)
+        self.text_bg_btn.apply_theme(self._eff_theme, c)
+        self.thickness_btn.apply_theme(self._eff_theme, c)
+        self.canvas.apply_theme(self._eff_theme, c)
+        self._refresh_active_tool_badge()
+        self._refresh_marks_list()
 
     # ---------------- Contextual Top Options Bar ----------------
     def _refresh_options_bar(self) -> None:
@@ -1865,7 +1998,9 @@ class ScreenshotEditorPane(QWidget):
 
             k_ico = QLabel()
             mark_color = str(st.get("color") or ic_color)
-            k_ico.setPixmap(lucide_pixmap(ic_name, color="#6E6E6E" if is_hidden else mark_color, size=13))
+            ec = self._colors
+            muted_hid = ec["ed_text_hidden"]
+            k_ico.setPixmap(lucide_pixmap(ic_name, color=muted_hid if is_hidden else mark_color, size=13))
             k_ico.setFixedSize(16, 16)
             k_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
             rl.addWidget(k_ico)
@@ -1873,7 +2008,7 @@ class ScreenshotEditorPane(QWidget):
             if num:
                 n_lbl = QLabel(f"#{num}")
                 n_lbl.setStyleSheet(
-                    f"color: {'#6E6E6E' if is_hidden else '#8B8B8B'}; font-size: 7.5pt; font-weight: 700;"
+                    f"color: {muted_hid if is_hidden else ec['ed_text_muted']}; font-size: 7.5pt; font-weight: 700;"
                 )
                 n_lbl.setMinimumWidth(16)
                 rl.addWidget(n_lbl)
@@ -1881,27 +2016,27 @@ class ScreenshotEditorPane(QWidget):
             if badge_info is not None:
                 code, bcol = badge_info
                 b_lbl = QLabel(code)
-                b_lbl.setStyleSheet(pill_stylesheet("#6E6E6E" if is_hidden else bcol, font_pt=6.5))
+                b_lbl.setStyleSheet(pill_stylesheet(muted_hid if is_hidden else bcol, font_pt=6.5))
                 rl.addWidget(b_lbl)
 
             display_txt = note or m.get("kind", "").title()
             t_lbl = QLabel(display_txt)
             t_lbl.setStyleSheet(
-                f"color: {'#6E6E6E' if is_hidden else '#CCCCCC'}; font-size: 8.5pt;"
+                f"color: {muted_hid if is_hidden else ec['ed_text']}; font-size: 8.5pt;"
             )
             rl.addWidget(t_lbl, 1)
 
             if gid:
                 g_ico = QLabel()
-                g_ico.setPixmap(lucide_pixmap("layers", color="#4FC1FF", size=11))
+                g_ico.setPixmap(lucide_pixmap("layers", color=ec["ed_badge_group"], size=11))
                 rl.addWidget(g_ico)
             if is_locked:
                 l_ico = QLabel()
-                l_ico.setPixmap(lucide_pixmap("lock", color="#CCA700", size=11))
+                l_ico.setPixmap(lucide_pixmap("lock", color=ec["ed_badge_lock"], size=11))
                 rl.addWidget(l_ico)
             elif is_hidden:
                 h_ico = QLabel()
-                h_ico.setPixmap(lucide_pixmap("eye-off", color="#8B8B8B", size=11))
+                h_ico.setPixmap(lucide_pixmap("eye-off", color=ec["ed_badge_hide"], size=11))
                 rl.addWidget(h_ico)
 
             self.marks_list.addItem(item)
@@ -1939,8 +2074,12 @@ class ScreenshotEditorPane(QWidget):
                 self.elem_type_combo.setCurrentText(mark.get("element_type") or "")
                 self.mark_note_edit.setPlainText(mark.get("note") or "")
                 self.mark_text_edit.setText(mark.get("text_content") or "")
-                self.btn_lock_mark.setIcon(lucide_icon("unlock" if st.get("locked") else "lock", size=13))
-                self.btn_hide_mark.setIcon(lucide_icon("eye-off" if st.get("hidden") else "eye", size=13))
+                self.btn_lock_mark.setIcon(
+                    lucide_icon("unlock" if st.get("locked") else "lock", color=self._colors["ed_text"], size=13)
+                )
+                self.btn_hide_mark.setIcon(
+                    lucide_icon("eye-off" if st.get("hidden") else "eye", color=self._colors["ed_text"], size=13)
+                )
                 # Sync top options bar to selected mark
                 self.color_btn.set_color(st.get("color") or self.canvas._color)
                 self.thickness_btn.set_value(int(st.get("width") or self.canvas._thickness))
@@ -1968,7 +2107,7 @@ class ScreenshotEditorPane(QWidget):
                 self.bold_btn.blockSignals(True)
                 self.bold_btn.setChecked(bool(st.get("bold", True)))
                 self.bold_btn.blockSignals(False)
-                self.text_bg_btn.set_color(str(st.get("text_bg") if "text_bg" in st else "#181818"))
+                self.text_bg_btn.set_color(str(st.get("text_bg") if "text_bg" in st else self._colors["ed_text_bg_default"]))
             else:
                 self.elem_type_combo.setCurrentText("")
                 self.mark_note_edit.setPlainText("")

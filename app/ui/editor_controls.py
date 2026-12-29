@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from app.ui.theme import theme_colors
+
 THICKNESS_PRESETS = (1, 2, 3, 5, 8, 12)
 
 COMMON_SWATCHES = (
@@ -50,19 +52,20 @@ def _line_preview_icon(px: int, color: str = "#CCCCCC") -> QIcon:
     return QIcon(pm)
 
 
-def _swatch_icon(hex_color: str, size: int = 16) -> QIcon:
+def _swatch_icon(hex_color: str, size: int = 16, colors: dict[str, str] | None = None) -> QIcon:
+    c = colors or theme_colors("dark")
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     if not hex_color:
-        p.setBrush(QColor("#222222"))
-        p.setPen(QPen(QColor("#888888"), 1))
+        p.setBrush(QColor(c["ed_swatch_none_bg"]))
+        p.setPen(QPen(QColor(c["ed_swatch_none_border"]), 1))
         p.drawRoundedRect(1, 1, size - 2, size - 2, 3, 3)
-        p.setPen(QPen(QColor("#E06C75"), 1.6))
+        p.setPen(QPen(QColor(c["ed_swatch_none_slash"]), 1.6))
         p.drawLine(3, size - 3, size - 3, 3)
     else:
         p.setBrush(QColor(hex_color))
-        p.setPen(QPen(QColor("#666666"), 1))
+        p.setPen(QPen(QColor(c["ed_swatch_border"]), 1))
         p.drawRoundedRect(1, 1, size - 2, size - 2, 3, 3)
     p.end()
     return QIcon(pm)
@@ -76,11 +79,25 @@ class ThicknessDropdown(QPushButton):
     def __init__(self, initial_px: int = 3, parent: QWidget | None = None):
         super().__init__(parent)
         self._value = int(initial_px)
-        self.setToolTip("Line / stroke thickness (choose preset or custom)")
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setIconSize(QSize(34, 16))
         self.setFixedHeight(26)
         self.setMinimumWidth(86)
         self.clicked.connect(self._open_menu)
+        self.apply_theme("dark")
+
+    def apply_theme(self, eff: str, colors: dict[str, str] | None = None) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        self._colors = colors or theme_colors(self._eff_theme)
+        c = self._colors
+        self.setStyleSheet(
+            f"QPushButton {{ background: {c['ed_control_bg']}; color: {c['ed_text']}; "
+            f"border: 1px solid {c['ed_control_border']}; border-radius: 4px; padding: 0 6px; font-size: 8.2pt; }}"
+            f"QPushButton:hover {{ background: {c['hover_bg']}; }}"
+            f"QPushButton:focus {{ border: 1px solid {c['ed_control_focus']}; }}"
+        )
         self._refresh_face()
 
     def value(self) -> int:
@@ -96,13 +113,18 @@ class ThicknessDropdown(QPushButton):
             self.thickness_changed.emit(v)
 
     def _refresh_face(self) -> None:
-        self.setIcon(_line_preview_icon(self._value))
+        fg = self._colors["ed_line_preview_fg"]
+        self.setIcon(_line_preview_icon(self._value, color=fg))
         self.setText(f"{self._value} px ▾")
+        tip = f"Stroke width: {self._value} px (choose preset or custom)"
+        self.setToolTip(tip)
+        self.setAccessibleName(f"Stroke width: {self._value} px")
 
     def _open_menu(self) -> None:
         menu = QMenu(self)
+        fg = self._colors["ed_line_preview_fg"]
         for px in THICKNESS_PRESETS:
-            act = menu.addAction(_line_preview_icon(px), f"{px} px")
+            act = menu.addAction(_line_preview_icon(px, color=fg), f"{px} px")
             act.setCheckable(True)
             act.setChecked(px == self._value)
             act.triggered.connect(lambda _c=False, v=px: self.set_value(v, emit_signal=True))
@@ -140,10 +162,30 @@ class ColorSwatchButton(QPushButton):
         self._allow_none = allow_none
         self._prefix = label_prefix
         self._recent: list[str] = recent_colors if recent_colors is not None else []
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
+        self._tooltip_prefix = ""
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setIconSize(QSize(16, 16))
         self.setFixedHeight(26)
         self.setMinimumWidth(52 if not label_prefix else 72)
         self.clicked.connect(self._open_palette)
+        self.apply_theme("dark")
+
+    def apply_theme(self, eff: str, colors: dict[str, str] | None = None) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        self._colors = colors or theme_colors(self._eff_theme)
+        c = self._colors
+        self.setStyleSheet(
+            f"QPushButton {{ background: {c['ed_control_bg']}; color: {c['ed_text']}; "
+            f"border: 1px solid {c['ed_control_border']}; border-radius: 4px; padding: 0 6px; font-size: 8.2pt; }}"
+            f"QPushButton:hover {{ background: {c['hover_bg']}; }}"
+            f"QPushButton:focus {{ border: 1px solid {c['ed_control_focus']}; }}"
+        )
+        self._refresh_face()
+
+    def set_tooltip_prefix(self, prefix: str) -> None:
+        self._tooltip_prefix = (prefix or "").strip()
         self._refresh_face()
 
     def color(self) -> str:
@@ -162,21 +204,30 @@ class ColorSwatchButton(QPushButton):
             self.color_changed.emit(self._color)
 
     def _refresh_face(self) -> None:
-        self.setIcon(_swatch_icon(self._color, 16))
+        self.setIcon(_swatch_icon(self._color, 16, self._colors))
         if self._prefix:
             self.setText(f"{self._prefix} ▾" if self._color else f"{self._prefix}: None ▾")
         else:
             self.setText("▾")
+        val_txt = self._color if self._color else "Transparent / None"
+        label = self._tooltip_prefix or self._prefix or "Colour"
+        self.setToolTip(f"{label}: {val_txt}")
+        self.setAccessibleName(f"{label}: {val_txt}")
 
     def _open_palette(self) -> None:
+        c = self._colors
         menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {c['ed_side_bg']}; border: 1px solid {c['ed_control_border']}; border-radius: 6px; padding: 2px; }}"
+        )
         panel = QWidget()
+        panel.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
         lbl = QLabel("Common colours")
-        lbl.setStyleSheet("font-size: 8pt; color: #8B8B8B;")
+        lbl.setStyleSheet(f"font-size: 8pt; color: {c['ed_text_muted']}; background: transparent;")
         lay.addWidget(lbl)
 
         grid = QGridLayout()
@@ -186,15 +237,15 @@ class ColorSwatchButton(QPushButton):
             b.setFixedSize(22, 22)
             b.setToolTip(col)
             b.setStyleSheet(
-                f"background-color: {col}; border: 1px solid {'#0078D4' if col.upper() == self._color else '#555555'}; border-radius: 3px;"
+                f"background-color: {col}; border: 1px solid {c['ed_control_focus'] if col.upper() == self._color else c['ed_swatch_border']}; border-radius: 3px;"
             )
-            b.clicked.connect(lambda _c=False, c=col: (menu.close(), self.set_color(c, emit_signal=True, record_recent=True)))
+            b.clicked.connect(lambda _c=False, cl=col: (menu.close(), self.set_color(cl, emit_signal=True, record_recent=True)))
             grid.addWidget(b, idx // 6, idx % 6)
         lay.addLayout(grid)
 
         if self._recent:
             rl = QLabel("Recent")
-            rl.setStyleSheet("font-size: 8pt; color: #8B8B8B;")
+            rl.setStyleSheet(f"font-size: 8pt; color: {c['ed_text_muted']}; background: transparent;")
             lay.addWidget(rl)
             rrow = QHBoxLayout()
             rrow.setSpacing(4)
@@ -203,9 +254,9 @@ class ColorSwatchButton(QPushButton):
                 b.setFixedSize(20, 20)
                 b.setToolTip(col)
                 b.setStyleSheet(
-                    f"background-color: {col}; border: 1px solid #666666; border-radius: 3px;"
+                    f"background-color: {col}; border: 1px solid {c['ed_swatch_border']}; border-radius: 3px;"
                 )
-                b.clicked.connect(lambda _c=False, c=col: (menu.close(), self.set_color(c, emit_signal=True, record_recent=True)))
+                b.clicked.connect(lambda _c=False, cl=col: (menu.close(), self.set_color(cl, emit_signal=True, record_recent=True)))
                 rrow.addWidget(b)
             rrow.addStretch()
             lay.addLayout(rrow)

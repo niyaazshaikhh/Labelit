@@ -1777,6 +1777,10 @@ class MainWindow(QMainWindow):
                 self._apply_menu_icons()
             if getattr(self, "_workflow_canvas", None) is not None:
                 self._workflow_canvas.apply_theme()
+            if hasattr(self, "shot_editor"):
+                self.shot_editor.apply_theme(eff)
+            if hasattr(self.inspector, "_large_overlay"):
+                self.inspector._large_overlay.apply_theme(eff)
             if hasattr(self, "nav_pane"):
                 self.nav_pane.apply_theme(eff)
             if hasattr(self, "explorer"):

@@ -7,6 +7,7 @@ from PySide6.QtGui import QKeyEvent, QMouseEvent, QNativeGestureEvent, QPixmap, 
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from app.ui.icons import lucide_icon
+from app.ui.theme import theme_colors
 
 
 class LargePreviewOverlay(QWidget):
@@ -31,6 +32,8 @@ class LargePreviewOverlay(QWidget):
         self._fallback_text = "No preview available"
         self._zoom = 1.0
         self._pinch_accum = 0.0
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 22, 28, 22)
@@ -42,21 +45,11 @@ class LargePreviewOverlay(QWidget):
         top_row.addStretch(1)
         self.title_label = QLabel("")
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_label.setStyleSheet(
-            "color: #FFFFFF; font-size: 11pt; font-weight: 700; "
-            "background-color: rgba(20, 20, 24, 215); border-radius: 6px; padding: 4px 12px;"
-        )
         top_row.addWidget(self.title_label, 0, Qt.AlignmentFlag.AlignCenter)
         top_row.addStretch(1)
         self.close_btn = QPushButton("Close")
-        self.close_btn.setIcon(lucide_icon("x", color="#FFFFFF", size=14))
         self.close_btn.setToolTip("Close preview (Esc)")
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.close_btn.setStyleSheet(
-            "QPushButton { color: #FFFFFF; background-color: rgba(30, 30, 36, 230); "
-            "border: 1px solid #555555; border-radius: 6px; padding: 5px 12px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #C83E37; border-color: #C83E37; }"
-        )
         self.close_btn.clicked.connect(self.close_overlay)
         top_row.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         lay.addLayout(top_row)
@@ -70,20 +63,38 @@ class LargePreviewOverlay(QWidget):
         self.img_scroll.viewport().setStyleSheet("background: transparent;")
         self.img_label = QLabel()
         self.img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.img_label.setStyleSheet(
-            "background-color: #181818; border: 1px solid #3C3C3C; border-radius: 8px; padding: 8px;"
-        )
         self.img_scroll.setWidget(self.img_label)
         lay.addWidget(self.img_scroll, 8)
         lay.addStretch(1)
 
         self.status_label = QLabel("")
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_label.setStyleSheet(
-            "color: #CCCCCC; font-size: 8.5pt; "
-            "background-color: rgba(20, 20, 24, 215); border-radius: 5px; padding: 3px 10px;"
-        )
         lay.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.apply_theme("dark")
+
+    def apply_theme(self, eff: str, colors: dict[str, str] | None = None) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        self._colors = colors or theme_colors(self._eff_theme)
+        c = self._colors
+        self.title_label.setStyleSheet(
+            f"color: {c['ed_preview_pill_fg']}; font-size: 11pt; font-weight: 700; "
+            f"background-color: {c['ed_preview_pill_bg']}; border-radius: 6px; padding: 4px 12px;"
+        )
+        self.close_btn.setIcon(lucide_icon("x", color=c["ed_preview_pill_fg"], size=14))
+        self.close_btn.setStyleSheet(
+            f"QPushButton {{ color: {c['ed_preview_pill_fg']}; background-color: {c['ed_preview_btn_bg']}; "
+            f"border: 1px solid {c['ed_preview_btn_border']}; border-radius: 6px; padding: 5px 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {c['ed_preview_btn_hover_bg']}; border-color: {c['ed_preview_btn_hover_bg']}; color: #FFFFFF; }}"
+        )
+        self.img_label.setStyleSheet(
+            f"background-color: {c['ed_preview_card_bg']}; border: 1px solid {c['ed_preview_card_border']}; "
+            f"border-radius: 8px; padding: 8px;"
+        )
+        self.status_label.setStyleSheet(
+            f"color: {c['ed_preview_status_fg']}; font-size: 8.5pt; "
+            f"background-color: {c['ed_preview_pill_bg']}; border-radius: 5px; padding: 3px 10px;"
+        )
+        self.update()
 
     def show_preview(
         self,
@@ -169,7 +180,9 @@ class LargePreviewOverlay(QWidget):
         from PySide6.QtGui import QColor, QPainter
 
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(0, 0, 0, 185))
+        bd = QColor(self._colors["ed_preview_backdrop"])
+        bd.setAlpha(185 if self._eff_theme == "dark" else 160)
+        p.fillRect(self.rect(), bd)
         p.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
