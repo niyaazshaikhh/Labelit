@@ -203,12 +203,13 @@ class StepNodeItem(QGraphicsObject):
         spec_lbl, icon_name, _def_col, badge_txt = STEP_SPECS[self.step_kind]
         accent = QColor(self._color)
 
-        bg = QColor("#252526" if is_dark else "#FFFFFF")
+        c = self._colors
+        bg = QColor(c["wf_node_bg"])
         if self._drop_hover:
-            border_col = QColor("#4FC1FF")
+            border_col = QColor(c["wf_node_hover_border"])
             border_w = 2.4
         elif selected:
-            border_col = QColor(self._colors["primary"])
+            border_col = QColor(c["wf_node_sel_border"])
             border_w = 2.0
         elif self._hovered:
             border_col = accent
@@ -217,8 +218,10 @@ class StepNodeItem(QGraphicsObject):
             border_col = QColor(accent.red(), accent.green(), accent.blue(), 125)
             border_w = 1.1
 
+        shadow_col = QColor(c["wf_node_shadow"])
+        shadow_col.setAlpha(68 if is_dark else 26)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 68 if is_dark else 26))
+        painter.setBrush(shadow_col)
         painter.drawRoundedRect(card_rect.translated(0.0, 2.0), 8.0, 8.0)
 
         painter.setBrush(bg)
@@ -236,7 +239,9 @@ class StepNodeItem(QGraphicsObject):
         # Live status dot badge (top-left, matching file nodes)
         st = self.status()
         badge_pm = status_shape_pixmap(st, size=12, dpr=2.0)
-        painter.setBrush(QColor(24, 24, 24, 225) if is_dark else QColor(255, 255, 255, 235))
+        badge_ring = QColor(c["wf_node_badge_ring"])
+        badge_ring.setAlpha(225 if is_dark else 235)
+        painter.setBrush(badge_ring)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(QRectF(4.0, 6.0, 16.0, 16.0))
         painter.drawPixmap(QPointF(6.0, 8.0), badge_pm)
@@ -291,15 +296,17 @@ class StepNodeItem(QGraphicsObject):
             pt = self.port_local_pos(port_name)
             hot = (self._hovered_port == port_name) or (self._snap_port == port_name)
             if hot:
+                halo = QColor(c["wf_port_highlight"])
+                halo.setAlpha(78)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 120, 212, 78))
+                painter.setBrush(halo)
                 painter.drawEllipse(pt, 12.0, 12.0)
-                painter.setBrush(QColor("#0078D4"))
-                painter.setPen(QPen(QColor("#4FC1FF" if is_dark else "#FFFFFF"), 2.0))
+                painter.setBrush(QColor(c["wf_port_highlight"]))
+                painter.setPen(QPen(QColor(c["wf_port_snap"]), 2.0))
                 painter.drawEllipse(pt, 7.0, 7.0)
             else:
-                painter.setBrush(QColor("#1F1F1F" if is_dark else "#F8FAFC"))
-                painter.setPen(QPen(accent if (selected or self._hovered) else QColor("#8A909B" if is_dark else "#64748B"), 1.8))
+                painter.setBrush(QColor(c["wf_port_fill"]))
+                painter.setPen(QPen(accent if (selected or self._hovered) else QColor(c["wf_port_border"]), 1.8))
                 painter.drawEllipse(pt, 5.5, 5.5)
 
         painter.restore()
@@ -377,10 +384,10 @@ class StickyNodeItem(QGraphicsObject):
         self.step_kind = ""
         self._title = str(node_data.get("title") or "STICKY NOTE")
         self._note = str(node_data.get("note") or "")
-        self._color = str(node_data.get("color") or "#CCA700")
-        self._meta = parse_meta(node_data.get("meta_json"))
         self._theme_eff = theme_eff
         self._colors = colors or theme_colors("dark")
+        self._color = str(node_data.get("color") or self._colors["wf_sticky_border"])
+        self._meta = parse_meta(node_data.get("meta_json"))
         self._hovered = False
         self._suppress_pos_signal = True
 
@@ -446,10 +453,13 @@ class StickyNodeItem(QGraphicsObject):
         accent = QColor(self._color)
         rect = QRectF(0.0, 0.0, STICKY_W, STICKY_H)
 
-        bg = QColor("#2B2516" if is_dark else "#FEF9C3")
-        bd = QColor(self._colors["primary"] if selected else (accent.darker(115) if is_dark else accent))
+        c = self._colors
+        bg = QColor(c["wf_sticky_bg"])
+        bd = QColor(c["wf_node_sel_border"] if selected else (accent.darker(115) if is_dark else accent))
+        shadow_col = QColor(c["wf_node_shadow"])
+        shadow_col.setAlpha(62 if is_dark else 24)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 62 if is_dark else 24))
+        painter.setBrush(shadow_col)
         painter.drawRoundedRect(rect.translated(0.0, 2.0), 8.0, 8.0)
         painter.setBrush(bg)
         painter.setPen(QPen(bd, 2.0 if selected else 1.2))
@@ -466,7 +476,7 @@ class StickyNodeItem(QGraphicsObject):
         # Wrapped body text
         bf = QFont("Segoe UI", 8.5)
         painter.setFont(bf)
-        painter.setPen(QColor("#E5DEC8" if is_dark else "#3B3112"))
+        painter.setPen(QColor(c["wf_sticky_fg"]))
         body_txt = self._note.strip() or "Double-click to write a remark…"
         if not self._note.strip():
             painter.setPen(QColor(self._colors["muted"]))
@@ -615,7 +625,7 @@ class GroupFrameItem(QGraphicsObject):
 
         fill = QColor(accent.red(), accent.green(), accent.blue(), 26 if is_dark else 20)
         pen = QPen(
-            QColor("#4FC1FF" if selected else accent.name()),
+            QColor(self._colors["wf_group_border"] if selected else accent.name()),
             2.2 if selected else (1.6 if self._hovered else 1.3),
             Qt.PenStyle.DashLine,
         )

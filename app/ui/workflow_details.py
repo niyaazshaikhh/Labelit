@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from app.services.filesystem import compute_sha256
 from app.ui.icons import lucide_icon
+from app.ui.theme import theme_colors
 
 # Portable token: [[wf:<kind>:<id>|<display_title>]]
 WF_REF_RE = re.compile(r"\[\[wf:(node|edge|group):([^|\]]+)\|([^\]]*)\]\]")
@@ -65,7 +66,8 @@ class WorkflowMentionNoteEdit(QTextEdit):
         self._mention_start: int | None = None
         self._items_provider: Callable[[str], list[dict[str, str]]] | None = None
         self._title_lookup: Callable[[str, str], str | None] | None = None
-        self._link_color = QColor("#4FC1FF")
+        self._colors = theme_colors("dark")
+        self._link_color = QColor(self._colors["wf_accent"])
         self._placeholder_text = "Write a note… Type @ to link a file, step, arrow, or group"
 
         self.setAcceptRichText(False)
@@ -94,6 +96,18 @@ class WorkflowMentionNoteEdit(QTextEdit):
     def set_link_color(self, hex_color: str) -> None:
         self._link_color = QColor(hex_color)
 
+    def apply_theme(self, _eff: str, c: dict[str, str]) -> None:
+        self._colors = c
+        self._link_color = QColor(c["wf_accent"])
+        self._popup.setStyleSheet(
+            f"QListWidget#wfMentionPopup {{ background: {c['wf_mention_bg']}; border: 1px solid {c['wf_mention_border']}; "
+            f"border-radius: 6px; padding: 2px; color: {c['text']}; font-size: 8.2pt; }}"
+            f"QListWidget#wfMentionPopup::item {{ padding: 3px 6px; border-radius: 4px; }}"
+            f"QListWidget#wfMentionPopup::item:hover {{ background: {c['hover_bg']}; }}"
+            f"QListWidget#wfMentionPopup::item:selected {{ background: {c['sel_bg']}; color: {c['text_strong']}; }}"
+        )
+        self.viewport().update()
+
     def setPlaceholderText(self, text: str) -> None:  # noqa: N802
         self._placeholder_text = text or ""
         super().setPlaceholderText("")
@@ -108,7 +122,7 @@ class WorkflowMentionNoteEdit(QTextEdit):
             painter = QPainter(self.viewport())
             col = self.palette().placeholderText().color()
             if col.alpha() < 40:
-                col = QColor("#8B8B8B")
+                col = QColor(self._colors["wf_search_muted"])
             painter.setPen(col)
             rect = self.viewport().rect().adjusted(6, 5, -6, -5)
             painter.drawText(
@@ -244,7 +258,7 @@ class WorkflowMentionNoteEdit(QTextEdit):
         self._popup.clear()
         for m in matches[:12]:
             it = QListWidgetItem(
-                lucide_icon(m.get("icon", "file"), color=m.get("color", "#CCCCCC"), size=13),
+                lucide_icon(m.get("icon", "file"), color=m.get("color", self._colors["text"]), size=13),
                 m.get("title", ""),
             )
             it.setData(Qt.ItemDataRole.UserRole, (m["kind"], m["id"], m.get("title", "")))
@@ -426,6 +440,7 @@ class WorkflowProgressPill(QFrame):
         self._in_prog = 0
         self._issues = 0
         self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 0, 8, 0)
@@ -436,6 +451,7 @@ class WorkflowProgressPill(QFrame):
 
     def apply_theme(self, eff: str, c: dict[str, str]) -> None:
         self._eff_theme = eff
+        self._colors = c
         self.setStyleSheet(
             f"QFrame#wfProgressPill {{ background: {c['chip_bg']}; border: 1px solid {c['chip_border']}; border-radius: 12px; }}"
             f"QFrame#wfProgressPill QLabel {{ color: {c['text']}; background: transparent; border: none; }}"
@@ -477,7 +493,7 @@ class WorkflowProgressPill(QFrame):
         done_w = bar_w * (self._done / self._total)
         prog_w = bar_w * (self._in_prog / self._total)
         if done_w > 0.5:
-            painter.fillRect(QRectF(inner.x(), inner.y(), done_w, inner.height()), QColor("#73C991"))
+            painter.fillRect(QRectF(inner.x(), inner.y(), done_w, inner.height()), QColor(self._colors["wf_status_done"]))
         if prog_w > 0.5:
-            painter.fillRect(QRectF(inner.x() + done_w, inner.y(), prog_w, inner.height()), QColor("#CCA700"))
+            painter.fillRect(QRectF(inner.x() + done_w, inner.y(), prog_w, inner.height()), QColor(self._colors["wf_status_in_progress"]))
         painter.end()

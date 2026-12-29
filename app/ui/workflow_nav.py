@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.ui.icons import lucide_icon, lucide_pixmap
+from app.ui.theme import theme_colors
 from app.ui.workflow_nodes import GroupFrameItem, STEP_SPECS, StepNodeItem, StickyNodeItem
 
 # ----------------------------------------------------------------------
@@ -315,6 +316,7 @@ class _MinimapCanvas(QWidget):
         self.setCursor(Qt.CursorShape.CrossCursor)
         self._dragging = False
         self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
         self._bounds = QRectF(-200, -150, 400, 300)
         self._view_rect = QRectF(-100, -75, 200, 150)
         self._node_rects: list[tuple[QRectF, QColor]] = []
@@ -322,6 +324,11 @@ class _MinimapCanvas(QWidget):
         self._edges: list[tuple[QPointF, QPointF, bool]] = []
         self._scale = 1.0
         self._off = QPointF(0.0, 0.0)
+
+    def apply_theme(self, eff: str, c: dict[str, str]) -> None:
+        self._eff_theme = eff
+        self._colors = c
+        self.update()
 
     def set_snapshot(
         self,
@@ -332,8 +339,11 @@ class _MinimapCanvas(QWidget):
         node_rects: list[tuple[QRectF, QColor]],
         group_rects: list[tuple[QRectF, QColor]],
         edges: list[tuple[QPointF, QPointF, bool]],
+        colors: dict[str, str] | None = None,
     ) -> None:
         self._eff_theme = theme_eff
+        if colors is not None:
+            self._colors = colors
         self._bounds = bounds if not bounds.isEmpty() else QRectF(-200, -150, 400, 300)
         self._view_rect = view_rect
         self._node_rects = node_rects
@@ -361,8 +371,8 @@ class _MinimapCanvas(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        is_dark = self._eff_theme == "dark"
-        painter.fillRect(self.rect(), QColor("#161618" if is_dark else "#F1F5F9"))
+        c = self._colors
+        painter.fillRect(self.rect(), QColor(c["wf_minimap_canvas_bg"]))
 
         pad = 10.0
         avail_w = max(20.0, self.width() - pad * 2.0)
@@ -384,7 +394,7 @@ class _MinimapCanvas(QWidget):
 
         # Edges
         for p1, p2, is_rw in self._edges:
-            pen = QPen(QColor("#E5B567" if is_rw else ("#6A707B" if is_dark else "#94A3B8")), 1.0)
+            pen = QPen(QColor(c["wf_minimap_rework"] if is_rw else c["wf_minimap_edge"]), 1.0)
             if is_rw:
                 pen.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(pen)
@@ -399,8 +409,10 @@ class _MinimapCanvas(QWidget):
         # Active viewport frame
         if not self._view_rect.isEmpty():
             vr = self._map_rect(self._view_rect)
-            painter.setBrush(QColor(0, 120, 212, 34))
-            painter.setPen(QPen(QColor("#4FC1FF" if is_dark else "#0078D4"), 1.6))
+            vf = QColor(c["wf_minimap_view_fill"])
+            vf.setAlpha(34)
+            painter.setBrush(vf)
+            painter.setPen(QPen(QColor(c["wf_minimap_view_border"]), 1.6))
             painter.drawRect(vr)
         painter.end()
 
@@ -459,12 +471,12 @@ class WorkflowMinimap(QFrame):
         lay.addWidget(self.canvas, 1)
 
     def apply_theme(self, eff: str, c: dict[str, str]) -> None:
-        bg = "#1E1F22" if eff == "dark" else "#FFFFFF"
         self.setStyleSheet(
-            f"QFrame#wfMinimap {{ background-color: {bg}; border: 1px solid {c['border']}; border-radius: 7px; }}"
+            f"QFrame#wfMinimap {{ background-color: {c['wf_minimap_bg']}; border: 1px solid {c['wf_minimap_frame']}; border-radius: 7px; }}"
             f"QFrame#wfMinimap QLabel {{ background: transparent; border: none; color: {c['muted']}; }}"
         )
         self.hide_btn.setIcon(lucide_icon("x", color=c["muted"], size=11))
+        self.canvas.apply_theme(eff, c)
 
     def set_snapshot(self, **kwargs: Any) -> None:
         self.canvas.set_snapshot(**kwargs)
@@ -488,6 +500,7 @@ class WorkflowSearchBar(QFrame):
         self.setFixedWidth(368)
         self._provider = None
         self._matches: list[dict[str, str]] = []
+        self._colors = theme_colors("dark")
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
@@ -527,18 +540,23 @@ class WorkflowSearchBar(QFrame):
         self._provider = fn
 
     def apply_theme(self, eff: str, c: dict[str, str]) -> None:
-        bg = "#1E1F22" if eff == "dark" else "#FFFFFF"
+        self._colors = c
         self.setStyleSheet(
-            f"QFrame#wfSearchBar {{ background-color: {bg}; border: 1px solid {c['primary']}; border-radius: 8px; }}"
-            f"QFrame#wfSearchBar QLabel {{ background: transparent; border: none; color: {c['muted']}; }}"
-            f"QFrame#wfSearchBar QListWidget {{ background: transparent; border: none; color: {c['text']}; font-size: 8.3pt; }}"
+            f"QFrame#wfSearchBar {{ background-color: {c['wf_search_bg']}; border: 1px solid {c['wf_search_border']}; border-radius: 8px; }}"
+            f"QFrame#wfSearchBar QLabel {{ background: transparent; border: none; color: {c['wf_search_muted']}; }}"
+            f"QFrame#wfSearchBar QLineEdit {{ background: {c['input_bg']}; color: {c['wf_search_text']}; border: 1px solid {c['border']}; border-radius: 4px; padding: 3px 6px; }}"
+            f"QFrame#wfSearchBar QLineEdit:focus {{ border-color: {c['wf_search_accent']}; }}"
+            f"QFrame#wfSearchBar QListWidget {{ background: transparent; border: none; color: {c['wf_search_text']}; font-size: 8.3pt; }}"
             f"QFrame#wfSearchBar QListWidget::item {{ padding: 4px 6px; border-radius: 4px; }}"
             f"QFrame#wfSearchBar QListWidget::item:hover {{ background: {c['hover_bg']}; }}"
             f"QFrame#wfSearchBar QListWidget::item:selected {{ background: {c['sel_bg']}; color: {c['text_strong']}; }}"
+            f"QFrame#wfSearchBar QListWidget::item:disabled {{ color: {c['wf_search_muted']}; background: transparent; }}"
         )
-        accent = "#4FC1FF" if eff == "dark" else "#0066CC"
+        accent = c["wf_search_accent"]
         self.ico_lbl.setPixmap(lucide_pixmap("search", color=accent, size=14))
-        self.close_btn.setIcon(lucide_icon("x", color=c["text"], size=13))
+        self.close_btn.setIcon(lucide_icon("x", color=c["wf_search_text"], size=13))
+        if self.isVisible():
+            self._run_search(self.edit.text())
 
     def open_bar(self) -> None:
         self.setVisible(True)
@@ -558,9 +576,10 @@ class WorkflowSearchBar(QFrame):
         self._matches = []
         if callable(self._provider):
             self._matches = list(self._provider(query or ""))
+        q_clean = (query or "").strip()
         for m in self._matches[:60]:
             icon_name = m.get("icon", "file")
-            color = m.get("color", "#CCCCCC")
+            color = m.get("color", self._colors["wf_search_text"])
             title = m.get("title", "")
             detail = m.get("detail", "")
             kind_lbl = m.get("kind_label", "")
@@ -570,20 +589,29 @@ class WorkflowSearchBar(QFrame):
             it.setData(Qt.ItemDataRole.UserRole, (m["kind"], m["id"]))
             self.results.addItem(it)
         total = len(self._matches)
-        self.count_lbl.setText(f"{total}" if query.strip() else f"{total} total")
-        row_h = 26
-        list_h = min(220, max(28, min(total, 8) * row_h + 6))
-        self.results.setVisible(total > 0)
-        self.results.setFixedHeight(list_h if total > 0 else 0)
-        if total > 0:
-            self.results.setCurrentRow(0)
+        self.count_lbl.setText(f"{total}" if q_clean else f"{total} total")
+        if total == 0 and q_clean:
+            empty_it = QListWidgetItem(f"No matches for '{q_clean}'")
+            empty_it.setFlags(Qt.ItemFlag.NoItemFlags)
+            empty_it.setForeground(QColor(self._colors["wf_search_muted"]))
+            self.results.addItem(empty_it)
+            self.results.setVisible(True)
+            self.results.setFixedHeight(32)
+            self.results.setCurrentRow(-1)
+        else:
+            row_h = 26
+            list_h = min(220, max(28, min(total, 8) * row_h + 6))
+            self.results.setVisible(total > 0)
+            self.results.setFixedHeight(list_h if total > 0 else 0)
+            if total > 0:
+                self.results.setCurrentRow(0)
         self.adjustSize()
 
     def _activate_current(self) -> None:
         it = self.results.currentItem()
         if it is None and self.results.count() > 0:
             it = self.results.item(0)
-        if it is None:
+        if it is None or it.flags() == Qt.ItemFlag.NoItemFlags:
             return
         data = it.data(Qt.ItemDataRole.UserRole)
         if data:

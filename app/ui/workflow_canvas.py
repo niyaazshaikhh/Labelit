@@ -116,15 +116,16 @@ def _current_palette_colors() -> tuple[str, dict[str, str]]:
     return eff, theme_colors(eff)
 
 
-def _status_accent_hex(status: str, missing: bool) -> str:
+def _status_accent_hex(status: str, missing: bool, colors: dict[str, str] | None = None) -> str:
+    c = colors or theme_colors("dark")
     if missing:
-        return "#F14C4C"
+        return c["wf_status_missing"]
     st = (status or "unlabeled").lower()
     if st == "done":
-        return "#73C991"
+        return c["wf_status_done"]
     if st == "in_progress":
-        return "#CCA700"
-    return "#3C3C3C"
+        return c["wf_status_in_progress"]
+    return c["wf_status_unlabeled"]
 
 
 def _can_accept_mime(mime: QMimeData | None) -> bool:
@@ -333,23 +334,26 @@ class _FileNodeItem(QGraphicsObject):
         selected = self.isSelected()
         is_dark = self._theme_eff == "dark"
 
-        bg = QColor("#252526" if is_dark else "#FFFFFF")
-        tile_bg = QColor("#181818" if is_dark else "#EEF2F6")
+        c = self._colors
+        bg = QColor(c["wf_node_bg"])
+        tile_bg = QColor(c["wf_node_tile_bg"])
         if selected:
-            border_col = QColor(self._colors["primary"])
+            border_col = QColor(c["wf_node_sel_border"])
             border_w = 2.0
         elif self._hovered:
-            border_col = QColor("#4FC1FF" if is_dark else "#0078D4")
+            border_col = QColor(c["wf_node_hover_border"])
             border_w = 1.4
         elif self._missing:
-            border_col = QColor("#E2934A" if self._relocated_path else "#F14C4C")
+            border_col = QColor(c["wf_status_relocated"] if self._relocated_path else c["wf_status_missing"])
             border_w = 1.5
         else:
-            border_col = QColor("#3C3C3C" if is_dark else "#CBD5E1")
+            border_col = QColor(c["wf_node_border"])
             border_w = 1.0
 
+        shadow_col = QColor(c["wf_node_shadow"])
+        shadow_col.setAlpha(68 if is_dark else 26)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 68 if is_dark else 26))
+        painter.setBrush(shadow_col)
         painter.drawRoundedRect(card_rect.translated(0.0, 2.0), 8.0, 8.0)
 
         painter.setBrush(bg)
@@ -357,9 +361,9 @@ class _FileNodeItem(QGraphicsObject):
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
         accent_hex = (
-            "#E2934A"
+            c["wf_status_relocated"]
             if (self._missing and self._relocated_path)
-            else _status_accent_hex(self._status, self._missing)
+            else _status_accent_hex(self._status, self._missing, c)
         )
         if self._missing or self._status in ("done", "in_progress"):
             clip = QPainterPath()
@@ -371,7 +375,7 @@ class _FileNodeItem(QGraphicsObject):
 
         tile_rect = QRectF(12.0, 14.0, 48.0, 48.0)
         painter.setBrush(tile_bg)
-        painter.setPen(QPen(QColor("#2F2F31" if is_dark else "#E2E8F0"), 1.0))
+        painter.setPen(QPen(QColor(c["wf_node_tile_border"]), 1.0))
         painter.drawRoundedRect(tile_rect, 6.0, 6.0)
         if self._pixmap is not None and not self._pixmap.isNull():
             scaled = self._pixmap.scaled(
@@ -388,23 +392,25 @@ class _FileNodeItem(QGraphicsObject):
             f = QFont("Segoe UI", 7)
             f.setBold(True)
             painter.setFont(f)
-            painter.setPen(QColor("#F14C4C" if self._missing else self._colors["muted"]))
+            painter.setPen(QColor(c["wf_status_missing"] if self._missing else c["muted"]))
             painter.drawText(tile_rect, Qt.AlignmentFlag.AlignCenter, "!" if self._missing else self._ext_label)
 
         badge_pm = status_shape_pixmap(self._status, size=13, dpr=2.0)
         badge_bg_rect = QRectF(6.0, 8.0, 18.0, 18.0)
-        painter.setBrush(QColor(24, 24, 24, 225) if is_dark else QColor(255, 255, 255, 235))
+        badge_ring = QColor(c["wf_node_badge_ring"])
+        badge_ring.setAlpha(225 if is_dark else 235)
+        painter.setBrush(badge_ring)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(badge_bg_rect)
         if self._missing:
             is_ren = bool(self._relocated_path)
-            badge_bg = QColor("#E2934A" if is_ren else "#F14C4C")
+            badge_bg = QColor(c["wf_status_relocated"] if is_ren else c["wf_status_missing"])
             painter.setBrush(badge_bg)
             painter.drawEllipse(QRectF(9.0, 11.0, 12.0, 12.0))
             wf = QFont("Segoe UI", 7)
             wf.setBold(True)
             painter.setFont(wf)
-            painter.setPen(QColor("#FFFFFF"))
+            painter.setPen(QColor(c["wf_node_badge_text"]))
             painter.drawText(QRectF(9.0, 11.0, 12.0, 12.0), Qt.AlignmentFlag.AlignCenter, "⇄" if is_ren else "!")
         else:
             painter.drawPixmap(QPointF(8.5, 10.5), badge_pm)
@@ -414,7 +420,7 @@ class _FileNodeItem(QGraphicsObject):
         title_font = QFont("Segoe UI", 9)
         title_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(title_font)
-        painter.setPen(QColor(self._colors["text_strong"] if selected else self._colors["text"]))
+        painter.setPen(QColor(c["text_strong"] if selected else c["text"]))
         elided_title = QFontMetrics(title_font).elidedText(self._title, Qt.TextElideMode.ElideMiddle, int(text_w))
         painter.drawText(QRectF(text_x, 18.0, text_w, 20.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_title)
 
@@ -424,13 +430,13 @@ class _FileNodeItem(QGraphicsObject):
             if self._relocated_path:
                 is_same_dir = Path(self._relocated_path).parent == Path(self._file_path).parent
                 sub_txt = "Renamed · click to relink" if is_same_dir else "Moved · click to relink"
-                painter.setPen(QColor("#E2934A"))
+                painter.setPen(QColor(c["wf_status_relocated"]))
             else:
                 sub_txt = f"{self._ext_label} · Missing file"
-                painter.setPen(QColor("#F14C4C"))
+                painter.setPen(QColor(c["wf_status_missing"]))
         else:
             sub_txt = f"{self._ext_label} · {status_tooltip(self._status)}"
-            painter.setPen(QColor(self._colors["muted"]))
+            painter.setPen(QColor(c["muted"]))
         elided_sub = QFontMetrics(sub_font).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(text_w))
         painter.drawText(QRectF(text_x, 40.0, text_w, 16.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_sub)
 
@@ -439,16 +445,18 @@ class _FileNodeItem(QGraphicsObject):
             pt = self.port_local_pos(port_name)
             hot = (self._hovered_port == port_name) or (self._snap_port == port_name)
             if hot:
+                halo = QColor(c["wf_port_highlight"])
+                halo.setAlpha(78)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 120, 212, 78))
+                painter.setBrush(halo)
                 painter.drawEllipse(pt, 12.0, 12.0)
-                painter.setBrush(QColor("#0078D4"))
-                painter.setPen(QPen(QColor("#4FC1FF" if is_dark else "#FFFFFF"), 2.0))
+                painter.setBrush(QColor(c["wf_port_highlight"]))
+                painter.setPen(QPen(QColor(c["wf_port_snap"]), 2.0))
                 painter.drawEllipse(pt, 7.0, 7.0)
             else:
-                port_bg = QColor("#1F1F1F" if is_dark else "#F8FAFC")
+                port_bg = QColor(c["wf_port_fill"])
                 port_bd = QColor(
-                    self._colors["primary"] if (selected or self._hovered) else ("#8A909B" if is_dark else "#64748B")
+                    c["wf_port_highlight"] if (selected or self._hovered) else c["wf_port_border"]
                 )
                 painter.setBrush(port_bg)
                 painter.setPen(QPen(port_bd, 1.8))
@@ -544,11 +552,10 @@ class _EdgeLabelPopup(QFrame):
         lay.addWidget(self.chips_host)
 
     def apply_theme(self, eff: str, c: dict[str, str]) -> None:
-        bg = "#1E1F22" if eff == "dark" else "#FFFFFF"
         self.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 1px solid {c['primary']}; border-radius: 7px; }}"
+            f"QFrame {{ background-color: {c['wf_popup_bg']}; border: 1px solid {c['primary']}; border-radius: 7px; }}"
         )
-        self.save_btn.setIcon(lucide_icon("check", color="#FFFFFF", size=14))
+        self.save_btn.setIcon(lucide_icon("check", color=c["wf_node_badge_text"], size=14))
         self.cancel_btn.setIcon(lucide_icon("x", color=c["text"], size=14))
 
     def open_for(self, edge_id: str, current_label: str, suggestions: list[str], anchor: QPoint, host_size: QSize) -> None:
@@ -812,21 +819,24 @@ class _WorkflowEdgeItem(QGraphicsObject):
         is_dark = self._theme_eff == "dark"
         selected = self.isSelected()
 
+        c = self._colors
         if selected:
-            glow_pen = QPen(QColor(0, 120, 212, 75), 6.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            glow_col = QColor(c["wf_wire_selected"])
+            glow_col.setAlpha(75)
+            glow_pen = QPen(glow_col, 6.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             painter.setPen(glow_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(self._path)
-            stroke_col = QColor(self._colors["primary"])
+            stroke_col = QColor(c["wf_wire_selected"])
             stroke_w = 2.8
         elif self._hovered:
-            stroke_col = QColor("#4FC1FF" if is_dark else "#0078D4")
+            stroke_col = QColor(c["wf_wire_hover"])
             stroke_w = 2.5
         elif self.is_rework:
-            stroke_col = QColor("#E5B567" if is_dark else "#B45309")
+            stroke_col = QColor(c["wf_wire_rework"])
             stroke_w = 2.1
         else:
-            stroke_col = QColor("#8A909B" if is_dark else "#64748B")
+            stroke_col = QColor(c["wf_wire_default"])
             stroke_w = 2.0
 
         pen_style = Qt.PenStyle.DashLine if self.is_rework else Qt.PenStyle.SolidLine
@@ -857,9 +867,9 @@ class _WorkflowEdgeItem(QGraphicsObject):
             raw_w = self._pill_rect.width() / max(0.01, self._pill_scale)
             raw_h = self._pill_rect.height() / max(0.01, self._pill_scale)
             local_r = QRectF(-raw_w / 2.0, -raw_h / 2.0, raw_w, raw_h)
-            pill_bg = QColor("#181818" if is_dark else "#FFFFFF")
+            pill_bg = QColor(c["wf_edge_pill_bg"])
             pill_bg.setAlpha(242)
-            pill_bd = stroke_col if (selected or self._hovered) else QColor("#4A4D52" if is_dark else "#94A3B8")
+            pill_bd = stroke_col if (selected or self._hovered) else QColor(c["wf_edge_pill_border"])
             painter.setBrush(pill_bg)
             painter.setPen(QPen(pill_bd, 1.2))
             painter.drawRoundedRect(local_r, 9.0, 9.0)
@@ -871,7 +881,7 @@ class _WorkflowEdgeItem(QGraphicsObject):
                 f = QFont("Segoe UI", 8)
                 f.setWeight(QFont.Weight.DemiBold)
                 painter.setFont(f)
-                painter.setPen(QColor("#F1F5F9" if is_dark else "#0F172A"))
+                painter.setPen(QColor(c["wf_edge_pill_fg"]))
                 avail_tx = raw_w - 14.0 - (18.0 if has_note else 0.0)
                 elided = QFontMetrics(f).elidedText(txt, Qt.TextElideMode.ElideRight, int(max(12, avail_tx)))
                 painter.drawText(
@@ -884,14 +894,14 @@ class _WorkflowEdgeItem(QGraphicsObject):
                 cur_x = local_r.center().x() - 6.0
 
             if has_note:
-                pm = lucide_pixmap("file-text", color="#4FC1FF" if is_dark else "#0066CC", size=12, dpr=2.0)
+                pm = lucide_pixmap("file-text", color=c["wf_accent"], size=12, dpr=2.0)
                 if not pm.isNull():
                     painter.drawPixmap(QPointF(cur_x, local_r.center().y() - 6.0), pm)
             painter.restore()
 
         if selected:
-            painter.setBrush(QColor("#0078D4"))
-            painter.setPen(QPen(QColor("#FFFFFF"), 1.8))
+            painter.setBrush(QColor(c["wf_port_highlight"]))
+            painter.setPen(QPen(QColor(c["wf_port_snap"]), 1.8))
             painter.drawEllipse(self.handle_scene_pos("source"), 5.5, 5.5)
             painter.drawEllipse(self.handle_scene_pos("target"), 5.5, 5.5)
 
@@ -1037,7 +1047,7 @@ class _WorkflowGraphicsView(QGraphicsView):
 
     def apply_theme(self) -> None:
         self._eff_theme, self._colors = _current_palette_colors()
-        self.setBackgroundBrush(QColor(self._colors["bg"]))
+        self.setBackgroundBrush(QColor(self._colors["wf_canvas_bg"]))
         self.viewport().update()
 
     def zoom_level(self) -> float:
@@ -1184,8 +1194,25 @@ class _WorkflowGraphicsView(QGraphicsView):
         self._update_drag_mode()
         self.viewport().update()
 
+    def _clear_step_drop_target(self) -> None:
+        if self._step_drop_target is not None:
+            try:
+                self._step_drop_target.set_drop_hover(False)
+            except RuntimeError:
+                pass
+            self._step_drop_target = None
+
+    def _clear_interaction_state(self) -> None:
+        """Reset transient pan/wire/drop interaction state (safe on Alt-Tab, hide, or deleted items)."""
+        self._space_held = False
+        self._mid_panning = False
+        self._drop_active = False
+        self._clear_step_drop_target()
+        self._cancel_wire_drag()
+
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
-        bg_hex = self._colors.get("bg", "#1F1F1F")
+        c = self._colors
+        bg_hex = c.get("wf_canvas_bg", c.get("bg", "#1F1F1F"))
         painter.fillRect(rect, QColor(bg_hex))
 
         step = 24.0
@@ -1193,14 +1220,10 @@ class _WorkflowGraphicsView(QGraphicsView):
         left = math.floor(rect.left() / effective_step) * effective_step
         top = math.floor(rect.top() / effective_step) * effective_step
 
-        if self._eff_theme == "dark":
-            minor_col = QColor("#32353B")
-            major_col = QColor("#434852")
-            origin_col = QColor(0, 120, 212, 70)
-        else:
-            minor_col = QColor("#CBD5E1")
-            major_col = QColor("#94A3B8")
-            origin_col = QColor(0, 120, 212, 60)
+        minor_col = QColor(c["wf_grid_minor"])
+        major_col = QColor(c["wf_grid_major"])
+        origin_col = QColor(c["wf_origin_axis"])
+        origin_col.setAlpha(70 if self._eff_theme == "dark" else 60)
 
         painter.save()
         origin_pen = QPen(origin_col, 1.0 / max(0.3, self._zoom))
@@ -1241,7 +1264,7 @@ class _WorkflowGraphicsView(QGraphicsView):
             )
             p1, p2 = (fixed_pos, end_pos) if self._wire_fixed_port == "out" else (end_pos, fixed_pos)
             path, arrow = _bezier_edge_geometry(p1, p2)
-            col = QColor("#4FC1FF" if self._eff_theme == "dark" else "#0078D4")
+            col = QColor(self._colors["wf_wire_preview"])
             pen = QPen(col, 2.4, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1255,9 +1278,11 @@ class _WorkflowGraphicsView(QGraphicsView):
             painter.save()
             painter.resetTransform()
             vr = self.viewport().rect().adjusted(4, 4, -4, -4)
-            pen = QPen(QColor("#0078D4"), 2.5, Qt.PenStyle.DashLine)
+            pen = QPen(QColor(self._colors["wf_drop_border"]), 2.5, Qt.PenStyle.DashLine)
+            fill = QColor(self._colors["wf_drop_fill"])
+            fill.setAlpha(24)
             painter.setPen(pen)
-            painter.setBrush(QColor(0, 120, 212, 24))
+            painter.setBrush(fill)
             painter.drawRoundedRect(vr, 8, 8)
             painter.restore()
 
@@ -1273,7 +1298,10 @@ class _WorkflowGraphicsView(QGraphicsView):
         if _can_accept_mime(event.mimeData()):
             hit = self._step_item_at_scene(self.mapToScene(event.position().toPoint()))
             if self._step_drop_target is not None and self._step_drop_target is not hit:
-                self._step_drop_target.set_drop_hover(False)
+                try:
+                    self._step_drop_target.set_drop_hover(False)
+                except RuntimeError:
+                    pass
             self._step_drop_target = hit
             if hit is not None:
                 hit.set_drop_hover(True)
@@ -1282,18 +1310,14 @@ class _WorkflowGraphicsView(QGraphicsView):
         super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
-        if self._step_drop_target is not None:
-            self._step_drop_target.set_drop_hover(False)
-            self._step_drop_target = None
+        self._clear_step_drop_target()
         if self._drop_active:
             self._drop_active = False
             self.viewport().update()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
-        if self._step_drop_target is not None:
-            self._step_drop_target.set_drop_hover(False)
-            self._step_drop_target = None
+        self._clear_step_drop_target()
         self._drop_active = False
         self.viewport().update()
         paths = extract_drop_paths(event.mimeData())
@@ -1457,6 +1481,14 @@ class _WorkflowGraphicsView(QGraphicsView):
             return
         super().keyReleaseEvent(event)
 
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._clear_interaction_state()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._clear_interaction_state()
+        super().hideEvent(event)
+
 
 class WorkflowCanvasPane(QWidget):
     """Embedded n8n-inspired Workflow Canvas panel (Phases 1–3: shell, file nodes, connections)."""
@@ -1522,6 +1554,8 @@ class WorkflowCanvasPane(QWidget):
         self._loading_group_panel = False
         self._pending_edge_meta: dict[str, tuple[str, str, str, str]] = {}  # id -> (old_l, old_n, new_l, new_n)
         self._pending_node_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        self._save_state: str = "saved"
+        self._save_error_msg: str = ""
 
         if self.thumbnails is not None:
             self.thumbnails.thumbnail_ready.connect(self._on_thumbnail_ready)
@@ -1682,6 +1716,16 @@ class WorkflowCanvasPane(QWidget):
 
         self.progress_pill = WorkflowProgressPill()
         tb.addWidget(self.progress_pill)
+
+        self.wf_save_pill = QPushButton("✓ Saved")
+        self.wf_save_pill.setObjectName("wfSavePill")
+        self.wf_save_pill.setFlat(True)
+        self.wf_save_pill.setFixedHeight(24)
+        self.wf_save_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.wf_save_pill.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.wf_save_pill.setToolTip("All workflow changes saved (click to flush save)")
+        self.wf_save_pill.clicked.connect(self.flush_save)
+        tb.addWidget(self.wf_save_pill)
 
         self.mapping_pill = QLabel("Mapping only")
         self.mapping_pill.setToolTip(
@@ -2203,7 +2247,7 @@ class WorkflowCanvasPane(QWidget):
         self.files_source_list.setStyleSheet(list_qss)
         self.sources_empty_lbl.setStyleSheet(f"color: {muted}; font-size: 8pt; padding: 8px;")
 
-        accent = "#4FC1FF" if eff == "dark" else "#0066CC"
+        accent = c["wf_accent"]
         self.drawer_toggle_btn.setIcon(lucide_icon("panel-left", color=text, size=15))
         self.wf_icon_lbl.setPixmap(lucide_pixmap("workflow", color=accent, size=18))
         self.wf_menu_btn.setIcon(lucide_icon("ellipsis", color=text, size=15))
@@ -2216,23 +2260,22 @@ class WorkflowCanvasPane(QWidget):
         self.search_btn.setIcon(lucide_icon("search", color=text, size=14))
         self.export_btn.setIcon(lucide_icon("folder-output", color=text, size=14))
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
-        self.done_btn.setIcon(lucide_icon("arrow-left", color="#FFFFFF", size=14))
+        self.done_btn.setIcon(lucide_icon("arrow-left", color=c["wf_node_badge_text"], size=14))
 
         self.progress_pill.apply_theme(eff, c)
+        self._apply_save_pill_style(c)
         self.mapping_pill.setStyleSheet(pill_stylesheet(muted, font_pt=7.5))
 
-        card_bg = "rgba(24, 24, 24, 215)" if eff == "dark" else "rgba(255, 255, 255, 230)"
         self.empty_card.setStyleSheet(
-            f"QFrame {{ background-color: {card_bg}; border: 1px dashed {c['chip_border']}; border-radius: 10px; }}"
+            f"QFrame {{ background-color: {c['wf_overlay_bg']}; border: 1px dashed {c['chip_border']}; border-radius: 10px; }}"
             f"QLabel {{ background: transparent; border: none; }}"
         )
         self.empty_icon.setPixmap(lucide_pixmap("workflow", color=accent, size=34))
         self.empty_title.setStyleSheet(f"color: {text}; font-size: 11pt; font-weight: 600;")
         self.empty_sub.setStyleSheet(f"color: {muted}; font-size: 8.5pt;")
 
-        pill_bg = "#181818" if eff == "dark" else "#FFFFFF"
         self.zoom_pill.setStyleSheet(
-            f"QFrame {{ background-color: {pill_bg}; border: 1px solid {border}; border-radius: 6px; }}"
+            f"QFrame {{ background-color: {c['wf_popup_bg']}; border: 1px solid {border}; border-radius: 6px; }}"
         )
         self.zoom_out_btn.setIcon(lucide_icon("minus", color=text, size=14))
         self.zoom_in_btn.setIcon(lucide_icon("plus", color=text, size=14))
@@ -2255,10 +2298,14 @@ class WorkflowCanvasPane(QWidget):
         self.gp_ico.setPixmap(lucide_pixmap("layers", color=accent, size=14))
         self.gp_close_btn.setIcon(lucide_icon("x", color=text, size=13))
         self.gp_progress_pill.apply_theme(eff, c)
-        self.ep_note_edit.set_link_color(accent)
-        self.np_note_edit.set_link_color(accent)
+        self.ep_note_edit.apply_theme(eff, c)
+        self.np_note_edit.apply_theme(eff, c)
         if self.file_inspector is not None:
             self.file_inspector.note_edit.set_link_color(accent)
+        if self._editing_file_node_id:
+            f_it = self._nodes_by_id.get(self._editing_file_node_id)
+            if isinstance(f_it, _FileNodeItem):
+                self._refresh_relink_banner(f_it)
         self.label_popup.apply_theme(eff, c)
         for item in self._nodes_by_id.values():
             item.apply_theme(eff, c)
@@ -2268,6 +2315,48 @@ class WorkflowCanvasPane(QWidget):
             edge.apply_theme(eff, c)
         self._layout_edge_labels()
         self._reposition_overlays()
+
+    def save_state(self) -> str:
+        return self._save_state
+
+    def set_save_state(self, state: str, message: str = "") -> None:
+        st = state if state in ("saving", "saved", "error") else "saved"
+        self._save_state = st
+        self._save_error_msg = str(message or "").strip()
+        _eff, c = _current_palette_colors()
+        self._apply_save_pill_style(c)
+
+    def _apply_save_pill_style(self, c: dict[str, str]) -> None:
+        if not hasattr(self, "wf_save_pill"):
+            return
+        st = self._save_state
+        if st == "saving":
+            self.wf_save_pill.setText("Saving…")
+            self.wf_save_pill.setToolTip(self._save_error_msg or "Saving workflow changes…")
+            self.wf_save_pill.setStyleSheet(
+                f"QPushButton#wfSavePill {{ background: transparent; border: 1px solid transparent; "
+                f"border-radius: 12px; padding: 0 8px; font-size: 7.5pt; font-weight: 600; color: {c['wf_save_saving']}; }}"
+                f"QPushButton#wfSavePill:hover {{ background: {c['hover_bg']}; }}"
+            )
+        elif st == "error":
+            self.wf_save_pill.setText("Save failed — Retry")
+            tip = "Workflow save failed. Click to retry."
+            if self._save_error_msg:
+                tip = f"{self._save_error_msg}\nClick to retry save."
+            self.wf_save_pill.setToolTip(tip)
+            self.wf_save_pill.setStyleSheet(
+                f"QPushButton#wfSavePill {{ background: {c['wf_save_error_bg']}; border: 1px solid {c['wf_save_error_border']}; "
+                f"border-radius: 12px; padding: 0 8px; font-size: 7.5pt; font-weight: 600; color: {c['wf_save_error_fg']}; }}"
+                f"QPushButton#wfSavePill:hover {{ border-color: {c['wf_save_error_fg']}; }}"
+            )
+        else:
+            self.wf_save_pill.setText("✓ Saved")
+            self.wf_save_pill.setToolTip(self._save_error_msg or "All workflow changes saved (click to flush save)")
+            self.wf_save_pill.setStyleSheet(
+                f"QPushButton#wfSavePill {{ background: transparent; border: 1px solid transparent; "
+                f"border-radius: 12px; padding: 0 8px; font-size: 7.5pt; font-weight: 600; color: {c['wf_save_ok']}; }}"
+                f"QPushButton#wfSavePill:hover {{ background: {c['hover_bg']}; }}"
+            )
 
     def _toggle_sources_drawer(self) -> None:
         self._sources_open = self.drawer_toggle_btn.isChecked()
@@ -3028,6 +3117,7 @@ class WorkflowCanvasPane(QWidget):
         if not item.is_missing():
             self.relink_banner.setVisible(False)
             return
+        _eff, c = _current_palette_colors()
         reloc = item.relocated_path()
         if reloc:
             old_p = item.file_path()
@@ -3035,7 +3125,9 @@ class WorkflowCanvasPane(QWidget):
             kind_lbl = "Renamed" if is_same_dir else "Moved"
             short_loc = f"{Path(reloc).parent.name}\\{Path(reloc).name}"
             self.relink_banner.setStyleSheet(
-                "QFrame#relinkBanner { background: rgba(226, 147, 74, 34); border: 1px solid #E2934A; border-radius: 6px; }"
+                f"QFrame#relinkBanner {{ background: {c['wf_banner_found_bg']}; "
+                f"border: 1px solid {c['wf_banner_found_border']}; border-radius: 6px; }}"
+                f"QFrame#relinkBanner QLabel {{ color: {c['wf_banner_found_fg']}; background: transparent; border: none; }}"
             )
             self.relink_msg_lbl.setText(
                 f"⇄ {kind_lbl} match found (SHA-256):\n{short_loc}"
@@ -3044,7 +3136,9 @@ class WorkflowCanvasPane(QWidget):
             self.relink_confirm_btn.setVisible(True)
         else:
             self.relink_banner.setStyleSheet(
-                "QFrame#relinkBanner { background: rgba(241, 76, 76, 30); border: 1px solid #F14C4C; border-radius: 6px; }"
+                f"QFrame#relinkBanner {{ background: {c['wf_banner_missing_bg']}; "
+                f"border: 1px solid {c['wf_banner_missing_border']}; border-radius: 6px; }}"
+                f"QFrame#relinkBanner QLabel {{ color: {c['wf_banner_missing_fg']}; background: transparent; border: none; }}"
             )
             self.relink_msg_lbl.setText(
                 f"! Missing file on disk:\n{item.title()}\nLocate it to relink without losing labels."
@@ -3121,9 +3215,10 @@ class WorkflowCanvasPane(QWidget):
         self._editing_group_id = grp.group_id
         self._loading_group_panel = True
         try:
+            _eff, c = _current_palette_colors()
             self.gp_title_edit.setText(grp.title())
             self.gp_color_btn.setStyleSheet(
-                f"QPushButton {{ background-color: {grp.color()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+                f"QPushButton {{ background-color: {grp.color()}; border: 1px solid {c['wf_swatch_border']}; border-radius: 4px; }}"
             )
             self.gp_members_list.clear()
             total = done = in_prog = issues = 0
@@ -3141,7 +3236,7 @@ class WorkflowCanvasPane(QWidget):
                     elif st == "in_progress":
                         in_prog += 1
                     ic = "file"
-                    col = "#E2934A" if (m.is_missing() and m.relocated_path()) else ("#F14C4C" if m.is_missing() else "#4FC1FF")
+                    col = c["wf_status_relocated"] if (m.is_missing() and m.relocated_path()) else (c["wf_status_missing"] if m.is_missing() else c["wf_accent"])
                 elif isinstance(m, StepNodeItem):
                     total += 1
                     st = m.status()
@@ -3153,7 +3248,7 @@ class WorkflowCanvasPane(QWidget):
                     col = m.color()
                 else:
                     ic = "file-text"
-                    col = "#CCA700"
+                    col = c["wf_sticky_border"]
                     st = "unlabeled"
                 li = QListWidgetItem(lucide_icon(ic, color=col, size=13), f"{m.title()}  ·  {status_tooltip(st)}")
                 li.setData(Qt.ItemDataRole.UserRole, mid)
@@ -3188,8 +3283,9 @@ class WorkflowCanvasPane(QWidget):
             return
         old_c = g.color()
         g.set_group_meta(color=col.name())
+        _eff, c = _current_palette_colors()
         self.gp_color_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {col.name()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+            f"QPushButton {{ background-color: {col.name()}; border: 1px solid {c['wf_swatch_border']}; border-radius: 4px; }}"
         )
         self.store.update_workflow_group(g.group_id, color=col.name())
         self._push_undo({"kind": "group_meta", "group_id": g.group_id, "old": (g.title(), old_c), "new": (g.title(), col.name())})
@@ -3279,8 +3375,9 @@ class WorkflowCanvasPane(QWidget):
             self.np_ico.setPixmap(lucide_pixmap(ic_name, color=item.color(), size=14))
             self.np_title_edit.setText(item.title())
             self.np_note_edit.load_note(item.note())
+            _eff, c = _current_palette_colors()
             self.np_color_btn.setStyleSheet(
-                f"QPushButton {{ background-color: {item.color()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+                f"QPushButton {{ background-color: {item.color()}; border: 1px solid {c['wf_swatch_border']}; border-radius: 4px; }}"
             )
             self.np_kind_combo.setVisible(not is_sticky)
             self.np_status_row.setVisible(not is_sticky)
@@ -3362,8 +3459,9 @@ class WorkflowCanvasPane(QWidget):
         _lbl, ic_name, def_col, _bd = STEP_SPECS.get(new_sk, STEP_SPECS["custom"])
         item.set_meta(step_kind=new_sk, color=def_col)
         self.np_ico.setPixmap(lucide_pixmap(ic_name, color=def_col, size=14))
+        _eff, c = _current_palette_colors()
         self.np_color_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {def_col}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+            f"QPushButton {{ background-color: {def_col}; border: 1px solid {c['wf_swatch_border']}; border-radius: 4px; }}"
         )
         new = self._snapshot_node_meta(item)
         self.store.update_workflow_node_meta(item.node_id, step_kind=new_sk, color=def_col)
@@ -3381,8 +3479,9 @@ class WorkflowCanvasPane(QWidget):
         hex_col = chosen.name()
         old = self._snapshot_node_meta(item)
         item.set_meta(color=hex_col)
+        _eff, c = _current_palette_colors()
         self.np_color_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {hex_col}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+            f"QPushButton {{ background-color: {hex_col}; border: 1px solid {c['wf_swatch_border']}; border-radius: 4px; }}"
         )
         new = self._snapshot_node_meta(item)
         self.store.update_workflow_node_meta(item.node_id, color=hex_col)
@@ -3502,12 +3601,13 @@ class WorkflowCanvasPane(QWidget):
                             break
 
         # Quick Approval branch shortcuts when dragging a wire out of an Approval node!
+        _eff, c = _current_palette_colors()
         if connect_from is not None:
             src_item = self._nodes_by_id.get(connect_from[0])
             if isinstance(src_item, StepNodeItem) and src_item.step_kind == "approval" and connect_from[1] == "out":
-                a_ok = menu.addAction(lucide_icon("circle-check", size=14, color="#73C991"), "Approved → Sheet")
+                a_ok = menu.addAction(lucide_icon("circle-check", size=14, color=c["wf_status_done"]), "Approved → Sheet")
                 a_ok.triggered.connect(lambda: _spawn("sheet", "approved"))
-                a_chg = menu.addAction(lucide_icon("rotate-ccw", size=14, color="#E5B567"), "Changes needed → Design")
+                a_chg = menu.addAction(lucide_icon("rotate-ccw", size=14, color=c["wf_wire_rework"]), "Changes needed → Design")
                 a_chg.triggered.connect(lambda: _spawn("design", "changes needed"))
                 menu.addSeparator()
 
@@ -3519,7 +3619,7 @@ class WorkflowCanvasPane(QWidget):
 
         if connect_from is None:
             menu.addSeparator()
-            a_st = menu.addAction(lucide_icon("file-text", size=14, color="#CCA700"), "Sticky Note")
+            a_st = menu.addAction(lucide_icon("file-text", size=14, color=c["wf_sticky_border"]), "Sticky Note")
             a_st.triggered.connect(lambda: self.add_sticky_note(scene_pos=scene_pos))
 
     def _show_top_add_menu(self) -> None:
@@ -3559,7 +3659,7 @@ class WorkflowCanvasPane(QWidget):
         self.minimap.setVisible(self._minimap_visible)
         self.minimap_toggle_btn.setChecked(self._minimap_visible)
         eff, c = _current_palette_colors()
-        accent = "#4FC1FF" if eff == "dark" else "#0066CC"
+        accent = c["wf_accent"]
         self.minimap_toggle_btn.setIcon(
             lucide_icon(
                 "minimize-2" if self._minimap_visible else "maximize-2",
@@ -3593,13 +3693,13 @@ class WorkflowCanvasPane(QWidget):
             if isinstance(it, StepNodeItem):
                 col = QColor(it.color())
             elif isinstance(it, StickyNodeItem):
-                col = QColor("#CCA700")
+                col = QColor(c["wf_sticky_border"])
             else:
-                col = QColor(_status_accent_hex(it.status(), it.is_missing()))
-                if col.name().lower() == "#3c3c3c":
-                    col = QColor("#6B7280" if eff == "dark" else "#64748B")
+                col = QColor(_status_accent_hex(it.status(), it.is_missing(), c))
+                if col.name().lower() == c["wf_status_unlabeled"].lower():
+                    col = QColor(c["wf_minimap_node_unlabeled"])
             if it.isSelected():
-                col = QColor("#4FC1FF" if eff == "dark" else "#0078D4")
+                col = QColor(c["wf_accent"])
             node_rects.append((r, col))
 
         group_rects: list[tuple[QRectF, QColor]] = []
@@ -3625,6 +3725,7 @@ class WorkflowCanvasPane(QWidget):
             node_rects=node_rects,
             group_rects=group_rects,
             edges=edges,
+            colors=c,
         )
 
     def _jump_to_scene_point(self, scene_pt: QPointF) -> None:
@@ -3662,7 +3763,7 @@ class WorkflowCanvasPane(QWidget):
                             "id": nid,
                             "kind_label": "File",
                             "icon": "file",
-                            "color": "#4FC1FF" if _eff == "dark" else "#0078D4",
+                            "color": c["wf_accent"],
                             "title": it.title(),
                             "detail": "Missing" if it.is_missing() else status_tooltip(it.status()),
                         }
@@ -3693,7 +3794,7 @@ class WorkflowCanvasPane(QWidget):
                             "id": nid,
                             "kind_label": "Note",
                             "icon": "file-text",
-                            "color": "#CCA700",
+                            "color": c["wf_sticky_border"],
                             "title": it.title() or "Sticky Note",
                             "detail": snippet or "(empty note)",
                         }
@@ -3711,7 +3812,7 @@ class WorkflowCanvasPane(QWidget):
                         "id": eid,
                         "kind_label": "Connection",
                         "icon": "arrow-right",
-                        "color": "#E5B567" if e.is_rework else c["muted"],
+                        "color": c["wf_wire_rework"] if e.is_rework else c["muted"],
                         "title": f"{src_t} → {tgt_t}",
                         "detail": snippet if snippet != f"{src_t} → {tgt_t}" else "",
                     }
@@ -5371,8 +5472,8 @@ class WorkflowCanvasPane(QWidget):
         name, out_dir, include_res = dlg.values()
         if callable(self._on_export_dir_used):
             self._on_export_dir_used(str(out_dir))
-        eff, _c = _current_palette_colors()
-        bg = QColor("#1F1F1F" if eff == "dark" else "#FFFFFF")
+        _eff, c = _current_palette_colors()
+        bg = QColor(c["wf_canvas_bg"])
         prev_sel = list(self.scene.selectedItems())
         self.scene.clearSelection()
         try:
