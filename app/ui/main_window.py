@@ -2824,6 +2824,7 @@ class MainWindow(QMainWindow):
             return
         if self.explorer.clear_cut_state():
             return
+        self.workspace.clear_drag_visuals()
         self.workspace.clear_selection()
         self.explorer.clear_selection()
 
@@ -3837,6 +3838,8 @@ class MainWindow(QMainWindow):
         self.config.show_hidden_items = self.explorer.show_hidden_items()
         self.config.preview_height = self.inspector.get_preview_height()
         self.config.save(self.data_paths["root"])
+        if hasattr(self, "workspace"):
+            self.workspace.shutdown()
         if hasattr(self, "corel_preview"):
             self.corel_preview.cancel_active()
         # Stop background timers & wait briefly for owned thread pools before closing DB

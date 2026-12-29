@@ -2595,6 +2595,83 @@ class DataStore:
             "already_present": False,
         }
 
+    def reorder_workspace_items(self, workspace_id: str, ordered_row_ids: list[str]) -> None:
+        """Persist explicit card order in `workspace_items.sort_order` for one workspace."""
+        ws_id = str(workspace_id)
+        seen: set[str] = set()
+        idx = 0
+        for rid in ordered_row_ids:
+            s = str(rid)
+            if not s or s in seen:
+                continue
+            seen.add(s)
+            self.conn.execute(
+                "UPDATE workspace_items SET sort_order = ? WHERE id = ? AND workspace_id = ?",
+                (idx, s, ws_id),
+            )
+            idx += 1
+        rem = self.conn.execute(
+            "SELECT id FROM workspace_items WHERE workspace_id = ? ORDER BY sort_order, added_at",
+            (ws_id,),
+        ).fetchall()
+        for r in rem:
+            rid = str(r["id"])
+            if rid not in seen:
+                self.conn.execute(
+                    "UPDATE workspace_items SET sort_order = ? WHERE id = ? AND workspace_id = ?",
+                    (idx, rid, ws_id),
+                )
+                idx += 1
+        self._touch_workspace(ws_id)
+        self.conn.commit()
+
+    def add_workspace_item_ref(
+        self,
+        item_type: str,
+        item_id: str,
+        *,
+        workspace_id: str,
+    ) -> dict[str, Any]:
+        """Add an existing file or screenshot reference into `workspace_id` without touching disk."""
+        target_ws = str(workspace_id)
+        itype = str(item_type)
+        iid = str(item_id)
+        existing = self.conn.execute(
+            "SELECT id FROM workspace_items WHERE workspace_id = ? AND item_type = ? AND item_id = ?",
+            (target_ws, itype, iid),
+        ).fetchone()
+        if existing:
+            return {
+                "workspace_id": str(existing["id"]),
+                "ws_id": target_ws,
+                "item_type": itype,
+                "item_id": iid,
+                "already_present": True,
+            }
+        max_ord = int(
+            self.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM workspace_items WHERE workspace_id = ?",
+                (target_ws,),
+            ).fetchone()[0]
+        )
+        wid = str(uuid.uuid4())
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO workspace_items(id, workspace_id, item_type, item_id, sort_order, added_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (wid, target_ws, itype, iid, max_ord + 1, now),
+        )
+        self._sync_item_status_from_membership(itype, iid)
+        self._touch_workspace(target_ws)
+        self.conn.commit()
+        return {
+            "workspace_id": wid,
+            "ws_id": target_ws,
+            "item_type": itype,
+            "item_id": iid,
+            "already_present": False,
+        }
+
     def add_workspace_screenshot(
         self,
         media_dir: Path,

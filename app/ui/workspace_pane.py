@@ -15,13 +15,14 @@ Layout:
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 from typing import Literal
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -63,6 +64,7 @@ from app.ui.widgets import FlowLayout
 
 LABELIT_PATHS_MIME = "application/x-labelit-paths"
 _WS_REORDER_MIME = "application/x-labelit-ws-reorder"
+_WS_CARD_REORDER_MIME = "application/x-labelit-ws-card-reorder"
 _MAX_WS_NAME_LEN = 64
 
 
@@ -155,6 +157,55 @@ def _can_accept_mime(mime) -> bool:
     return bool(mime is not None and (mime.hasFormat(LABELIT_PATHS_MIME) or mime.hasUrls()))
 
 
+def encode_card_reorder_mime(source_ws_id: str, row_ids: list[str]) -> bytes:
+    payload = {"source_ws_id": str(source_ws_id), "row_ids": [str(r) for r in row_ids if r]}
+    return json.dumps(payload).encode("utf-8")
+
+
+def decode_card_reorder_mime(mime) -> tuple[str, list[str]] | None:
+    if mime is None or not mime.hasFormat(_WS_CARD_REORDER_MIME):
+        return None
+    try:
+        raw = bytes(mime.data(_WS_CARD_REORDER_MIME)).decode("utf-8", errors="ignore")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        src = str(data.get("source_ws_id") or "")
+        rids = [str(r) for r in (data.get("row_ids") or []) if r]
+        if not src or not rids:
+            return None
+        return src, rids
+    except Exception:
+        return None
+
+
+def _card_drag_badge_label(title: str, count: int) -> str:
+    if count > 1:
+        return f"{count} items"
+    name = str(title or "Item").strip() or "Item"
+    return name if len(name) <= 22 else name[:19] + "…"
+
+
+def _make_ws_drag_badge_pixmap(label: str) -> QPixmap:
+    """Create a crisp translucent count/name pill matching Center Browser drags."""
+    f = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+    fm = QFontMetrics(f)
+    w = min(220, max(68, fm.horizontalAdvance(label) + 22))
+    h = 26
+    pm = QPixmap(w, h)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor(4, 57, 94, 232))
+    p.setPen(QPen(QColor("#0078D4"), 1.2))
+    p.drawRoundedRect(1, 1, w - 2, h - 2, 6, 6)
+    p.setFont(f)
+    p.setPen(QColor("#FFFFFF"))
+    p.drawText(QRect(8, 0, w - 16, h), int(Qt.AlignmentFlag.AlignCenter), label)
+    p.end()
+    return pm
+
+
 class _WsInlineRenameEdit(QLineEdit):
     """Inline workspace rename editor strictly isolated from rail shortcuts."""
 
@@ -204,10 +255,11 @@ class _WsInlineRenameEdit(QLineEdit):
 
 
 class _WsReorderListWidget(QListWidget):
-    """Workspace rail list supporting vertical drag-to-reorder AND file drops onto rows."""
+    """Workspace rail list supporting rail reorder, card transfer, AND file drops onto rows."""
 
     reordered = Signal(list)  # ordered ws_ids
     files_dropped = Signal(str, list)  # (target_ws_id, list[Path])
+    cards_dropped = Signal(str, str, list, bool)  # (target_ws_id, source_ws_id, row_ids, is_copy)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -215,10 +267,20 @@ class _WsReorderListWidget(QListWidget):
         self._drag_start_pos: QPoint | None = None
         self._drag_ws_id: str = ""
         self._insert_row: int = -1
+        self._drop_target_row: int = -1
+        self._drop_action_text: str = ""
+        self._drop_is_copy: bool = False
         self._accent_hex: str = "#0078D4"
 
     def set_accent_color(self, color_hex: str) -> None:
         self._accent_hex = color_hex or "#0078D4"
+
+    def clear_drag_visuals(self) -> None:
+        self._insert_row = -1
+        self._drop_target_row = -1
+        self._drop_action_text = ""
+        self._drop_is_copy = False
+        self.viewport().update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -257,28 +319,75 @@ class _WsReorderListWidget(QListWidget):
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         mime = event.mimeData()
-        if mime is not None and (mime.hasFormat(_WS_REORDER_MIME) or _can_accept_mime(mime)):
+        if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
             event.acceptProposedAction()
             return
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            self._update_card_drop_hover(event)
+            return
+        if _can_accept_mime(mime):
+            self._update_file_drop_hover(event)
+            return
         super().dragEnterEvent(event)
+
+    def _update_card_drop_hover(self, event) -> None:
+        decoded = decode_card_reorder_mime(event.mimeData())
+        self._insert_row = -1
+        it = self.itemAt(event.position().toPoint())
+        if decoded is None or it is None:
+            self._drop_target_row = -1
+            self._drop_action_text = ""
+            self.viewport().update()
+            event.ignore()
+            return
+        src_ws_id, _rids = decoded
+        target_id = str(it.data(Qt.ItemDataRole.UserRole) or "")
+        if not target_id or target_id == src_ws_id:
+            self._drop_target_row = -1
+            self._drop_action_text = ""
+            self.viewport().update()
+            event.ignore()
+            return
+        is_copy = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        self._drop_target_row = self.row(it)
+        self._drop_is_copy = is_copy
+        self._drop_action_text = "Copy reference" if is_copy else "Move reference"
+        event.setDropAction(Qt.DropAction.CopyAction if is_copy else Qt.DropAction.MoveAction)
+        self.viewport().update()
+        event.accept()
+
+    def _update_file_drop_hover(self, event) -> None:
+        self._insert_row = -1
+        it = self.itemAt(event.position().toPoint())
+        if it is not None:
+            self._drop_target_row = self.row(it)
+            self._drop_is_copy = True
+            self._drop_action_text = "+ Add"
+        else:
+            self._drop_target_row = -1
+            self._drop_action_text = ""
+        self.viewport().update()
+        event.acceptProposedAction()
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
         mime = event.mimeData()
         if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
+            self._drop_target_row = -1
+            self._drop_action_text = ""
             self._insert_row = self._compute_insert_row(event.position().toPoint())
             self.viewport().update()
             event.acceptProposedAction()
             return
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            self._update_card_drop_hover(event)
+            return
         if _can_accept_mime(mime):
-            self._insert_row = -1
-            self.viewport().update()
-            event.acceptProposedAction()
+            self._update_file_drop_hover(event)
             return
         super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
-        self._insert_row = -1
-        self.viewport().update()
+        self.clear_drag_visuals()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
@@ -287,8 +396,7 @@ class _WsReorderListWidget(QListWidget):
         if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
             src_id = bytes(mime.data(_WS_REORDER_MIME)).decode("utf-8", errors="ignore").strip()
             insert_at = self._compute_insert_row(pos)
-            self._insert_row = -1
-            self.viewport().update()
+            self.clear_drag_visuals()
             ids = [str(self.item(r).data(Qt.ItemDataRole.UserRole) or "") for r in range(self.count())]
             if src_id in ids:
                 old_idx = ids.index(src_id)
@@ -300,15 +408,32 @@ class _WsReorderListWidget(QListWidget):
                 self.reordered.emit(ids)
             event.acceptProposedAction()
             return
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            decoded = decode_card_reorder_mime(mime)
+            is_copy = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            it = self.itemAt(pos)
+            self.clear_drag_visuals()
+            if decoded is not None and it is not None:
+                src_ws_id, row_ids = decoded
+                target_id = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                if target_id and target_id != src_ws_id:
+                    self.cards_dropped.emit(target_id, src_ws_id, row_ids, is_copy)
+                    event.setDropAction(Qt.DropAction.CopyAction if is_copy else Qt.DropAction.MoveAction)
+                    event.accept()
+                    return
+            event.ignore()
+            return
         if _can_accept_mime(mime):
             paths = extract_drop_paths(mime)
             it = self.itemAt(pos)
+            self.clear_drag_visuals()
             if paths and it is not None:
                 target_id = str(it.data(Qt.ItemDataRole.UserRole) or "")
                 if target_id:
                     self.files_dropped.emit(target_id, paths)
                     event.acceptProposedAction()
                     return
+        self.clear_drag_visuals()
         super().dropEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -324,6 +449,29 @@ class _WsReorderListWidget(QListWidget):
             p.setPen(QPen(QColor(self._accent_hex), 2))
             p.drawLine(4, y, max(8, self.viewport().width() - 4), y)
             p.end()
+        elif 0 <= self._drop_target_row < self.count():
+            vr = self.visualRect(self.model().index(self._drop_target_row, 0)).adjusted(2, 1, -2, -1)
+            accent = QColor("#3794FF" if self._drop_is_copy else self._accent_hex)
+            fill = QColor(accent)
+            fill.setAlpha(38)
+            p = QPainter(self.viewport())
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(vr, fill)
+            p.setPen(QPen(accent, 2))
+            p.drawRoundedRect(vr, 4, 4)
+            if self._drop_action_text:
+                f = QFont("Segoe UI", 7, QFont.Weight.DemiBold)
+                fm = QFontMetrics(f)
+                pw = min(vr.width() - 8, fm.horizontalAdvance(self._drop_action_text) + 12)
+                ph = max(14, min(18, vr.height() - 6))
+                pr = QRect(vr.right() - pw - 4, vr.center().y() - ph // 2, pw, ph)
+                p.setBrush(QColor(4, 57, 94, 238))
+                p.setPen(QPen(accent, 1))
+                p.drawRoundedRect(pr, 4, 4)
+                p.setFont(f)
+                p.setPen(QColor("#FFFFFF"))
+                p.drawText(pr, int(Qt.AlignmentFlag.AlignCenter), self._drop_action_text)
+            p.end()
 
 
 class _WsInitialsTile(QFrame):
@@ -332,6 +480,7 @@ class _WsInitialsTile(QFrame):
     clicked = Signal(str)  # ws_id
     context_requested = Signal(str, QPoint)  # (ws_id, global_pos)
     files_dropped = Signal(str, list)  # (ws_id, list[Path])
+    cards_dropped = Signal(str, str, list, bool)  # (target_ws_id, source_ws_id, row_ids, is_copy)
 
     def __init__(
         self,
@@ -347,6 +496,8 @@ class _WsInitialsTile(QFrame):
         self.ws_id = ws_id
         self._active = active
         self._is_temp = is_temp
+        self._base_tooltip = tooltip
+        self._drop_cue = ""
         self._base_obj = (
             "wsInitTileActive" if active else ("wsInitTileTemp" if is_temp else "wsInitTile")
         )
@@ -367,10 +518,19 @@ class _WsInitialsTile(QFrame):
         )
         lay.addWidget(lbl)
 
-    def _set_drop_highlight(self, on: bool) -> None:
+    def drop_cue(self) -> str:
+        return self._drop_cue
+
+    def _set_drop_highlight(self, on: bool, cue: str = "") -> None:
+        self._drop_cue = cue if on else ""
         self.setObjectName("wsInitTileDrop" if on else self._base_obj)
+        self.setToolTip(f"{self._base_tooltip}\n{cue}" if (on and cue) else self._base_tooltip)
         self.style().unpolish(self)
         self.style().polish(self)
+        self.update()
+
+    def clear_drag_visuals(self) -> None:
+        self._set_drop_highlight(False)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -381,31 +541,86 @@ class _WsInitialsTile(QFrame):
         self.context_requested.emit(self.ws_id, event.globalPos())
         event.accept()
 
+    def _handle_card_drag_hover(self, event) -> None:
+        decoded = decode_card_reorder_mime(event.mimeData())
+        if decoded is None:
+            self.clear_drag_visuals()
+            event.ignore()
+            return
+        src_ws_id, _rids = decoded
+        if src_ws_id == self.ws_id:
+            self.clear_drag_visuals()
+            event.ignore()
+            return
+        is_copy = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        cue = "Copy reference" if is_copy else "Move reference"
+        self._set_drop_highlight(True, cue)
+        event.setDropAction(Qt.DropAction.CopyAction if is_copy else Qt.DropAction.MoveAction)
+        event.accept()
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
-        if _can_accept_mime(event.mimeData()):
-            self._set_drop_highlight(True)
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            self._handle_card_drag_hover(event)
+            return
+        if _can_accept_mime(mime):
+            self._set_drop_highlight(True, "+ Add reference")
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
-        if _can_accept_mime(event.mimeData()):
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            self._handle_card_drag_hover(event)
+            return
+        if _can_accept_mime(mime):
+            self._set_drop_highlight(True, "+ Add reference")
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
-        self._set_drop_highlight(False)
+        self.clear_drag_visuals()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
-        self._set_drop_highlight(False)
-        paths = extract_drop_paths(event.mimeData())
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            decoded = decode_card_reorder_mime(mime)
+            is_copy = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self.clear_drag_visuals()
+            if decoded is not None:
+                src_ws_id, row_ids = decoded
+                if src_ws_id != self.ws_id:
+                    self.cards_dropped.emit(self.ws_id, src_ws_id, row_ids, is_copy)
+                    event.setDropAction(Qt.DropAction.CopyAction if is_copy else Qt.DropAction.MoveAction)
+                    event.accept()
+                    return
+            event.ignore()
+            return
+        self.clear_drag_visuals()
+        paths = extract_drop_paths(mime)
         if paths:
             self.files_dropped.emit(self.ws_id, paths)
             event.acceptProposedAction()
             return
         super().dropEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._drop_cue:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            badge = "+" if "Add" in self._drop_cue else ("C" if "Copy" in self._drop_cue else "M")
+            col = QColor("#3794FF" if badge == "C" else "#0078D4")
+            p.setBrush(col)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(self.width() - 12, 1, 11, 11)
+            p.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(QRect(self.width() - 12, 1, 11, 11), int(Qt.AlignmentFlag.AlignCenter), badge)
+            p.end()
 
 
 class _WorkspaceCard(QFrame):
@@ -445,6 +660,8 @@ class _WorkspaceCard(QFrame):
         self._kb_focused = False
         self._drag_start_pos: QPoint | None = None
         self._drag_paths_provider = None
+        self._drag_payload_provider = None
+        self._drag_finished_cb = None
         s = max(0.6, min(1.8, float(scale)))
         card_w = max(100, int(round(148 * s)))
         card_h = max(96, int(round(124 * s)))
@@ -640,7 +857,16 @@ class _WorkspaceCard(QFrame):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start_pos = event.position().toPoint()
+            pos = event.position().toPoint()
+            hit = self.childAt(pos)
+            if hit is not None and (
+                hit is getattr(self, "rem_btn", None)
+                or hit is getattr(self, "kind_icon", None)
+                or getattr(self, "rem_btn", None) is not None and self.rem_btn.isAncestorOf(hit)
+            ):
+                self._drag_start_pos = None
+                return
+            self._drag_start_pos = pos
             self.clicked.emit(self.workspace_id, self.item_type, self.item_id, event.modifiers())
             event.accept()
             return
@@ -654,25 +880,35 @@ class _WorkspaceCard(QFrame):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if (
-            self.item_type == "file"
-            and self._drag_start_pos is not None
+            self._drag_start_pos is not None
             and (event.buttons() & Qt.MouseButton.LeftButton)
             and (event.position().toPoint() - self._drag_start_pos).manhattanLength() >= 8
         ):
             self._drag_start_pos = None
-            paths: list[str] = []
-            if callable(self._drag_paths_provider):
+            mime: QMimeData | None = None
+            badge_lbl = ""
+            if callable(self._drag_payload_provider):
+                mime, badge_lbl = self._drag_payload_provider(self.workspace_id)
+            elif self.item_type == "file" and callable(self._drag_paths_provider):
                 paths = [str(p) for p in self._drag_paths_provider(self.workspace_id) if p]
-            if paths:
-                mime = QMimeData()
-                mime.setData(LABELIT_PATHS_MIME, "\n".join(paths).encode("utf-8"))
-                mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+                if paths:
+                    mime = QMimeData()
+                    mime.setData(LABELIT_PATHS_MIME, "\n".join(paths).encode("utf-8"))
+                    mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+                    badge_lbl = _card_drag_badge_label(Path(paths[0]).name, len(paths))
+            if mime is not None:
                 drag = QDrag(self)
                 drag.setMimeData(mime)
-                drag.exec(
-                    Qt.DropAction.CopyAction | Qt.DropAction.LinkAction,
-                    Qt.DropAction.CopyAction,
-                )
+                drag.setPixmap(_make_ws_drag_badge_pixmap(badge_lbl or "1 item"))
+                drag.setHotSpot(QPoint(16, 13))
+                try:
+                    drag.exec(
+                        Qt.DropAction.CopyAction | Qt.DropAction.MoveAction | Qt.DropAction.LinkAction,
+                        Qt.DropAction.MoveAction,
+                    )
+                finally:
+                    if callable(self._drag_finished_cb):
+                        self._drag_finished_cb()
                 return
         super().mouseMoveEvent(event)
 
@@ -731,6 +967,8 @@ class WorkspacePane(QWidget):
         self._selection_order: list[str] = []
         self._selection_anchor_id: str = ""
         self._focused_row_id: str = ""
+        self._tray_drop_active: bool = False
+        self._card_insert_index: int = -1
         self._deleted_stack: list[dict] = []
         self._syncing_list: bool = False
         self._saved_sidebar_width: int = max(200, int(sidebar_width or 215))
@@ -851,23 +1089,52 @@ class WorkspacePane(QWidget):
                 if self._handle_tray_key_event(event.key(), event.modifiers()):
                     return True
         if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
-            if event.mimeData() is not None and event.mimeData().hasFormat(_WS_REORDER_MIME):
+            if obj is self.ws_list.viewport():
                 return False
-            if _can_accept_mime(event.mimeData()):
+            mime = event.mimeData()
+            if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
+                return False
+            if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+                decoded = decode_card_reorder_mime(mime)
+                if decoded is not None and decoded[0] == self.active_workspace_id():
+                    holder_pt = self._map_obj_pos_to_holder(obj, event.position().toPoint())
+                    self._update_card_insert_indicator(holder_pt)
+                    event.setDropAction(Qt.DropAction.MoveAction)
+                    event.accept()
+                    return True
+                self.clear_drag_visuals()
+                event.ignore()
+                return True
+            if _can_accept_mime(mime):
+                self._set_tray_drop_active(True)
                 event.acceptProposedAction()
                 return True
+        elif etype == QEvent.Type.DragLeave:
+            if obj in (self.cards_scroll, self.cards_scroll.viewport(), self.cards_holder):
+                self.clear_drag_visuals()
         elif etype == QEvent.Type.Drop:
-            if event.mimeData() is not None and event.mimeData().hasFormat(_WS_REORDER_MIME):
+            if obj is self.ws_list.viewport():
                 return False
-            if _can_accept_mime(event.mimeData()):
-                paths = extract_drop_paths(event.mimeData())
+            mime = event.mimeData()
+            if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
+                return False
+            if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+                decoded = decode_card_reorder_mime(mime)
+                holder_pt = self._map_obj_pos_to_holder(obj, event.position().toPoint())
+                insert_idx = self.compute_card_insert_index(holder_pt)
+                self.clear_drag_visuals()
+                if decoded is not None and decoded[0] == self.active_workspace_id():
+                    self.reorder_cards(decoded[1], insert_idx)
+                    event.setDropAction(Qt.DropAction.MoveAction)
+                    event.accept()
+                    return True
+                event.ignore()
+                return True
+            if _can_accept_mime(mime):
+                self.clear_drag_visuals()
+                paths = extract_drop_paths(mime)
                 if paths:
-                    target_ws_id = None
-                    if obj is self.ws_list.viewport():
-                        hit = self.ws_list.itemAt(event.position().toPoint())
-                        if hit is not None:
-                            target_ws_id = str(hit.data(Qt.ItemDataRole.UserRole))
-                    self.add_files(paths, workspace_id=target_ws_id)
+                    self.add_files(paths)
                     event.acceptProposedAction()
                     return True
         elif etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
@@ -883,6 +1150,7 @@ class WorkspacePane(QWidget):
         elif etype == QEvent.Type.Resize and obj is self.cards_scroll.viewport():
             self.cards_layout.invalidate()
             self.cards_holder.updateGeometry()
+            self._position_drop_banner()
             self._elide_banner_text()
         elif etype == QEvent.Type.Enter and obj is getattr(self, "undo_banner", None):
             if self._banner_timer.isActive():
@@ -1042,6 +1310,7 @@ class WorkspacePane(QWidget):
         self.ws_list.customContextMenuRequested.connect(self._show_ws_context_menu)
         self.ws_list.reordered.connect(self._on_ws_reordered)
         self.ws_list.files_dropped.connect(self._on_files_dropped_on_tile)
+        self.ws_list.cards_dropped.connect(self._on_cards_dropped_on_workspace)
         self.ws_list.installEventFilter(self)
         sb_lay.addWidget(self.ws_list, 1)
 
@@ -1193,6 +1462,25 @@ class WorkspacePane(QWidget):
         self.cards_holder.setContentsMargins(0, 0, 0, 10)
         self.cards_layout = FlowLayout(self.cards_holder, margin=2, h_spacing=6, v_spacing=6)
         self.cards_scroll.setWidget(self.cards_holder)
+
+        # Floating non-destructive drop banner overlay (shown only while dragging external files over tray)
+        self._drop_banner = QLabel("", self.cards_scroll.viewport())
+        self._drop_banner.setObjectName("wsDropBanner")
+        self._drop_banner.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drop_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._drop_banner.setStyleSheet(
+            "QLabel { background-color: rgba(4, 57, 94, 238); color: #FFFFFF; "
+            "border: 1px solid #0078D4; border-radius: 12px; padding: 4px 14px; "
+            "font-size: 8.5pt; font-weight: 600; }"
+        )
+        self._drop_banner.hide()
+
+        # Crisp 2px vertical insertion line for card drag-to-reorder
+        self._insert_line = QWidget(self.cards_holder)
+        self._insert_line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._insert_line.setFixedWidth(2)
+        self._insert_line.setStyleSheet(f"background-color: {self._colors['primary']}; border-radius: 1px;")
+        self._insert_line.hide()
         outer.addWidget(self.cards_scroll, 1)
 
         self.ws_splitter.addWidget(self.ws_sidebar)
@@ -1295,12 +1583,273 @@ class WorkspacePane(QWidget):
                 tile.clicked.connect(self.switch_workspace)
                 tile.context_requested.connect(self._show_ws_menu_at)
                 tile.files_dropped.connect(self._on_files_dropped_on_tile)
+                tile.cards_dropped.connect(self._on_cards_dropped_on_workspace)
                 self.strip_layout.addWidget(tile)
         finally:
             self._syncing_list = False
 
     def _on_files_dropped_on_tile(self, target_ws_id: str, paths: list[Path]) -> None:
+        self.clear_drag_visuals()
         self.add_files(paths, workspace_id=target_ws_id)
+
+    def _on_cards_dropped_on_workspace(
+        self, target_ws_id: str, source_ws_id: str, row_ids: list[str], is_copy: bool
+    ) -> None:
+        self.clear_drag_visuals()
+        self.transfer_cards_to_workspace(
+            target_ws_id, source_ws_id, list(row_ids), copy=bool(is_copy)
+        )
+
+    def _position_drop_banner(self) -> None:
+        banner = getattr(self, "_drop_banner", None)
+        if banner is None:
+            return
+        banner.adjustSize()
+        vp = self.cards_scroll.viewport()
+        bw = min(max(220, banner.sizeHint().width() + 8), max(220, vp.width() - 24))
+        bh = max(26, banner.sizeHint().height())
+        banner.setFixedSize(bw, bh)
+        banner.move(max(6, (vp.width() - bw) // 2), 8)
+        banner.raise_()
+
+    def _set_tray_drop_active(self, active: bool) -> None:
+        on = bool(active)
+        if self._tray_drop_active == on:
+            if on:
+                self._position_drop_banner()
+            return
+        self._tray_drop_active = on
+        accent = self._colors["primary"]
+        if on:
+            self.cards_scroll.setStyleSheet(
+                f"QScrollArea {{ border: 2px solid {accent}; border-radius: 6px; "
+                "background-color: rgba(0, 120, 212, 0.06); }}"
+            )
+            self._drop_banner.setText(
+                f"+ Add reference to {self.active_workspace_name()} — originals untouched"
+            )
+            self._position_drop_banner()
+            self._drop_banner.show()
+        else:
+            self.cards_scroll.setStyleSheet("")
+            self._drop_banner.hide()
+
+    def clear_drag_visuals(self) -> None:
+        self._card_insert_index = -1
+        if hasattr(self, "_insert_line"):
+            self._insert_line.hide()
+        if hasattr(self, "_drop_banner"):
+            self._set_tray_drop_active(False)
+        if hasattr(self, "ws_list"):
+            self.ws_list.clear_drag_visuals()
+        if hasattr(self, "strip_holder"):
+            for tile in self.strip_holder.findChildren(_WsInitialsTile):
+                tile.clear_drag_visuals()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.clear_drag_visuals()
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        self.clear_drag_visuals()
+        self._banner_timer.stop()
+
+    def _map_obj_pos_to_holder(self, obj, pos: QPoint) -> QPoint:
+        if obj is self.cards_holder:
+            return pos
+        if isinstance(obj, QWidget):
+            try:
+                return self.cards_holder.mapFromGlobal(obj.mapToGlobal(pos))
+            except RuntimeError:
+                pass
+        return pos
+
+    def compute_card_insert_index(self, pos_in_holder: QPoint) -> int:
+        """Compute visual drop slot index (0..len(order)) inside FlowLayout."""
+        rows = self.tray_row_order_geometry()
+        if not rows:
+            return 0
+        order = self._selection_order
+        # Pick row whose vertical band matches (or nearest row)
+        chosen_row = rows[-1]
+        best_dist = 10**9
+        for row in rows:
+            geos = [self._cards_by_row_id[rid].geometry() for rid in row if rid in self._cards_by_row_id]
+            if not geos:
+                continue
+            rtop = min(g.top() for g in geos)
+            rbot = max(g.bottom() for g in geos)
+            if rtop <= pos_in_holder.y() <= rbot:
+                chosen_row = row
+                best_dist = 0
+                break
+            dist = min(abs(pos_in_holder.y() - rtop), abs(pos_in_holder.y() - rbot))
+            if dist < best_dist:
+                best_dist = dist
+                chosen_row = row
+        for rid in chosen_row:
+            card = self._cards_by_row_id.get(rid)
+            if card is None:
+                continue
+            if pos_in_holder.x() < card.geometry().center().x():
+                return order.index(rid) if rid in order else 0
+        last_rid = chosen_row[-1]
+        return (order.index(last_rid) + 1) if last_rid in order else len(order)
+
+    def _update_card_insert_indicator(self, pos_in_holder: QPoint) -> None:
+        self._set_tray_drop_active(False)
+        rows = self.tray_row_order_geometry()
+        if not rows:
+            self._card_insert_index = -1
+            self._insert_line.hide()
+            return
+        idx = self.compute_card_insert_index(pos_in_holder)
+        self._card_insert_index = idx
+        order = self._selection_order
+        # Determine visual anchor coordinates for the 2px vertical line
+        x, y, h = 2, 2, 118
+        if idx < len(order):
+            card = self._cards_by_row_id.get(order[idx])
+            if card is not None:
+                g = card.geometry()
+                # Check if idx starts a row (line just left of card) or sits between two cards
+                x = max(0, g.left() - 4)
+                y = g.top()
+                h = g.height()
+        else:
+            last_card = self._cards_by_row_id.get(order[-1])
+            if last_card is not None:
+                g = last_card.geometry()
+                x = g.right() + 2
+                y = g.top()
+                h = g.height()
+        self._insert_line.setStyleSheet(f"background-color: {self._colors['primary']}; border-radius: 1px;")
+        self._insert_line.setGeometry(x, y, 2, max(24, h))
+        self._insert_line.raise_()
+        self._insert_line.show()
+
+    def reorder_cards(self, row_ids: list[str], insert_index: int, *, record_undo: bool = True) -> bool:
+        """Reorder dragged cards inside the active workspace and record Undo snapshot."""
+        ws_id = self.active_workspace_id()
+        old_order = list(self._selection_order)
+        drag_set = {str(r) for r in row_ids if str(r) in old_order}
+        if not drag_set:
+            return False
+        moved = [r for r in old_order if r in drag_set]
+        clamped = max(0, min(len(old_order), int(insert_index)))
+        removed_before = sum(1 for i in range(clamped) if old_order[i] in drag_set)
+        remaining = [r for r in old_order if r not in drag_set]
+        dest = max(0, min(len(remaining), clamped - removed_before))
+        new_order = remaining[:dest] + moved + remaining[dest:]
+        if new_order == old_order:
+            return False
+        self.store.reorder_workspace_items(ws_id, new_order)
+        if record_undo:
+            self._deleted_stack.append(
+                {
+                    "kind": "reorder",
+                    "ws_id": ws_id,
+                    "old_order": old_order,
+                    "label": f"card order ({len(moved)})" if len(moved) > 1 else "card order",
+                }
+            )
+            self._update_undo_banner()
+        self._selected_row_ids = set(moved)
+        self._selection_anchor_id = moved[0]
+        self._focused_row_id = moved[0]
+        self.refresh()
+        self.workspace_changed.emit()
+        n = len(moved)
+        self.status_message.emit(
+            f"Reordered {n} reference{'s' if n != 1 else ''}" if n > 1 else "Reordered reference"
+        )
+        return True
+
+    def transfer_cards_to_workspace(
+        self,
+        target_ws_id: str,
+        source_ws_id: str,
+        row_ids: list[str],
+        *,
+        copy: bool = False,
+        record_undo: bool = True,
+    ) -> int:
+        """Move (default) or Copy (Ctrl) workspace references across workspaces without touching disk."""
+        src_id = str(source_ws_id or "")
+        tgt_id = str(target_ws_id or "")
+        if not src_id or not tgt_id or src_id == tgt_id:
+            return 0
+        src_ws = self.store.get_workspace(src_id)
+        tgt_ws = self.store.get_workspace(tgt_id)
+        if src_ws is None or tgt_ws is None:
+            return 0
+        src_items = {it["workspace_id"]: it for it in self.store.list_workspace_items(src_id)}
+        added_target_ids: list[str] = []
+        removed_source_snaps: list[dict] = []
+        skipped = 0
+        seen: set[str] = set()
+        for rid in row_ids:
+            r = str(rid)
+            if r in seen or r not in src_items:
+                continue
+            seen.add(r)
+            it = src_items[r]
+            res = self.store.add_workspace_item_ref(
+                str(it["item_type"]), str(it["item_id"]), workspace_id=tgt_id
+            )
+            if res.get("already_present"):
+                skipped += 1
+            else:
+                added_target_ids.append(str(res["workspace_id"]))
+            if not copy:
+                snap = self.store.remove_workspace_item(r)
+                if snap is not None:
+                    removed_source_snaps.append(snap)
+        transferred = len(removed_source_snaps) if not copy else len(added_target_ids)
+        tgt_name = str(tgt_ws["name"])
+        src_name = str(src_ws["name"])
+        if transferred == 0 and skipped == 0:
+            return 0
+        if record_undo and (added_target_ids or removed_source_snaps):
+            verb_lbl = "Copied" if copy else "Moved"
+            cnt_lbl = len(added_target_ids) if copy else len(removed_source_snaps)
+            self._deleted_stack.append(
+                {
+                    "kind": "transfer",
+                    "copy": bool(copy),
+                    "source_ws_id": src_id,
+                    "target_ws_id": tgt_id,
+                    "source_name": src_name,
+                    "target_name": tgt_name,
+                    "added_target_ids": added_target_ids,
+                    "removed_source_snaps": removed_source_snaps,
+                    "label": f"{verb_lbl} {cnt_lbl} to '{tgt_name}'",
+                }
+            )
+            self._update_undo_banner()
+        if not copy and src_id == self.active_workspace_id():
+            self._selected_row_ids.clear()
+            self._selection_anchor_id = ""
+            self._focused_row_id = ""
+        self.refresh()
+        self.workspace_changed.emit()
+        verb_past = "Copied" if copy else "Moved"
+        if len(added_target_ids) and skipped:
+            self.status_message.emit(
+                f"{verb_past} {len(added_target_ids)} · {skipped} already in {tgt_name}"
+            )
+        elif len(added_target_ids):
+            n = len(added_target_ids)
+            self.status_message.emit(
+                f"{verb_past} {n} reference{'s' if n != 1 else ''} to '{tgt_name}'"
+            )
+        elif skipped and copy:
+            self.status_message.emit(
+                f"Already in {tgt_name}" if skipped == 1 else f"{skipped} already in {tgt_name}"
+            )
+        else:
+            self.status_message.emit(f"Moved from '{src_name}' · already in {tgt_name}")
+        return transferred
 
     def refresh(self) -> None:
         self._refresh_sidebar_list()
@@ -1423,6 +1972,8 @@ class WorkspacePane(QWidget):
             if itype == "file":
                 self._cards_by_path[str(Path(rec["resolved_path"]))] = card
             card._drag_paths_provider = self._get_drag_paths_for_card
+            card._drag_payload_provider = self.build_card_drag_mime
+            card._drag_finished_cb = self.clear_drag_visuals
             self._cards_by_row_id[wid] = card
             card.clicked.connect(self._on_card_clicked)
             card.double_clicked.connect(self._on_card_double_clicked)
@@ -1479,6 +2030,41 @@ class WorkspacePane(QWidget):
                 seen.add(p)
                 out.append(p)
         return out
+
+    def build_card_drag_mime(self, row_id: str) -> tuple[QMimeData | None, str]:
+        """Build outbound drag MIME + badge label for a card (or active multi-selection).
+
+        Always attaches `_WS_CARD_REORDER_MIME` (supports unlinked screenshots too),
+        and adds `LABELIT_PATHS_MIME` + `QUrl` list ONLY for real disk files.
+        """
+        ws_id = self.active_workspace_id()
+        target_ids = list(self.selected_row_ids()) if row_id in self._selected_row_ids else [row_id]
+        target_ids = [r for r in target_ids if r in self._cards_by_row_id]
+        if not target_ids:
+            return None, ""
+        mime = QMimeData()
+        mime.setData(_WS_CARD_REORDER_MIME, encode_card_reorder_mime(ws_id, target_ids))
+        disk_paths: list[str] = []
+        seen: set[str] = set()
+        first_title = ""
+        for rid in target_ids:
+            card = self._cards_by_row_id.get(rid)
+            if card is None:
+                continue
+            if not first_title:
+                first_title = card.name_lbl.text()
+            if card.item_type == "file":
+                rec = self.store.get_file_record(card.item_id)
+                if rec:
+                    p = str(rec.get("resolved_path") or "")
+                    if p and p not in seen:
+                        seen.add(p)
+                        disk_paths.append(p)
+        if disk_paths:
+            mime.setData(LABELIT_PATHS_MIME, "\n".join(disk_paths).encode("utf-8"))
+            mime.setUrls([QUrl.fromLocalFile(p) for p in disk_paths])
+        badge = _card_drag_badge_label(first_title, len(target_ids))
+        return mime, badge
 
     def _on_thumbnail_ready(self, path_str: str, _cdr_format: str, icon) -> None:
         card = self._cards_by_path.get(path_str)
@@ -1825,6 +2411,29 @@ class WorkspacePane(QWidget):
                     f"Restored {restored_cnt} reference{'s' if restored_cnt != 1 else ''} to workspace"
                 )
             return restored_cnt > 0
+        if kind == "reorder":
+            self.store.reorder_workspace_items(str(entry["ws_id"]), list(entry["old_order"]))
+            self._update_undo_banner()
+            self.refresh()
+            self.workspace_changed.emit()
+            self.status_message.emit("Undid card reorder")
+            return True
+        if kind == "transfer":
+            # Remove only the newly added target rows (never touch pre-existing duplicates!)
+            for tid in entry.get("added_target_ids") or []:
+                self.store.remove_workspace_item(str(tid))
+            snaps = sorted(
+                entry.get("removed_source_snaps") or [],
+                key=lambda s: (s.get("sort_order", 0), s.get("added_at", "")),
+            )
+            for snap in snaps:
+                self.store.restore_workspace_item_snapshot(snap)
+            self._update_undo_banner()
+            self.refresh()
+            self.workspace_changed.emit()
+            verb = "copy" if entry.get("copy") else "move"
+            self.status_message.emit(f"Undid {verb} to '{entry.get('target_name', 'workspace')}'")
+            return True
         snap = entry["snapshot"] if "snapshot" in entry else entry
         restored = self.store.restore_workspace_snapshot(snap)
         self._active_ws_id = self.store.get_active_workspace_id()
@@ -1868,6 +2477,10 @@ class WorkspacePane(QWidget):
                 msg = f"Added {top.get('label', 'files')} to '{top.get('ws_name', 'workspace')}'."
             elif kind == "items_batch":
                 msg = f"Removed {top.get('label', 'items')}."
+            elif kind == "reorder":
+                msg = f"Reordered {top.get('label', 'cards')}."
+            elif kind == "transfer":
+                msg = f"{top.get('label', 'Transferred items')}."
             elif kind == "item":
                 msg = f"Removed '{top['label']}'."
             else:
@@ -2596,17 +3209,16 @@ class WorkspacePane(QWidget):
             self.workspace_changed.emit()
             if skipped:
                 self.status_message.emit(
-                    f"Added {added} file{'s' if added != 1 else ''} to '{target_name}' — "
-                    f"{skipped} already in workspace"
+                    f"Added {added} · {skipped} already in {target_name}"
                 )
             else:
                 self.status_message.emit(
                     f"Added {added} file{'s' if added != 1 else ''} to '{target_name}' (paths only)"
                 )
         elif skipped == 1:
-            self.status_message.emit(f"'{skipped_names[0]}' is already in '{target_name}'")
+            self.status_message.emit(f"Already in {target_name}")
         elif skipped > 1:
-            self.status_message.emit(f"All {skipped} files are already in '{target_name}'")
+            self.status_message.emit(f"{skipped} already in {target_name}")
         return added
 
     def add_current_selection(self) -> None:
@@ -2692,19 +3304,49 @@ class WorkspacePane(QWidget):
         return True
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
-        if _can_accept_mime(event.mimeData()):
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+            return
+        if _can_accept_mime(mime):
+            self._set_tray_drop_active(True)
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
-        if _can_accept_mime(event.mimeData()):
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+            return
+        if _can_accept_mime(mime):
+            self._set_tray_drop_active(True)
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self.clear_drag_visuals()
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
-        paths = extract_drop_paths(event.mimeData())
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_CARD_REORDER_MIME):
+            decoded = decode_card_reorder_mime(mime)
+            pos = self._map_obj_pos_to_holder(self, event.position().toPoint())
+            idx = self.compute_card_insert_index(pos)
+            self.clear_drag_visuals()
+            if decoded is not None and decoded[0] == self.active_workspace_id():
+                self.reorder_cards(decoded[1], idx)
+                event.setDropAction(Qt.DropAction.MoveAction)
+                event.accept()
+                return
+            event.ignore()
+            return
+        self.clear_drag_visuals()
+        paths = extract_drop_paths(mime)
         if paths:
             self.add_files(paths)
             event.acceptProposedAction()
