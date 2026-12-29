@@ -185,28 +185,70 @@ See [LABELS_SCHEMA.md](LABELS_SCHEMA.md) for the draft `labels.jsonl` export con
 
 ---
 
-## Build Phases
+## Current Project Status (Updated 2026-12-29)
+
+> **Latest full test suite (all 47 test files, including Workflow Canvas Phase 10):** **120 / 120 passed, exit code `0`** (Batch 1: 46 passed, Batch 2: 39 passed, Batch 3: 35 passed).
+
+Status definitions:
+- **Done:** Built and verified with automated tests (and real-window checks where noted).
+- **Partly done:** Core parts built, with specific items still pending (listed explicitly).
+- **Not tested:** Built, waiting for hardware/real-file testing (no claim of full pass yet).
+- **Not started:** Not implemented yet.
+
+### Main App Phases & Features
+
+| Area / Feature | Status | Notes |
+| --- | :---: | --- |
+| **Phase 0:** Repo check, CorelDRAW 2022 read-only proof, architecture, schema & plan | **Done** | Proof verified on synthetic `.cdr` (`docs/phase0_proof/`); SHA-256 unchanged. |
+| **Phase 1:** App shell, File Explorer (tree, breadcrumbs, back/fwd/up/refresh, search, sort, list/thumbs), header-based CDR thumbnails, relative paths, labels/notes autosave, editable `element_types`, auto-backup on close (`10 + 30d` outside Git), restore, moved-file hash recovery | **Done** | Live DB stays local (`%LOCALAPPDATA%\Labelit\`); backups go to `D:\Labelit-Backups`. |
+| **Phase 2:** Themes (Dark Modern default / Light / Follow system), Jobs & Groups across folders with steps & job notes, multi-select apply-to-all, reusable tags & chips, typed links, `@` references surviving rename, global FTS5 search & filters | **Done** | Awaiting owner approval to apply `phase-2` tag. |
+| **Multi-Workspaces & Main Screen:** Collapsed-by-default workspace sidebar with initials strip, create/rename/duplicate/delete + undo, vertical card wrap, right panel scoped to active workspace, optional per-item notes, copy/cut/paste/drop paths only, Explorer top bar, native Windows icons & hidden-items toggle, Explorer nav pane (Home/Gallery removed) | **Done** | Live Explorer Quick Access pin/unpin sync is listed under *Not tested*. |
+| **UI/UX, Chrome & Stability:** Native menu bar, bundled Lucide icons (offline + license), Icons First, VS Code scrollbars, shared dialog style (`dialog_base.py`), Home layout recovery (`Alt+Home`), dynamic CorelDRAW-style title bar, Animations (`Follow Windows` default), context-aware Zoom (`Ctrl++/-/0`), VS Code & CorelDRAW editable shortcuts, `AppEventBus` sync, offscreen clipboard & clean shutdown fix | **Done** | `closeEvent()` stops timers/pools cleanly before closing SQLite. |
+| **Customizable Label Panel (`Edit > Edit Label Panel…`):** Add/rename/reorder/hide/delete custom fields (all types), dropdowns with remembered values, plain examples & tooltips, safe delete warnings, search/export/backup integration, Reset to default | **Done** | Inline right-panel "Customize" pencil mode mockup awaits owner sign-off (not started separately). |
+| **Phase 3:** Screenshot paste (`Ctrl+V`), external image import, full editable annotation editor inside app window (no fullscreen), shapes/arrows/callout/measure/blur/crop, sequential 1–2–3 numbering, fill/opacity/line styles, undo/redo, lock/hide/reorder/align/group, `element_type` per mark, clean + marked images preserved | **Done** | Awaiting owner approval to apply `phase-3` tag. |
+| **Phase 4:** Save/Export bundles (**Export with References** & **Export with Resources**): `prompt.md`, `report.pdf` (offline `QPdfWriter`, multi-page safe), `labels.jsonl` (Schema v0.2), `images/`, portable `resources/` with strictly relative paths & zero leaked originals, post-write SHA-256 verification, never overwrites, automatic `Done` tracking tied to existing exports | **Done** | Awaiting owner approval to apply `phase-4` tag. |
+| **Previews (Part 2):** Resizable preview height, double-click & press-and-hold Large Preview overlay, background CorelDRAW preview cache helper | **Partly done** | UI overlay and cache key/safety check work; live CorelDRAW 2022 render against real old `.cdr` files is **Not tested** (see below). |
+| **Phase 5 — Old-file (2019) CorelDRAW dry run:** Test `corel_worker.exe` locally on 3–5 copies in `D:\Projects\sample-copies` (pass/fail, timings, error codes only) | **Not started** | Waiting for `D:\Projects\sample-copies` folder (does not exist yet). |
+| **Phase 5 — CDR Page, Layer & Object Indexing & Labeling:** Compiled C# `corel_worker.exe` with PID-specific timeout kill, skip-if-CorelDRAW-open rule, background indexing of pages/layers/objects/IDs/colours/fonts, click-on-preview / object-tree labeling, whole-file hash change `needs_review` invalidation, failure log & cancel | **Not started** | Safeguards and schema are planned above; no indexing worker or object-labeling UI built yet. |
+| **Phase 6 — Extra Previews (`pypdfium2`) & Double-Click Windows Packaging:** PDF/AI/EPS/PSD/TIFF richer previews, final polish, and packaged double-click Windows app (replacing the dev `.venv` desktop shortcut) | **Not started** | `scripts/create_desktop_shortcut.ps1` exists for launching during development; no PyInstaller/executable bundle yet. |
+| **Later Enhancements:** Content-addressed backup media deduplication & safe `element_type` delete warning | **Done** | Media files are stored once by hash in backup pool; `Edit Label Panel` warns before deleting in-use types/choices. |
+
+### Workflow Canvas (10 Phases — Mapping Only, Never Executes)
+
+| Phase | Scope | Status |
+| :---: | --- | :---: |
+| 1 | Canvas shell, dot grid, pan/zoom/Fit, autosave, dynamic title bar | **Done** |
+| 2 | Synced file nodes (Workspace, Files, Explorer drag/drop, paste, paths only) | **Done** |
+| 3 | Curved directional Bézier arrows, branch/join, reconnect handles, undo | **Done** |
+| 4 | Inline edge labels, recent/common suggestions, notes, collision avoidance | **Done** |
+| 5 | Step nodes (Design, Approval, Dai, Punch, Sheet, Custom), sticky notes, file attach, rework loops | **Done** |
+| 6 | Multi-select (box/Ctrl/Ctrl+A), move/copy/paste/duplicate, full undo/redo, align/distribute/snap, named groups | **Done** |
+| 7 | Hideable minimap (`M`), search (`Ctrl+F`), left-to-right auto-arrange (`Ctrl+Shift+L`), right-click menus, editable shortcuts | **Done** |
+| 8 | One unified Details panel (reusing `InspectorPane`), `@` canvas jump links, synced status & progress pill, missing/renamed/moved badges & confirmed relink | **Done** |
+| 9 | Reusable templates (no files), multiple workflows per workspace, confirm + undo delete, bidirectional Job links, safe legacy DB migration | **Done** |
+| 10 | Export (`workflow.png`, tiled A3 vector `workflow.pdf`, process-ordered `prompt.md` & `labels.jsonl`), References/Resources modes (zero leaked paths), verify, non-overwrite, 305-item speed optimization | **Done** |
+
+### Not Tested / Needs Owner Hardware or Real Files
+- **Real CorelDRAW 2022 indexing & preview rendering on old (2019) `.cdr` copies:** `D:\Projects\sample-copies` does not exist yet.
+- **Physical two-finger trackpad swipe navigation:** Heuristic is guarded against horizontal scrolling/typing/drawing, but needs testing on your actual laptop trackpad.
+- **Live Explorer Quick Access pin/unpin sync:** Automated tree tests pass; live sync after pinning/unpinning a folder in Windows File Explorer has not been re-tested manually.
+- **Real OS drag-and-drop from Windows Explorer** into Workspace & Workflow Canvas (automated MIME/URL drop tests pass).
+- **Real CorelDRAW session safety:** Testing launching a CorelDRAW worker while your own CorelDRAW 2022 window is open with an unsaved document (applies when Phase 5 starts).
+- **Full clean-PC / moved-drive test & real-world `Resources` export move** on a large multi-GB folder of CDRs.
+- **Git phase tags pending owner approval:** `phase-2`, `phase-3`, `phase-4`, and workflow canvas tags (only `phase-1` and `checkpoint-*` are currently tagged).
+
+---
+
+## Build Phases (Original Plan Reference)
 
 - **Phase 0 (Done):** Repo check, CorelDRAW 2022 read-only proof, architecture, schema, plan.
-- **Phase 1 (Done):** App shell, file explorer (tree, breadcrumbs, back/fwd/up, search, sort, list/thumbnail views), header-based CDR thumbnail detection, relative paths, file labels/notes with autosave, editable `element_types`, `labels.jsonl` schema draft, automatic DB + media backup on close to `D:\Labelit-Backups` (legacy folder migrated; latest 10 + 1/day for 30 days) with restore test, hash-based moved-file recovery prompt, and network/deep-folder sync fix.
-- **Phase 2 (Current):**
-  - **Theme:** Light, Dark, and Follow system (**default**), applied via `QPalette` + stylesheet across every screen and dialog.
-  - **Jobs & Groups:** Multi-file jobs spread across any folders, with per-file production steps (`design`, `Dai`, `Punch`, `Sheet`, `confirmed`), thumbnail gallery view, and an autosaving job-wide note.
-  - **Multi-select apply-to-all:** Tick which fields to apply across selected files, plus add/remove tags in bulk.
-  - **Reusable tags with autocomplete** and clickable tag chips.
-  - **Typed links** (`same_job`, `same_brand_set`, `revision_of`, `dai_punch_sheet_of`, `approved_version_of`, `inspired_by`, `custom`) and a panel showing everything linked to the current item.
-  - **`@` references in notes:** Typing `@` searches earlier labeled files by filename, client/brand, or note text and inserts a stable UUID-backed token `[[ref:<file_uuid>|<fallback_name>]]` so links survive rename/move. Hovering shows thumbnail + note; clicking opens the target (with a Back button to return); one-click Copy Note text; **"Mentioned in"** reverse list on the referenced file; exported in `labels.jsonl` in Phase 4.
-  - **Global search & filters:** FTS5 full-text search across filenames, brands, tags, notes, and group/job names, with filters for status, tag, production type, extension, and job/group.
-- **Phase 2.5 — VS Code Dark Modern, Persistent Workspace & Save Prompt (Current, before Phase 3):**
-  - Default **VS Code Dark Modern** palette (`#1F1F1F`, `#181818`, `#2B2B2B`, `#CCCCCC`, `#0078D4` accent, `#04395E` selection).
-  - Resizable **Workspace** panel below the file list: drag/drop files (from app or Windows Explorer, paths only), paste screenshots (`Ctrl+V`, each with its own note, room reserved for Phase 3 drawing), click any item to label on the right, `@` lists Workspace items first, remove without deleting originals, persists across app restarts.
-  - **One** `Save Prompt` button opening a single dialog with name, remembered save location + Browse, and two modes (**Save with References** / **Save with Resources**). Never modifies originals, never overwrites older output, and never commits saved output to Git.
-  - Back/Forward via `Alt+Left/Right` and mouse side buttons (plus guarded optional trackpad swipe setting).
-  - Mockup approved by owner before changing UI layout. Phase 2 tag waits until owner approves.
-- **Phase 3:** Screenshot paste (`Ctrl+V`), external image import, full editable annotation canvas with `element_type` per shape.
-- **Phase 4:** Export bundles to `output/<date>_<name>/` (`report.pdf`, `labels.jsonl`, `images/`, optional `files/` copies with size preview) + verification.
-- **Phase 5:** Old-file (2019) dry run + CorelDRAW `corel_worker.exe` with PID tracking, background page/object indexing, object overlay clicking, `needs_review` flagging on hash change.
-- **Phase 6:** Polish, keyboard shortcuts, more previews (`pypdfium2`), double-click Windows launcher.
+- **Phase 1 (Done):** App shell, file explorer, header-based CDR thumbnail detection, relative paths, file labels/notes with autosave, editable `element_types`, `labels.jsonl` schema draft, automatic DB + media backup on close to `D:\Labelit-Backups` with restore test, hash-based moved-file recovery prompt, and network/deep-folder sync fix.
+- **Phase 2 (Done — awaiting `phase-2` tag):** Theme modes, Jobs & Groups, multi-select apply-to-all, tags with autocomplete, typed links, `@` references surviving rename, global FTS5 search & filters.
+- **Phase 2.5 — VS Code Dark Modern, Persistent Workspace & Save Prompt (Done):** Dark Modern palette, persistent Workspace, Export References/Resources, Back/Forward navigation.
+- **Phase 3 (Done — awaiting `phase-3` tag):** Screenshot paste (`Ctrl+V`), external image import, full editable annotation canvas with `element_type` per shape.
+- **Phase 4 (Done — awaiting `phase-4` tag):** Export bundles (`report.pdf`, `labels.jsonl`, `images/`, optional `resources/` copies with size preview) + verification.
+- **Phase 5 (Not started):** Old-file (2019) dry run + CorelDRAW `corel_worker.exe` with PID tracking, background page/object indexing, object overlay clicking, `needs_review` flagging on hash change.
+- **Phase 6 (Not started):** Richer previews (`pypdfium2` for PDF/AI/EPS/etc.), final polish, double-click packaged Windows app (PyInstaller / standalone launcher).
 
 ## Standing App-Wide Rules (Icons First & Always in Sync)
 1. **ICONS FIRST:** Use a clear icon, badge, or thumbnail whenever it says enough, with a descriptive tooltip (including shortcut). Keep clear words on export, delete, warnings, errors, and field names.
