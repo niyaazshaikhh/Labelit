@@ -364,6 +364,137 @@ def pin_folder_to_quick_access(folder_path: Path) -> tuple[bool, str]:
         return False, str(exc)
 
 
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_WINDOWS_INVALID_CHARS = set('<>:"/\\|?*')
+
+
+def validate_windows_folder_name(
+    name: str,
+    existing_siblings: list[str] | set[str] | None = None,
+    *,
+    current_name: str = "",
+) -> tuple[bool, str]:
+    """Validate a Windows folder name against length, chars, reserved names & sibling conflicts."""
+    if not name or not name.strip():
+        return False, "Folder name cannot be empty."
+    if name != name.rstrip(" ."):
+        return False, "Folder name cannot end with a space or period."
+    for ch in name:
+        if ch in _WINDOWS_INVALID_CHARS or ord(ch) < 32:
+            return False, 'Name cannot contain \\ / : * ? " < > |'
+    stem = name.split(".", 1)[0].strip().upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        return False, f"'{stem}' is a reserved Windows device name."
+    if existing_siblings:
+        cand_low = name.lower()
+        cur_low = (current_name or "").lower()
+        for sib in existing_siblings:
+            sib_low = str(sib).lower()
+            if sib_low == cand_low and sib_low != cur_low:
+                return False, f"A folder named '{name}' already exists here."
+    return True, ""
+
+
+def next_new_folder_name(parent: Path, base: str = "New Folder") -> str:
+    """Choose a non-colliding folder name ('New Folder', 'New Folder (2)', ...)."""
+    try:
+        existing = {p.name.lower() for p in parent.iterdir()}
+    except OSError:
+        existing = set()
+    if base.lower() not in existing:
+        return base
+    n = 2
+    while f"{base} ({n})".lower() in existing:
+        n += 1
+    return f"{base} ({n})"
+
+
+def send_folder_to_recycle_bin(folder_path: Path) -> tuple[bool, str]:
+    """Move a folder to the Windows Recycle Bin using Shell32 SHFileOperationW (no external deps)."""
+    if not folder_path.exists():
+        return False, f"Folder not found: {folder_path}"
+    if sys.platform != "win32":
+        return False, "Windows Recycle Bin is only available on Windows."
+
+    class _SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 0x0003
+    FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_NOERRORUI = 0x0400
+
+    p_from = os.path.abspath(str(folder_path)) + "\0\0"
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = p_from
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+    try:
+        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if rc == 0 and not op.fAnyOperationsAborted:
+            return True, f"Moved '{folder_path.name}' to Windows Recycle Bin — restore from Recycle Bin if needed."
+        if op.fAnyOperationsAborted:
+            return False, "Delete cancelled."
+        return False, f"Could not move '{folder_path.name}' to Recycle Bin (error {rc})."
+    except Exception as exc:
+        return False, f"Could not move to Recycle Bin: {exc}"
+
+
+def reveal_in_windows_explorer(folder_path: Path) -> tuple[bool, str]:
+    """Open Windows Explorer selecting `folder_path` (or opening drive root directly)."""
+    raw = str(folder_path)
+    if sys.platform != "win32":
+        return False, "Windows Explorer is only available on Windows."
+    try:
+        abs_p = os.path.abspath(raw)
+        if len(abs_p) <= 3 and abs_p.endswith("\\"):
+            subprocess.Popen(["explorer.exe", abs_p], creationflags=_CREATE_NO_WINDOW)
+        else:
+            subprocess.Popen(["explorer.exe", f"/select,{abs_p}"], creationflags=_CREATE_NO_WINDOW)
+        return True, f"Revealed '{Path(abs_p).name or abs_p}' in File Explorer."
+    except OSError as exc:
+        return False, f"Could not open File Explorer: {exc}"
+
+
+def open_windows_properties(folder_path: Path) -> tuple[bool, str]:
+    """Show the native Windows Properties dialog for a drive or folder."""
+    if sys.platform != "win32":
+        return False, "Properties dialog is only available on Windows."
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "properties",
+            wintypes.LPCWSTR(str(folder_path)),
+            None,
+            None,
+            1,
+        )
+        if rc > 32:
+            return True, f"Opened Properties for '{folder_path.name or folder_path}'."
+        return False, f"Could not open Properties (error {rc})."
+    except Exception as exc:
+        return False, f"Could not open Properties: {exc}"
+
+
 def unpin_folder_from_quick_access(folder_path: Path) -> tuple[bool, str]:
     """Ask Windows Shell to unpin `folder_path` from Quick Access."""
     if sys.platform != "win32":

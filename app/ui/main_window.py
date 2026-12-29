@@ -701,6 +701,9 @@ class MainWindow(QMainWindow):
             initial_expanded_keys=config.explorer_expanded_keys,
         )
         self.nav_pane.folder_selected.connect(self._on_nav_folder_selected)
+        self.nav_pane.folder_renamed.connect(self._on_nav_folder_renamed)
+        self.nav_pane.folder_deleted.connect(self._on_nav_folder_deleted)
+        self.nav_pane.fs_mutated.connect(self._on_nav_fs_mutated)
         self.nav_pane.status_message.connect(self._show_temp_message)
         self.nav_pane.back_requested.connect(self.nav_back)
         self.nav_pane.forward_requested.connect(self.nav_forward)
@@ -1912,6 +1915,33 @@ class MainWindow(QMainWindow):
     def _on_nav_folder_selected(self, folder: str) -> None:
         self.return_to_files()
         self.explorer.navigate_to(folder)
+
+    def _on_nav_folder_renamed(self, old_path: str, new_path: str) -> None:
+        cur = str(self.explorer.current_folder or "")
+        if cur:
+            remapped = self.nav_pane._remap_path_prefix(cur, old_path, new_path)
+            if remapped != cur:
+                self.explorer.navigate_to(remapped)
+            elif os.path.normcase(os.path.normpath(cur)) == os.path.normcase(os.path.normpath(str(Path(old_path).parent))):
+                self.explorer.refresh()
+        self.bus.folder_fs_changed.emit(str(Path(new_path).parent))
+
+    def _on_nav_folder_deleted(self, deleted_path: str, fallback_parent: str) -> None:
+        if fallback_parent:
+            self.explorer.navigate_to(fallback_parent)
+        else:
+            cur = str(self.explorer.current_folder or "")
+            if cur and os.path.normcase(os.path.normpath(cur)) == os.path.normcase(
+                os.path.normpath(str(Path(deleted_path).parent))
+            ):
+                self.explorer.refresh()
+        self.bus.folder_fs_changed.emit(str(Path(deleted_path).parent))
+
+    def _on_nav_fs_mutated(self, parent_dir: str) -> None:
+        cur = str(self.explorer.current_folder or "")
+        if cur and os.path.normcase(os.path.normpath(cur)) == os.path.normcase(os.path.normpath(parent_dir)):
+            self.explorer.refresh()
+        self.bus.folder_fs_changed.emit(parent_dir)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():

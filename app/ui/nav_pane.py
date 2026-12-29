@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -32,6 +34,7 @@ from PySide6.QtCore import (
     QEvent,
     QModelIndex,
     QObject,
+    QPoint,
     QRect,
     QRunnable,
     QSize,
@@ -45,6 +48,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QLabel,
     QLineEdit,
     QMenu,
     QPlainTextEdit,
@@ -71,11 +75,79 @@ from app.services.win_nav import (
     get_local_and_mapped_drives,
     get_virtual_shell_icon,
     is_network_or_unc_path,
+    next_new_folder_name,
+    open_windows_properties,
     pin_folder_to_quick_access,
+    reveal_in_windows_explorer,
+    send_folder_to_recycle_bin,
     unpin_folder_from_quick_access,
+    validate_windows_folder_name,
 )
+from app.ui.dialog_base import ask_confirm
 from app.ui.icons import lucide_icon, lucide_pixmap
 from app.ui.theme import theme_colors
+
+
+@dataclass(frozen=True)
+class NodeCapabilities:
+    """Single source of truth for what context-menu and keyboard actions a node supports."""
+
+    open: bool = False
+    expand_toggle: bool = False
+    pin: bool = False
+    unpin: bool = False
+    unpin_remove: bool = False
+    new_folder: bool = False
+    rename: bool = False
+    delete_disk: bool = False
+    delete_perm: bool = False
+    copy_path: bool = False
+    reveal_explorer: bool = False
+    refresh: bool = False
+    retry: bool = False
+    properties: bool = False
+    is_qa: bool = False
+    is_missing: bool = False
+    is_offline_or_denied: bool = False
+
+
+class _InlineRenameEdit(QLineEdit):
+    """Inline folder-rename editor strictly isolated from tree keyboard shortcuts."""
+
+    commit_requested = Signal()
+    cancel_requested = Signal()
+
+    def event(self, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.ShortcutOverride:
+            if event.key() in (
+                Qt.Key.Key_Escape,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Backspace,
+                Qt.Key.Key_Delete,
+                Qt.Key.Key_F2,
+                Qt.Key.Key_Space,
+            ) or (event.key() == Qt.Key.Key_Z and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
+                event.accept()
+                return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        k = event.key()
+        if k == Qt.Key.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.commit_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        if self.isVisible():
+            self.cancel_requested.emit()
 
 _ROLE_PATH = Qt.ItemDataRole.UserRole
 _ROLE_KIND = Qt.ItemDataRole.UserRole + 1
@@ -472,11 +544,14 @@ class _ExplorerTreeWidget(QTreeWidget):
         return True
 
     def event(self, event) -> bool:  # noqa: N802
-        # Keep Esc, F5, and Ctrl+R scoped to the tree while focused (don't steal/leak to MainWindow)
+        # Keep tree-scoped shortcuts here while focused (never leak/collide with MainWindow)
         if event.type() == QEvent.Type.ShortcutOverride and self.hasFocus():
             k = event.key()
             m = event.modifiers()
-            if k == Qt.Key.Key_Escape:
+            if k in (Qt.Key.Key_Escape, Qt.Key.Key_F2, Qt.Key.Key_Delete, Qt.Key.Key_Menu):
+                event.accept()
+                return True
+            if k == Qt.Key.Key_F10 and m == Qt.KeyboardModifier.ShiftModifier:
                 event.accept()
                 return True
             if k == Qt.Key.Key_F5 and m == Qt.KeyboardModifier.NoModifier:
@@ -485,10 +560,16 @@ class _ExplorerTreeWidget(QTreeWidget):
             if k == Qt.Key.Key_R and m == Qt.KeyboardModifier.ControlModifier:
                 event.accept()
                 return True
+            if k == Qt.Key.Key_Z and m == Qt.KeyboardModifier.ControlModifier:
+                event.accept()
+                return True
+            if k == Qt.Key.Key_C and m == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+                event.accept()
+                return True
         return super().event(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if not self.hasFocus() or _is_typing_focus(QApplication.focusWidget()):
+        if self.pane.is_renaming() or not self.hasFocus() or _is_typing_focus(QApplication.focusWidget()):
             super().keyPressEvent(event)
             return
 
@@ -496,8 +577,56 @@ class _ExplorerTreeWidget(QTreeWidget):
         mods = event.modifiers()
         alt_only = mods == Qt.KeyboardModifier.AltModifier
         ctrl_only = mods == Qt.KeyboardModifier.ControlModifier
+        ctrl_shift = mods == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
         no_mods = mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
         shift_only = mods == Qt.KeyboardModifier.ShiftModifier
+
+        # Shift+F10 / Menu key -> context menu anchored to focused row
+        if (key == Qt.Key.Key_F10 and shift_only) or (key == Qt.Key.Key_Menu and no_mods):
+            self._clear_typeahead()
+            cur = self.currentItem()
+            if cur is not None and _is_item_alive(cur):
+                vr = self.visualRect(self.indexFromItem(cur))
+                pos = vr.center() if vr.isValid() else QPoint(24, 24)
+            else:
+                pos = QPoint(24, 24)
+            self.pane._show_context_menu_at(cur, pos)
+            event.accept()
+            return
+
+        # Ctrl+Shift+C -> Copy full path
+        if key == Qt.Key.Key_C and ctrl_shift:
+            self._clear_typeahead()
+            cur = self.currentItem()
+            if cur is not None:
+                self.pane.copy_path(cur)
+            event.accept()
+            return
+
+        # Ctrl+Z -> focus-scoped Undo (rename / pin / unpin only)
+        if key == Qt.Key.Key_Z and ctrl_only:
+            self._clear_typeahead()
+            self.pane.undo_last_action()
+            event.accept()
+            return
+
+        # F2 -> Inline Rename
+        if key == Qt.Key.Key_F2 and no_mods:
+            self._clear_typeahead()
+            cur = self.currentItem()
+            if cur is not None:
+                self.pane.start_inline_rename(cur)
+            event.accept()
+            return
+
+        # Delete (safe QA unpin OR Recycle Bin confirm) / Shift+Delete (permanent confirm)
+        if key == Qt.Key.Key_Delete and (no_mods or shift_only):
+            self._clear_typeahead()
+            cur = self.currentItem()
+            if cur is not None:
+                self.pane.delete_item(cur, permanent=shift_only, from_key=True)
+            event.accept()
+            return
 
         # F5 / Ctrl+R: refresh focused node or full tree
         if (key == Qt.Key.Key_F5 and no_mods) or (key == Qt.Key.Key_R and ctrl_only):
@@ -837,8 +966,19 @@ class _ExplorerTreeWidget(QTreeWidget):
             painter.drawArc(arc_rect, start_angle, 240 * 16)
             painter.restore()
 
-        # 5. Crisp 1px inset keyboard focus ring
-        if is_kb_focused:
+        # 5. Crisp 1px inset keyboard focus ring OR distinct dashed context-menu target outline
+        is_ctx_target = (
+            item is not None
+            and item is self.pane._context_target_item
+            and item is not self.pane._active_item
+        )
+        if is_ctx_target:
+            painter.save()
+            pen = QPen(QColor(colors["nav_focus_ring"]), 1, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawRect(row_rect.adjusted(0, 0, -1, -1))
+            painter.restore()
+        elif is_kb_focused:
             painter.save()
             painter.setPen(QPen(QColor(colors["nav_focus_ring"]), 1))
             painter.drawRect(row_rect.adjusted(0, 0, -1, -1))
@@ -958,6 +1098,9 @@ class ExplorerNavPane(QWidget):
     """Native Windows File Explorer-like navigation tree."""
 
     folder_selected = Signal(str)
+    folder_renamed = Signal(str, str)   # (old_path, new_path)
+    folder_deleted = Signal(str, str)   # (deleted_path, fallback_parent_path)
+    fs_mutated = Signal(str)            # (parent_dir_path)
     status_message = Signal(str)
     back_requested = Signal()
     forward_requested = Signal()
@@ -973,6 +1116,14 @@ class ExplorerNavPane(QWidget):
         dir_lister: Callable[[str], list[tuple[str, str]]] | None = None,
         local_timeout_ms: int = _DEFAULT_LOCAL_TIMEOUT_MS,
         net_timeout_ms: int = _DEFAULT_NET_TIMEOUT_MS,
+        rename_fn: Callable[[str, str], None] | None = None,
+        mkdir_fn: Callable[[Path], None] | None = None,
+        recycle_fn: Callable[[Path], tuple[bool, str]] | None = None,
+        perm_delete_fn: Callable[[Path], None] | None = None,
+        confirm_fn: Callable[..., bool] | None = None,
+        pin_op_fn: Callable[[Path, bool], tuple[bool, str]] | None = None,
+        reveal_fn: Callable[[Path], tuple[bool, str]] | None = None,
+        properties_fn: Callable[[Path], tuple[bool, str]] | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -982,6 +1133,19 @@ class ExplorerNavPane(QWidget):
         self._dir_lister = dir_lister
         self._local_timeout_ms = max(20, int(local_timeout_ms))
         self._net_timeout_ms = max(20, int(net_timeout_ms))
+        self._rename_fn = rename_fn
+        self._mkdir_fn = mkdir_fn
+        self._recycle_fn = recycle_fn
+        self._perm_delete_fn = perm_delete_fn
+        self._confirm_fn = confirm_fn
+        self._pin_op_fn = pin_op_fn
+        self._reveal_fn = reveal_fn
+        self._properties_fn = properties_fn
+        self._context_target_item: QTreeWidgetItem | None = None
+        self._rename_item: QTreeWidgetItem | None = None
+        self._rename_edit: _InlineRenameEdit | None = None
+        self._rename_err_label: QLabel | None = None
+        self._undo_stack: list[dict] = []
         self._colors = dict(theme_colors("dark"))
 
         known_folders = get_known_user_folders()
@@ -2109,30 +2273,686 @@ class ExplorerNavPane(QWidget):
     def _is_pinned(self, path_str: str) -> bool:
         return _norm_path_key(path_str) in self._pinned_keys
 
-    def _on_context_menu(self, pos) -> None:
-        item = self.tree.itemAt(pos)
-        if item is None:
-            return
-        kind = item.data(0, _ROLE_KIND)
+    def is_renaming(self) -> bool:
+        return self._rename_edit is not None and self._rename_edit.isVisible()
+
+    def node_capabilities(self, item: QTreeWidgetItem | None) -> NodeCapabilities:
+        """Single source of truth evaluating allowed actions for any tree row."""
+        if item is None or not _is_item_alive(item):
+            return NodeCapabilities()
+        kind = str(item.data(0, _ROLE_KIND) or "")
+        if kind in _NON_INTERACTIVE_KINDS:
+            return NodeCapabilities()
+        if kind == _RETRY_KIND:
+            return NodeCapabilities(retry=True)
+        if kind in _VIRTUAL_ROOT_KINDS:
+            return NodeCapabilities(expand_toggle=True, refresh=True)
+
+        section = str(item.data(0, _ROLE_SECTION) or "")
         path_str = str(item.data(0, _ROLE_PATH) or "")
-        if kind in _NON_INTERACTIVE_KINDS or kind in _VIRTUAL_ROOT_KINDS or kind == _RETRY_KIND or not path_str:
+        state = self.node_state(item)
+        is_known = bool(item.data(0, _ROLE_IS_KNOWN))
+        is_pin = self._is_pinned(path_str)
+        is_qa = section == "qa"
+        is_net = self._is_network_path(path_str, item)
+
+        if kind == "drive":
+            off = state in ("offline", "denied")
+            return NodeCapabilities(
+                open=not off,
+                expand_toggle=True,
+                copy_path=bool(path_str),
+                reveal_explorer=bool(path_str) and not off,
+                refresh=True,
+                retry=off,
+                properties=bool(path_str) and not off,
+                is_offline_or_denied=off,
+            )
+
+        if state == "missing":
+            return NodeCapabilities(
+                unpin=is_qa and is_pin,
+                unpin_remove=is_qa and not is_pin,
+                copy_path=bool(path_str),
+                refresh=True,
+                retry=True,
+                is_qa=is_qa,
+                is_missing=True,
+            )
+
+        if state in ("offline", "denied"):
+            return NodeCapabilities(
+                copy_path=bool(path_str),
+                retry=True,
+                refresh=True,
+                is_qa=is_qa,
+                is_offline_or_denied=True,
+            )
+
+        if is_known:
+            return NodeCapabilities(
+                open=True,
+                expand_toggle=True,
+                unpin=is_pin,
+                new_folder=True,
+                copy_path=bool(path_str),
+                reveal_explorer=bool(path_str),
+                refresh=True,
+                is_qa=is_qa,
+            )
+
+        if kind in ("network_share", "wsl_distro"):
+            return NodeCapabilities(
+                open=True,
+                expand_toggle=True,
+                pin=not is_pin,
+                unpin=is_pin,
+                copy_path=bool(path_str),
+                reveal_explorer=bool(path_str),
+                refresh=True,
+            )
+
+        # Custom Quick Access folder OR regular folder under pc/net/linux
+        return NodeCapabilities(
+            open=True,
+            expand_toggle=True,
+            pin=not is_pin,
+            unpin=is_pin,
+            new_folder=True,
+            rename=True,
+            delete_disk=True,
+            delete_perm=not is_net,
+            copy_path=bool(path_str),
+            reveal_explorer=bool(path_str),
+            refresh=True,
+            is_qa=is_qa,
+        )
+
+    def _confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        confirm_text: str = "Confirm",
+        danger: bool = False,
+    ) -> bool:
+        if self._confirm_fn is not None:
+            return bool(self._confirm_fn(title, message, confirm_text=confirm_text, danger=danger))
+        return ask_confirm(self, title, message, confirm_text=confirm_text, danger=danger)
+
+    def _push_undo(self, entry: dict) -> None:
+        self._undo_stack.append(entry)
+        if len(self._undo_stack) > 30:
+            self._undo_stack.pop(0)
+
+    def _remap_path_prefix(self, value: str, old_path: str, new_path: str) -> str:
+        val_norm = _norm_path_key(value)
+        old_norm = _norm_path_key(old_path)
+        if not val_norm or not old_norm:
+            return value
+        if val_norm == old_norm:
+            return new_path
+        prefix = old_norm.rstrip("\\/") + "\\"
+        if val_norm.startswith(prefix):
+            rel = value[len(old_path.rstrip("\\/")) :].lstrip("\\/")
+            return str(Path(new_path) / rel)
+        return value
+
+    def _apply_rename_in_tree(self, old_path: str, new_path: str) -> None:
+        old_norm = _norm_path_key(old_path)
+        new_name = Path(new_path).name
+
+        # Update expanded keys covering old_path and descendants
+        updated_exp: set[str] = set()
+        for k in self._expanded_keys:
+            if ":" in k and not k.startswith("__root__:"):
+                sec, p = k.split(":", 1)
+                if p == old_norm:
+                    updated_exp.add(f"{sec}:{_norm_path_key(new_path)}")
+                elif p.startswith(old_norm.rstrip("\\/") + "\\"):
+                    suffix = p[len(old_norm.rstrip("\\/")) :]
+                    updated_exp.add(f"{sec}:{_norm_path_key(new_path).rstrip(chr(92))}{suffix}")
+                else:
+                    updated_exp.add(k)
+            else:
+                updated_exp.add(k)
+        self._expanded_keys = updated_exp
+
+        # Update Quick Access metadata
+        for d in self._pinned:
+            remapped = self._remap_path_prefix(str(d.get("path") or ""), old_path, new_path)
+            if remapped != d.get("path"):
+                d["path"] = remapped
+                if _norm_path_key(remapped) == _norm_path_key(new_path):
+                    d["name"] = new_name
+        self._pinned_keys = {
+            _norm_path_key(d["path"]) for d in self._pinned if d.get("pinned", True)
+        }
+
+        # Update cached children keys referencing old_path or descendants
+        old_parent_key = _norm_path_key(str(Path(old_path).parent))
+        self._children_cache.pop(old_parent_key, None)
+        self._children_cache.pop(old_norm, None)
+
+        # Update live tree items matching old_path or descendants
+        def _walk_update(item: QTreeWidgetItem) -> None:
+            ps = str(item.data(0, _ROLE_PATH) or "")
+            if ps:
+                remapped = self._remap_path_prefix(ps, old_path, new_path)
+                if remapped != ps:
+                    item.setData(0, _ROLE_PATH, remapped)
+                    if _norm_path_key(remapped) == _norm_path_key(new_path):
+                        item.setText(0, new_name)
+                    base_tip = self._build_tooltip(
+                        item.text(0),
+                        remapped,
+                        kind=str(item.data(0, _ROLE_KIND) or "folder"),
+                        is_known=bool(item.data(0, _ROLE_IS_KNOWN)),
+                        is_custom_pin=bool(item.data(0, _ROLE_IS_CUSTOM_PIN)),
+                        drive_info=str(item.data(0, _ROLE_DRIVE_INFO) or ""),
+                    )
+                    item.setData(0, _ROLE_BASE_TOOLTIP, base_tip)
+                    item.setToolTip(0, base_tip)
+            for j in range(item.childCount()):
+                _walk_update(item.child(j))
+
+        self._items_by_path.clear()
+        self._items_by_node_key.clear()
+
+        def _reindex(item: QTreeWidgetItem) -> None:
+            ps = str(item.data(0, _ROLE_PATH) or "")
+            if ps and str(item.data(0, _ROLE_KIND) or "") not in _NON_INTERACTIVE_KINDS:
+                self._register_item_path(item, ps)
+            for j in range(item.childCount()):
+                _reindex(item.child(j))
+
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            _walk_update(top)
+            _reindex(top)
+
+        if self._current_path:
+            self._current_path = self._remap_path_prefix(self._current_path, old_path, new_path)
+
+    def _ensure_rename_widgets(self) -> tuple[_InlineRenameEdit, QLabel]:
+        if self._rename_edit is None:
+            ed = _InlineRenameEdit(self.tree.viewport())
+            ed.setObjectName("explorerRenameEdit")
+            ed.commit_requested.connect(self.commit_inline_rename)
+            ed.cancel_requested.connect(self.cancel_inline_rename)
+            ed.hide()
+            self._rename_edit = ed
+        if self._rename_err_label is None:
+            lbl = QLabel(self.tree.viewport())
+            lbl.setWordWrap(True)
+            lbl.hide()
+            self._rename_err_label = lbl
+        return self._rename_edit, self._rename_err_label
+
+    def start_inline_rename(self, item: QTreeWidgetItem) -> bool:
+        """Open inline rename editor on `item` if its capabilities allow rename."""
+        caps = self.node_capabilities(item)
+        if not caps.rename or not _is_item_alive(item):
+            return False
+        self.cancel_inline_rename(restore_focus=False)
+        self.tree._clear_typeahead()
+        self._rename_item = item
+        ed, err_lbl = self._ensure_rename_widgets()
+        vr = self.tree.visualRect(self.tree.indexFromItem(item))
+        icon_w = self.tree.iconSize().width() + 8
+        vw = self.tree.viewport().width()
+        x = min(max(2, vr.left() + icon_w), max(2, vw - 80)) if vr.isValid() else 24
+        y = max(0, vr.top() + 1) if vr.isValid() else 0
+        w = max(80, vw - x - 6)
+        h = max(20, (vr.height() - 2) if vr.isValid() else 22)
+        ed.setGeometry(x, y, w, h)
+        ed.setStyleSheet(
+            f"background-color: {self._colors['input_bg']}; "
+            f"color: {self._colors['text_strong']}; "
+            f"border: 1px solid {self._colors['primary']}; "
+            "border-radius: 2px; padding: 0px 4px;"
+        )
+        ed.setText(item.text(0))
+        ed.selectAll()
+        err_lbl.hide()
+        ed.show()
+        ed.setFocus()
+        return True
+
+    def cancel_inline_rename(self, *, restore_focus: bool = True) -> None:
+        self._rename_item = None
+        if self._rename_edit is not None:
+            self._rename_edit.hide()
+        if self._rename_err_label is not None:
+            self._rename_err_label.hide()
+        if restore_focus:
+            self.tree.setFocus()
+
+    def _show_rename_error(self, message: str) -> None:
+        ed, err_lbl = self._ensure_rename_widgets()
+        ed.setStyleSheet(
+            f"background-color: {self._colors['input_bg']}; "
+            f"color: {self._colors['text_strong']}; "
+            f"border: 1px solid {self._colors['dlg_danger']}; "
+            "border-radius: 2px; padding: 0px 4px;"
+        )
+        ed.setToolTip(message)
+        err_lbl.setText(message)
+        err_lbl.setStyleSheet(
+            f"background-color: {self._colors['dlg_danger_bg']}; "
+            f"color: {self._colors['dlg_danger']}; "
+            f"border: 1px solid {self._colors['dlg_danger_border']}; "
+            "border-radius: 3px; padding: 2px 6px; font-size: 7.5pt;"
+        )
+        g = ed.geometry()
+        err_lbl.setGeometry(g.x(), g.bottom() + 2, max(160, g.width()), 24)
+        err_lbl.adjustSize()
+        err_lbl.show()
+        err_lbl.raise_()
+
+    def commit_inline_rename(self) -> bool:
+        item = self._rename_item
+        ed = self._rename_edit
+        if item is None or ed is None or not _is_item_alive(item):
+            self.cancel_inline_rename()
+            return False
+        old_path = str(item.data(0, _ROLE_PATH) or "")
+        old_name = Path(old_path).name
+        new_name = ed.text()
+
+        # Collect sibling names for duplicate check
+        siblings: list[str] = []
+        parent_dir = Path(old_path).parent
+        try:
+            siblings = [p.name for p in parent_dir.iterdir()]
+        except OSError:
+            par_it = item.parent()
+            if par_it is not None:
+                siblings = [
+                    par_it.child(i).text(0)
+                    for i in range(par_it.childCount())
+                    if par_it.child(i) is not item
+                ]
+
+        ok, err = validate_windows_folder_name(new_name, siblings, current_name=old_name)
+        if not ok:
+            self._show_rename_error(err)
+            return False
+        if new_name == old_name:
+            self.cancel_inline_rename()
+            return True
+
+        new_path = str(parent_dir / new_name)
+        try:
+            if self._rename_fn is not None:
+                self._rename_fn(old_path, new_path)
+            else:
+                os.rename(old_path, new_path)
+        except OSError as exc:
+            self._show_rename_error(f"Rename failed: {exc}")
+            return False
+
+        self.cancel_inline_rename()
+        self._apply_rename_in_tree(old_path, new_path)
+        self._push_undo({"kind": "rename", "old_path": old_path, "new_path": new_path})
+        self.folder_renamed.emit(old_path, new_path)
+        self.fs_mutated.emit(str(parent_dir))
+        self.status_message.emit(f"Renamed '{old_name}' to '{new_name}'.")
+        return True
+
+    def create_new_folder(self, parent_item: QTreeWidgetItem) -> str | None:
+        caps = self.node_capabilities(parent_item)
+        if not caps.new_folder:
+            return None
+        parent_path = Path(str(parent_item.data(0, _ROLE_PATH) or ""))
+        new_name = next_new_folder_name(parent_path)
+        new_path = parent_path / new_name
+        try:
+            if self._mkdir_fn is not None:
+                self._mkdir_fn(new_path)
+            else:
+                new_path.mkdir(parents=False, exist_ok=False)
+        except OSError as exc:
+            self.status_message.emit(f"Could not create folder: {exc}")
+            return None
+        pkey = _norm_path_key(str(parent_path))
+        self._children_cache.pop(pkey, None)
+        self.refresh_node(parent_item)
+        parent_item.setExpanded(True)
+        self.fs_mutated.emit(str(parent_path))
+        self.status_message.emit(f"Created '{new_name}'.")
+        return str(new_path)
+
+    def copy_path(self, item: QTreeWidgetItem) -> bool:
+        caps = self.node_capabilities(item)
+        if not caps.copy_path:
+            return False
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        if not path_str:
+            return False
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(path_str)
+        self.status_message.emit(f"Copied path: {path_str}")
+        return True
+
+    def reveal_item(self, item: QTreeWidgetItem) -> None:
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        if not path_str:
+            return
+        fn = self._reveal_fn or reveal_in_windows_explorer
+        _ok, msg = fn(Path(path_str))
+        self.status_message.emit(msg)
+
+    def show_properties(self, item: QTreeWidgetItem) -> None:
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        if not path_str:
+            return
+        fn = self._properties_fn or open_windows_properties
+        _ok, msg = fn(Path(path_str))
+        self.status_message.emit(msg)
+
+    def toggle_pin(
+        self,
+        item_or_path: QTreeWidgetItem | str,
+        *,
+        pin: bool,
+        record_undo: bool = True,
+    ) -> None:
+        path_str = (
+            item_or_path
+            if isinstance(item_or_path, str)
+            else str(item_or_path.data(0, _ROLE_PATH) or "")
+        )
+        if not path_str:
             return
         p = Path(path_str)
-        menu = QMenu(self)
-        pinned = self._is_pinned(path_str)
-        if pinned:
-            a_pin = menu.addAction(lucide_icon("x", size=14), "Unpin from Quick Access")
+        if self._pin_op_fn is not None:
+            ok, msg = self._pin_op_fn(p, pin)
+            if ok:
+                pkey = _norm_path_key(path_str)
+                if pin:
+                    self._pinned_keys.add(pkey)
+                else:
+                    self._pinned_keys.discard(pkey)
+                if record_undo:
+                    self._push_undo({"kind": "pin", "path": path_str, "was_pinned": not pin})
+            self.status_message.emit(msg)
+            return
+        if record_undo:
+            self._push_undo({"kind": "pin", "path": path_str, "was_pinned": not pin})
+        self._shell_pool.start(_PinOpTask(p, pin, self._cancel_event, self._pin_signals))
+
+    def _remove_qa_entry_locally(self, item: QTreeWidgetItem) -> None:
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        pkey = _norm_path_key(path_str)
+        was_pinned = self._is_pinned(path_str)
+        self._pinned = [d for d in self._pinned if _norm_path_key(str(d.get("path") or "")) != pkey]
+        self._pinned_keys.discard(pkey)
+        self._reconcile_quick_access_and_linux()
+        if was_pinned:
+            self.toggle_pin(path_str, pin=False, record_undo=True)
         else:
-            a_pin = menu.addAction(lucide_icon("plus", size=14), "Pin to Quick Access")
-        a_open = menu.addAction(lucide_icon("external-link", size=14), "Open in File Explorer")
-        a_refresh = menu.addAction(lucide_icon("refresh-cw", size=14), "Refresh Pinned List")
-        chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
-        if chosen is a_pin:
-            self._shell_pool.start(_PinOpTask(p, not pinned, self._cancel_event, self._pin_signals))
-        elif chosen is a_open:
-            open_in_default_app(p)
-        elif chosen is a_refresh:
+            self.status_message.emit(f"Removed '{Path(path_str).name or path_str}' from Quick Access.")
+
+    def delete_item(
+        self,
+        item: QTreeWidgetItem,
+        *,
+        permanent: bool = False,
+        from_key: bool = False,
+    ) -> bool:
+        caps = self.node_capabilities(item)
+        path_str = str(item.data(0, _ROLE_PATH) or "")
+        if not path_str:
+            return False
+
+        # Safe Delete key rule: on Quick Access rows, Del ONLY unpins/removes from QA (never deletes from disk!)
+        if from_key and caps.is_qa and not permanent:
+            if caps.unpin:
+                self.toggle_pin(item, pin=False, record_undo=True)
+                return True
+            if caps.unpin_remove or caps.pin:
+                self._remove_qa_entry_locally(item)
+                return True
+            return False
+
+        if permanent:
+            if not caps.delete_perm:
+                return False
+            name = Path(path_str).name or path_str
+            if not self._confirm(
+                "Permanently Delete Folder?",
+                f"Permanently delete '{name}' and all its contents from disk?\n\nThis cannot be undone.",
+                confirm_text="Delete Permanently",
+                danger=True,
+            ):
+                return False
+            try:
+                if self._perm_delete_fn is not None:
+                    self._perm_delete_fn(Path(path_str))
+                else:
+                    shutil.rmtree(path_str)
+            except OSError as exc:
+                self.status_message.emit(f"Permanent delete failed: {exc}")
+                return False
+            self._after_folder_deleted(item, path_str, f"Permanently deleted '{name}'.")
+            return True
+
+        if not caps.delete_disk:
+            return False
+        name = Path(path_str).name or path_str
+        if not self._confirm(
+            "Move Folder to Recycle Bin?",
+            f"Move '{name}' to the Windows Recycle Bin?\n\nYou can restore it later from the Recycle Bin.",
+            confirm_text="Move to Recycle Bin",
+            danger=True,
+        ):
+            return False
+        fn = self._recycle_fn or send_folder_to_recycle_bin
+        ok, msg = fn(Path(path_str))
+        if not ok:
+            self.status_message.emit(msg)
+            return False
+        self._after_folder_deleted(item, path_str, msg)
+        return True
+
+    def _after_folder_deleted(self, item: QTreeWidgetItem, deleted_path: str, msg: str) -> None:
+        parent_path = str(Path(deleted_path).parent)
+        parent_item = item.parent() if _is_item_alive(item) else None
+        del_norm = _norm_path_key(deleted_path)
+        self._children_cache.pop(_norm_path_key(parent_path), None)
+        self._children_cache.pop(del_norm, None)
+
+        # Navigate safely to nearest surviving parent if active folder or ancestor was deleted
+        cur_norm = _norm_path_key(self._current_path)
+        fallback_parent = ""
+        if cur_norm and (cur_norm == del_norm or cur_norm.startswith(del_norm.rstrip("\\/") + "\\")):
+            fallback_parent = parent_path
+            self._current_path = parent_path
+
+        if parent_item is not None and _is_item_alive(parent_item):
+            self.refresh_node(parent_item)
+        else:
+            self._reconcile_quick_access_and_linux()
+        self.folder_deleted.emit(deleted_path, fallback_parent)
+        self.fs_mutated.emit(parent_path)
+        self.status_message.emit(msg)
+
+    def undo_last_action(self) -> bool:
+        """Focus-scoped Undo stack for safe reversible Explorer ops (rename, pin/unpin)."""
+        if not self._undo_stack:
+            self.status_message.emit("Nothing to undo in Explorer.")
+            return False
+        op = self._undo_stack.pop()
+        kind = op.get("kind")
+        if kind == "rename":
+            old_path = str(op["old_path"])
+            new_path = str(op["new_path"])
+            try:
+                if self._rename_fn is not None:
+                    self._rename_fn(new_path, old_path)
+                else:
+                    os.rename(new_path, old_path)
+            except OSError as exc:
+                self.status_message.emit(f"Undo rename failed: {exc}")
+                return False
+            self._apply_rename_in_tree(new_path, old_path)
+            self.folder_renamed.emit(new_path, old_path)
+            self.fs_mutated.emit(str(Path(old_path).parent))
+            self.status_message.emit(f"Undid rename: restored '{Path(old_path).name}'.")
+            return True
+        if kind == "pin":
+            path_str = str(op["path"])
+            was_pinned = bool(op["was_pinned"])
+            self.toggle_pin(path_str, pin=was_pinned, record_undo=False)
+            self.status_message.emit(
+                f"Undid: {'pinned' if was_pinned else 'unpinned'} '{Path(path_str).name}'."
+            )
+            return True
+        return False
+
+    def build_context_menu(self, item: QTreeWidgetItem | None) -> tuple[QMenu, dict[str, object]]:
+        """Build a capability-aware context menu for `item` (or panel menu if empty area)."""
+        menu = QMenu(self)
+        actions: dict[str, object] = {}
+
+        if item is None or not _is_item_alive(item) or str(item.data(0, _ROLE_KIND) or "") in _NON_INTERACTIVE_KINDS:
+            actions["refresh_all"] = menu.addAction(lucide_icon("refresh-cw", size=14), "Refresh All\tF5")
+            actions["collapse_all"] = menu.addAction(lucide_icon("chevrons-down-up", size=14), "Collapse All")
+            actions["reveal_active"] = menu.addAction(lucide_icon("locate-fixed", size=14), "Reveal Active Folder")
+            return menu, actions
+
+        caps = self.node_capabilities(item)
+        kind = str(item.data(0, _ROLE_KIND) or "")
+
+        if kind == _RETRY_KIND:
+            actions["retry"] = menu.addAction(lucide_icon("rotate-ccw", size=14), "Retry")
+            return menu, actions
+
+        if kind in _VIRTUAL_ROOT_KINDS:
+            exp_lbl = "Collapse" if item.isExpanded() else "Expand"
+            actions["expand_toggle"] = menu.addAction(lucide_icon("folder-open", size=14), exp_lbl)
+            actions["refresh_all"] = menu.addAction(lucide_icon("refresh-cw", size=14), "Refresh\tF5")
+            return menu, actions
+
+        # Open
+        a_open = menu.addAction(lucide_icon("folder-open", size=14), "Open\tEnter")
+        a_open.setEnabled(caps.open)
+        actions["open"] = a_open
+
+        if caps.retry:
+            a_retry = menu.addAction(lucide_icon("rotate-ccw", size=14), "Retry")
+            actions["retry"] = a_retry
+
+        # Pin / Unpin (clearly separated from filesystem delete!)
+        if caps.pin or caps.unpin or caps.unpin_remove:
+            menu.addSeparator()
+            if caps.unpin:
+                actions["unpin"] = menu.addAction(lucide_icon("x", size=14), "Unpin from Quick Access")
+            elif caps.unpin_remove:
+                actions["unpin_remove"] = menu.addAction(lucide_icon("x", size=14), "Remove from Quick Access")
+            elif caps.pin:
+                actions["pin"] = menu.addAction(lucide_icon("pin", size=14), "Pin to Quick Access")
+
+        menu.addSeparator()
+        if kind != "drive":
+            a_new = menu.addAction(lucide_icon("folder-plus", size=14), "New Folder")
+            a_new.setEnabled(caps.new_folder)
+            actions["new_folder"] = a_new
+
+            a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename…\tF2")
+            a_ren.setEnabled(caps.rename)
+            actions["rename"] = a_ren
+
+        a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy Path\tCtrl+Shift+C")
+        a_copy.setEnabled(caps.copy_path)
+        actions["copy_path"] = a_copy
+
+        a_rev = menu.addAction(lucide_icon("external-link", size=14), "Reveal in Windows Explorer")
+        a_rev.setEnabled(caps.reveal_explorer)
+        actions["reveal_explorer"] = a_rev
+
+        a_ref = menu.addAction(lucide_icon("refresh-cw", size=14), "Refresh\tF5")
+        a_ref.setEnabled(caps.refresh)
+        actions["refresh"] = a_ref
+
+        if caps.properties:
+            actions["properties"] = menu.addAction(lucide_icon("info", size=14), "Properties")
+
+        if kind != "drive":
+            menu.addSeparator()
+            del_lbl = (
+                "Delete Folder (Recycle Bin)…" if caps.is_qa else "Delete (Recycle Bin)…\tDel"
+            )
+            a_del = menu.addAction(lucide_icon("trash", size=14), del_lbl)
+            a_del.setEnabled(caps.delete_disk)
+            actions["delete_disk"] = a_del
+
+        return menu, actions
+
+    def _dispatch_context_action(
+        self,
+        item: QTreeWidgetItem | None,
+        chosen: object,
+        actions: dict[str, object],
+    ) -> None:
+        if chosen is None:
+            return
+        if chosen is actions.get("refresh_all"):
             self.refresh_all()
+        elif chosen is actions.get("collapse_all"):
+            self.collapse_all()
+        elif chosen is actions.get("reveal_active"):
+            self.reveal_active()
+        elif item is None or not _is_item_alive(item):
+            return
+        elif chosen is actions.get("open"):
+            self.activate_item(item)
+        elif chosen is actions.get("expand_toggle"):
+            item.setExpanded(not item.isExpanded())
+        elif chosen is actions.get("retry"):
+            target = item.parent() if str(item.data(0, _ROLE_KIND) or "") == _RETRY_KIND else item
+            if target is not None:
+                self.refresh_node(target)
+        elif chosen is actions.get("pin"):
+            self.toggle_pin(item, pin=True)
+        elif chosen is actions.get("unpin"):
+            self.toggle_pin(item, pin=False)
+        elif chosen is actions.get("unpin_remove"):
+            self._remove_qa_entry_locally(item)
+        elif chosen is actions.get("new_folder"):
+            self.create_new_folder(item)
+        elif chosen is actions.get("rename"):
+            self.start_inline_rename(item)
+        elif chosen is actions.get("copy_path"):
+            self.copy_path(item)
+        elif chosen is actions.get("reveal_explorer"):
+            self.reveal_item(item)
+        elif chosen is actions.get("refresh"):
+            self.refresh_node(item)
+        elif chosen is actions.get("properties"):
+            self.show_properties(item)
+        elif chosen is actions.get("delete_disk"):
+            self.delete_item(item, permanent=False, from_key=False)
+
+    def _show_context_menu_at(self, item: QTreeWidgetItem | None, pos: QPoint) -> None:
+        self._context_target_item = (
+            item if (item is not None and _is_item_alive(item) and item is not self._active_item) else None
+        )
+        self.tree.viewport().update()
+        menu, actions = self.build_context_menu(item)
+        try:
+            chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
+        finally:
+            self._context_target_item = None
+            self.tree.viewport().update()
+            self.tree.setFocus()
+        self._dispatch_context_action(item, chosen, actions)
+
+    def _on_context_menu(self, pos) -> None:
+        item = self.tree.itemAt(pos)
+        self._show_context_menu_at(item, pos)
 
     def _on_pin_op_done(self, ok: bool, msg: str) -> None:
         if self._shutting_down:
