@@ -1027,6 +1027,7 @@ class MainWindow(QMainWindow):
         self._quick_preview_source: str = ""  # "" | "browser" | "workspace"
         self._quick_preview_ws_row_id: str = ""
         self.inspector._large_overlay.step_requested.connect(self._step_quick_preview)
+        self.inspector._large_overlay.jump_requested.connect(self._jump_quick_preview)
         self.inspector._large_overlay.closed.connect(self._on_quick_preview_closed)
         self.explorer.file_activated.connect(self._on_file_activated)
         self.explorer.workspace_add_requested.connect(self._on_explorer_ws_add)
@@ -2784,6 +2785,30 @@ class MainWindow(QMainWindow):
         if cur < 0:
             cur = 0
         nxt = max(0, min(len(paths) - 1, cur + int(delta)))
+        self.explorer._sel_anchor = nxt
+        self.explorer._select_row_set({nxt}, current=nxt)
+        self._open_quick_preview(str(paths[nxt]))
+
+    def _jump_quick_preview(self, target: str) -> None:
+        if not getattr(self, "_qp_active", False):
+            return
+        want_last = target == "last"
+        if getattr(self, "_quick_preview_source", "") == "workspace":
+            order = list(self.workspace._selection_order)
+            if not order:
+                return
+            nxt_id = order[-1] if want_last else order[0]
+            self.workspace._selected_row_ids = {nxt_id}
+            self.workspace._selection_anchor_id = nxt_id
+            self.workspace._focused_row_id = nxt_id
+            self.workspace._sync_card_selection_visuals()
+            self.workspace._ensure_card_visible(nxt_id)
+            self._open_workspace_quick_preview(nxt_id)
+            return
+        paths = self.explorer.visible_paths()
+        if not paths:
+            return
+        nxt = len(paths) - 1 if want_last else 0
         self.explorer._sel_anchor = nxt
         self.explorer._select_row_set({nxt}, current=nxt)
         self._open_quick_preview(str(paths[nxt]))

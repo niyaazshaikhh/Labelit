@@ -20,6 +20,7 @@ class LargePreviewOverlay(QWidget):
     opened = Signal(str)  # safe title (basename only)
     closed = Signal()
     step_requested = Signal(int)  # -1 prev, +1 next
+    jump_requested = Signal(str)  # "first" | "last"
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -32,6 +33,11 @@ class LargePreviewOverlay(QWidget):
         self._fallback_text = "No preview available"
         self._zoom = 1.0
         self._pinch_accum = 0.0
+        self._panning = False
+        self._pan_moved = False
+        self._pan_start_pos = QPoint()
+        self._pan_start_h = 0
+        self._pan_start_v = 0
         self._eff_theme = "dark"
         self._colors = theme_colors("dark")
 
@@ -63,6 +69,8 @@ class LargePreviewOverlay(QWidget):
         self.img_scroll.viewport().setStyleSheet("background: transparent;")
         self.img_label = QLabel()
         self.img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.img_label.installEventFilter(self)
+        self.img_scroll.viewport().installEventFilter(self)
         self.img_scroll.setWidget(self.img_label)
         lay.addWidget(self.img_scroll, 8)
         lay.addStretch(1)
@@ -109,6 +117,8 @@ class LargePreviewOverlay(QWidget):
         self._pixmap = pixmap
         self._fallback_text = fallback_text or "No preview available"
         self._zoom = 1.0
+        self._reset_pan_state()
+        self._reset_scrollbars()
         safe_title = Path(title).name if title and ("\\" in title or "/" in title) else (title or "").strip()
         self.title_label.setText(safe_title)
         self.title_label.setVisible(bool(safe_title))
@@ -124,12 +134,35 @@ class LargePreviewOverlay(QWidget):
         self.activateWindow()
         self.opened.emit(safe_title)
 
+    def _can_pan(self) -> bool:
+        hb = self.img_scroll.horizontalScrollBar()
+        vb = self.img_scroll.verticalScrollBar()
+        return self._zoom > 1.001 or hb.maximum() > 0 or vb.maximum() > 0
+
+    def _update_pan_cursor(self) -> None:
+        if self._panning:
+            self.img_label.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._can_pan():
+            self.img_label.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.img_label.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def _reset_pan_state(self) -> None:
+        self._panning = False
+        self._pan_moved = False
+        self._update_pan_cursor()
+
+    def _reset_scrollbars(self) -> None:
+        self.img_scroll.horizontalScrollBar().setValue(0)
+        self.img_scroll.verticalScrollBar().setValue(0)
+
     def zoom_level(self) -> float:
         return self._zoom
 
     def set_zoom(self, factor: float) -> float:
         self._zoom = max(0.25, min(8.0, float(factor)))
         self._render_scaled()
+        self._update_pan_cursor()
         pct = f"{int(round(self._zoom * 100))}%"
         txt = f"{self._status_text}  ·  {pct}" if self._status_text else pct
         self.status_label.setText(txt)
@@ -144,15 +177,34 @@ class LargePreviewOverlay(QWidget):
 
     def zoom_reset(self) -> float:
         self._zoom = 1.0
+        self._reset_pan_state()
         self._render_scaled()
+        self._reset_scrollbars()
         self.set_status(self._status_text)
         return self._zoom
 
-    def update_pixmap(self, pixmap: QPixmap, status_text: str = "") -> None:
+    def toggle_fit_zoom(self) -> float:
+        if self._zoom > 1.001:
+            return self.zoom_reset()
+        return self.set_zoom(2.0)
+
+    def update_pixmap(self, pixmap: QPixmap, status_text: str = "", *, keep_zoom: bool = False) -> None:
         self._pixmap = pixmap
+        if not keep_zoom:
+            self._zoom = 1.0
+            self._reset_pan_state()
+            self._reset_scrollbars()
         if status_text:
-            self.set_status(status_text)
+            self._status_text = status_text
+        if keep_zoom and self._zoom > 1.001:
+            pct = f"{int(round(self._zoom * 100))}%"
+            txt = f"{self._status_text}  ·  {pct}" if self._status_text else pct
+            self.status_label.setText(txt)
+            self.status_label.setVisible(True)
+        else:
+            self.set_status(self._status_text)
         self._render_scaled()
+        self._update_pan_cursor()
 
     def set_status(self, text: str) -> None:
         self._status_text = text
@@ -175,6 +227,37 @@ class LargePreviewOverlay(QWidget):
         )
         self.img_label.setPixmap(scaled)
         self.img_label.resize(scaled.size() + QSize(18, 18))
+        self._update_pan_cursor()
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        if obj in (self.img_label, self.img_scroll.viewport()):
+            et = event.type()
+            if et == QEvent.Type.MouseButtonDblClick and obj is self.img_label:
+                if isinstance(event, QMouseEvent) and event.button() == Qt.MouseButton.LeftButton:
+                    self.toggle_fit_zoom()
+                    return True
+            if et == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+                if event.button() == Qt.MouseButton.LeftButton and self._can_pan():
+                    hb = self.img_scroll.horizontalScrollBar()
+                    vb = self.img_scroll.verticalScrollBar()
+                    self._panning = True
+                    self._pan_moved = False
+                    self._pan_start_pos = event.globalPosition().toPoint()
+                    self._pan_start_h = hb.value()
+                    self._pan_start_v = vb.value()
+                    self._update_pan_cursor()
+                    return True
+            if et == QEvent.Type.MouseMove and self._panning and isinstance(event, QMouseEvent):
+                delta = event.globalPosition().toPoint() - self._pan_start_pos
+                if delta.manhattanLength() >= 3:
+                    self._pan_moved = True
+                self.img_scroll.horizontalScrollBar().setValue(self._pan_start_h - delta.x())
+                self.img_scroll.verticalScrollBar().setValue(self._pan_start_v - delta.y())
+                return True
+            if et == QEvent.Type.MouseButtonRelease and self._panning:
+                self._reset_pan_state()
+                return True
+        return super().eventFilter(obj, event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         from PySide6.QtGui import QColor, QPainter
@@ -188,11 +271,26 @@ class LargePreviewOverlay(QWidget):
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         # Clicking anywhere outside the image card (or on Close) closes the overlay
         pt = event.position().toPoint()
-        if not self.img_scroll.geometry().contains(pt) and not self.close_btn.geometry().contains(pt):
+        if not self._panning and not self.img_scroll.geometry().contains(pt) and not self.close_btn.geometry().contains(pt):
             self.close_overlay()
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._panning:
+            self._reset_pan_state()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._reset_pan_state()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._reset_pan_state()
+        super().hideEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -227,6 +325,14 @@ class LargePreviewOverlay(QWidget):
             self.step_requested.emit(1)
             event.accept()
             return
+        if key == Qt.Key.Key_Home and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            self.jump_requested.emit("first")
+            event.accept()
+            return
+        if key == Qt.Key.Key_End and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            self.jump_requested.emit("last")
+            event.accept()
+            return
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             if event.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
                 self.zoom_in()
@@ -243,6 +349,9 @@ class LargePreviewOverlay(QWidget):
         super().keyPressEvent(event)
 
     def close_overlay(self) -> None:
+        self._reset_pan_state()
+        self._reset_scrollbars()
+        self._zoom = 1.0
         self.hide()
         # Release full-resolution pixmap immediately so heavy images don't linger in RAM
         self._pixmap = QPixmap()
