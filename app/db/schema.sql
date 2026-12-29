@@ -290,3 +290,16 @@ CREATE TABLE IF NOT EXISTS index_jobs (
     error_code TEXT,
     error_message TEXT NOT NULL DEFAULT ''
 );
+
+-- Workflow Canvas (mapping only — never executes or modifies real files)
+CREATE TABLE IF NOT EXISTS workflows (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 1,
+    viewport_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflows_workspace ON workflows(workspace_id);

@@ -213,3 +213,25 @@ See [LABELS_SCHEMA.md](LABELS_SCHEMA.md) for the draft `labels.jsonl` export con
 2. **ALWAYS IN SYNC:** Any change must appear everywhere at once without manual refresh or restart — status, names, notes, tags, custom fields, workspaces, jobs, `@` links, counts, title bar, and files renamed, moved, or deleted in Windows Explorer.
    - Route broadcasts through one shared `AppEventBus` (`app/ui/event_bus.py`) so every view listens to one source of truth instead of keeping stale copies.
    - Coalesce/debounce refreshes (and refresh hidden views lazily when shown) so typing and large folders stay instant.
+
+## Workflow Canvas Feature Plan (10 Phases — Mapping Only, Never Executes)
+- **Purpose:** Visual n8n-inspired canvas inside Labelit's main window (like the image editor, with `Done` and `Esc`, keeping menu bar, status bar, and taskbar visible) to **map** the real production workflow by linking files, steps, decisions, rework loops, and notes. **Never executes, automates, moves, renames, or modifies real files.**
+- **Entry point:** A node-connection icon beside the workspace name (with tooltip `"Workflow Canvas"`). Title bar updates to `Labelit - Workflow: <name>` while open and restores on close.
+- **Library choice & licence:** Built directly on **PySide6 (`QtWidgets.QGraphicsView` / `QGraphicsScene`, LGPL-3.0)** — already installed, 100% offline, hardware-friendly, zero new dependencies, matches Dark Modern / Light themes and UI zoom natively, and stays fast even with hundreds of nodes.
+- **Data storage (SQLite, same DB & backups):**
+  - `workflows(id, workspace_id, name, is_default, viewport_json, created_at, updated_at)`
+  - `workflow_nodes(id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, x, y, width, height, meta_json, updated_at)`
+  - `workflow_edges(id, workflow_id, source_node_id, source_port, target_node_id, target_port, label, note, style_json, updated_at)`
+  - `workflow_groups(id, workflow_id, title, color, x, y, width, height, updated_at)`
+- **Standing rules applied:** Dark Modern / Light via `theme.py` & `dialog_base.py`; **Icons First**; **Always in Sync** via `AppEventBus` (status dots, missing/renamed flags, names, `@` links, counts, title bar); fast startup (lazy-loaded when opened), bounded thumbnails, and smooth pan/zoom.
+- **Build phases (one at a time, test + commit + stop for OK after each):**
+  1. **Canvas shell:** Open/close inside app window (`Done` / `Esc`), workspace icon button, dot grid, smooth pan & zoom, Fit-to-view, empty state, and debounced autosave (plus dynamic title bar).
+  2. **File nodes:** Add from active Workspace, Files list, or Windows Explorer drag-and-drop (paths only), with cached thumbnails, Windows shell fallback icons, and status dots.
+  3. **Connections:** Drag between input/output ports to connect, reconnect an existing end, delete, curved directional Bézier arrows with arrowheads, and highlight on hover/select.
+  4. **Edge labels & notes:** Click any connection to edit its short label (e.g., `"approved, send to Dai"`) and detailed note inline/in the details panel; autosaves cleanly.
+  5. **Step nodes, decisions & rework loops:** Design, Approval, Dai, Punch, Sheet, custom step nodes, sticky notes, decision branches (`OK` / `Changes`), and dashed rework loop edges back to earlier steps.
+  6. **Editing:** Multi-select (rubber-band / Ctrl / Shift), copy, paste, duplicate, undo/redo (bounded), align/distribute, and visual named node groups/frames.
+  7. **Navigation & power tools:** Collapsible minimap corner overlay, live node/edge search (zooms to match), simple auto-arrange layout (left-to-right layered DAG), right-click menus, and editable keyboard shortcuts.
+  8. **Details & live sync:** Collapsible right details panel for selected node/edge/note, `@` references inside notes, live status sync from `AppEventBus`, and clear warning badges when a linked file is missing or renamed (with hash-based relink).
+  9. **Templates, multi-workflow & Jobs:** Built-in starter templates (e.g., *Tag: Design → Dai → Punch → Sheet*), multiple named workflows per workspace (create/rename/duplicate/delete), and link/open a Job as a workflow.
+  10. **Export & scale:** Export PNG picture, PDF diagram (vector/high-res), `prompt.md`, and `labels.jsonl` containing every node, group, edge, label, and note (compatible with References & Resources modes); benchmark & optimize for 300+ nodes.

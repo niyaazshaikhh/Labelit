@@ -361,7 +361,7 @@ class _ZoomEventFilter(QObject):
         if etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
             if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
                 return False
-            if self.win.is_editor_active():
+            if self.win.is_editor_active() or self.win.is_workflow_active():
                 return False
             overlay = getattr(self.win.inspector, "_large_overlay", None)
             if overlay is not None and overlay.isVisible():
@@ -381,7 +381,7 @@ class _ZoomEventFilter(QObject):
         if etype == QEvent.Type.NativeGesture and isinstance(event, QNativeGestureEvent):
             if event.gestureType() != Qt.NativeGestureType.ZoomNativeGesture:
                 return False
-            if self.win.is_editor_active():
+            if self.win.is_editor_active() or self.win.is_workflow_active():
                 return False
             overlay = getattr(self.win.inspector, "_large_overlay", None)
             if overlay is not None and overlay.isVisible():
@@ -631,6 +631,7 @@ class MainWindow(QMainWindow):
         self.center_stack.addWidget(search_view)         # 2: Search
         self.center_stack.addWidget(links_view)          # 3: Links
         self.center_stack.addWidget(self.shot_editor)    # 4: Screenshot / Image Editor
+        self._workflow_canvas = None  # Lazy-loaded at index 5 on first open
 
         # RIGHT COLUMN: Workspace-owned panel (title, @-note, labels, Export buttons)
         self.workspace_inspector = WorkspaceInspectorPane(self.store, self.thumbnails)
@@ -651,6 +652,7 @@ class MainWindow(QMainWindow):
         self.bus.folder_fs_changed.connect(self._bus_on_folder_fs_changed)
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
+        self.workspace_inspector.workflow_requested.connect(self._open_workflow_canvas)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
         self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
         self.workspace_inspector.tag_suggestion_delete_requested.connect(self._on_delete_tag_suggestion)
@@ -1506,7 +1508,13 @@ class MainWindow(QMainWindow):
             self.inspector.set_link_color(colors["link_fg"])
             if hasattr(self, "workspace_inspector"):
                 self.workspace_inspector.set_link_color(colors["link_fg"])
+                if hasattr(self.workspace_inspector, "workflow_btn"):
+                    self.workspace_inspector.workflow_btn.setIcon(
+                        lucide_icon("workflow", color=colors["link_fg"], size=15)
+                    )
                 self._apply_menu_icons()
+            if getattr(self, "_workflow_canvas", None) is not None:
+                self._workflow_canvas.apply_theme()
             if hasattr(self, "home_layout_action"):
                 ic_sz = max(12, int(round(14 * ui_scale)))
                 self.home_layout_action.setIcon(lucide_icon("house", size=ic_sz))
@@ -1524,6 +1532,8 @@ class MainWindow(QMainWindow):
             return "overlay"
         if self.is_editor_active():
             return "editor"
+        if self.is_workflow_active():
+            return "workflow"
         w = QApplication.widgetAt(QCursor.pos())
         if w is not None and self.center_stack.currentIndex() == 0:
             if w is self.explorer or self.explorer.isAncestorOf(w):
@@ -1549,6 +1559,17 @@ class MainWindow(QMainWindow):
             else:
                 c.fit_to_view()
             self._show_zoom_badge(f"Image {int(round(c._zoom * 100))}%")
+            return target
+        if target == "workflow" and self._workflow_canvas is not None:
+            wc = self._workflow_canvas
+            if action == "in":
+                z = wc.zoom_in()
+            elif action == "out":
+                z = wc.zoom_out()
+            else:
+                wc.fit_to_view()
+                z = wc.view.zoom_level()
+            self._show_zoom_badge(f"Canvas {int(round(z * 100))}%")
             return target
         if target == "files":
             cur = self.explorer.thumb_scale()
@@ -1720,7 +1741,7 @@ class MainWindow(QMainWindow):
 
     def _sync_restore_strips(self) -> None:
         """Keep a clickable restore strip visible for any hidden main panel (except inside Editor)."""
-        editing = self.is_editor_active()
+        editing = self.is_editor_active() or self.is_workflow_active()
         if editing:
             self.left_restore_strip.setVisible(False)
             self.ws_restore_strip.setVisible(False)
@@ -1777,17 +1798,17 @@ class MainWindow(QMainWindow):
             self.config.save(self.data_paths["root"])
 
     def _toggle_folders_panel(self, visible: bool) -> None:
-        if self.is_editor_active():
+        if self.is_editor_active() or self.is_workflow_active():
             return
         self._apply_panel_visibility(left=bool(visible))
 
     def _toggle_workspace_panel(self, visible: bool) -> None:
-        if self.is_editor_active():
+        if self.is_editor_active() or self.is_workflow_active():
             return
         self._apply_panel_visibility(workspace=bool(visible))
 
     def _toggle_labels_panel(self, visible: bool) -> None:
-        if self.is_editor_active():
+        if self.is_editor_active() or self.is_workflow_active():
             return
         self._apply_panel_visibility(right=bool(visible))
 
@@ -1818,6 +1839,15 @@ class MainWindow(QMainWindow):
             )
             self.setWindowTitle(f"Labelit - {part}")
             return
+        if self.is_workflow_active():
+            wf_live = self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=True)
+            wf_name = (
+                wf_live
+                or self._safe_title_part(self._workflow_canvas.workflow_name(), strip_path=True)
+                or "Workflow"
+            )
+            self.setWindowTitle(f"Labelit - Workflow: {wf_name}")
+            return
         view_names = {1: "Jobs", 2: "Search", 3: "Links"}
         if idx in view_names:
             self.setWindowTitle(f"Labelit - {view_names[idx]}")
@@ -1827,8 +1857,15 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Labelit - {ws_name}")
 
     def _switch_center_view(self, index: int) -> None:
-        """Safely transition between middle views; always restores panels when leaving Editor."""
+        """Safely transition between middle views; always restores panels when leaving Editor/Workflow."""
         cur = self.center_stack.currentIndex()
+        if self.is_workflow_active() and index != cur:
+            self._workflow_canvas.flush_save()
+            self.center_stack.setCurrentIndex(index)
+            self._restore_pre_editor_state()
+            self._update_counts(len(self.explorer.selected_file_paths()))
+            self._sync_window_title()
+            return
         if cur == 4 and index != 4:
             self.shot_editor.flush_meta()
             self.shot_editor.release_images()
@@ -1856,6 +1893,8 @@ class MainWindow(QMainWindow):
             self.shot_editor.release_images()
             self.act_refresh.setEnabled(True)
             self.menu_annotate.menuAction().setVisible(False)
+        if self.is_workflow_active():
+            self._workflow_canvas.flush_save()
         self._pre_editor_state = None
         self.center_stack.setCurrentIndex(0)
         self._apply_panel_visibility(left=True, workspace=True, right=True, persist=True)
@@ -1937,6 +1976,15 @@ class MainWindow(QMainWindow):
         self._sync_restore_strips()
 
     def return_to_files(self) -> None:
+        if self.is_workflow_active():
+            self._workflow_canvas.flush_save()
+            self.act_refresh.setEnabled(True)
+            self.menu_annotate.menuAction().setVisible(False)
+            self.center_stack.setCurrentIndex(0)
+            self._restore_pre_editor_state()
+            self._update_counts(len(self.explorer.selected_file_paths()))
+            self._sync_window_title()
+            return
         was_editor = self.center_stack.currentIndex() == 4
         if was_editor:
             self.shot_editor.flush_meta()
@@ -1974,6 +2022,62 @@ class MainWindow(QMainWindow):
     def is_editor_active(self) -> bool:
         return self.center_stack.currentIndex() == 4
 
+    def is_workflow_active(self) -> bool:
+        wc = getattr(self, "_workflow_canvas", None)
+        return wc is not None and self.center_stack.currentWidget() is wc
+
+    def _ensure_workflow_canvas(self):
+        if self._workflow_canvas is None:
+            from app.ui.workflow_canvas import WorkflowCanvasPane
+
+            wc = WorkflowCanvasPane(self.store, self)
+            wc.closed.connect(self.return_to_files)
+            wc.status_hint.connect(self._on_workflow_status_hint)
+            self._workflow_canvas = wc
+            self.center_stack.addWidget(wc)  # index 5
+        return self._workflow_canvas
+
+    def _on_workflow_status_hint(self, text: str) -> None:
+        if self.is_workflow_active():
+            self.count_label.setText(text)
+
+    def _open_workflow_canvas(self) -> None:
+        """Open the n8n-inspired Workflow Canvas inside the main window (mapping only)."""
+        self.workspace_inspector.flush_save()
+        self.inspector.flush_save()
+        if self.center_stack.currentIndex() == 4:
+            self.shot_editor.flush_meta()
+            self.shot_editor.release_images()
+            self.menu_annotate.menuAction().setVisible(False)
+        if self._pre_editor_state is None:
+            self._pre_editor_state = {
+                "left_visible": not self.left_panel.isHidden(),
+                "workspace_visible": not self.workspace.isHidden(),
+                "right_visible": not self.right_panel.isHidden(),
+                "splitter_sizes": self.splitter.sizes(),
+                "mid_splitter_sizes": self.mid_splitter.sizes(),
+            }
+        self.left_panel.setVisible(False)
+        self.workspace.setVisible(False)
+        self.right_panel.setVisible(False)
+        self.left_restore_strip.setVisible(False)
+        self.ws_restore_strip.setVisible(False)
+        self.right_restore_strip.setVisible(False)
+        self.act_refresh.setEnabled(True)
+        self.menu_annotate.menuAction().setVisible(False)
+
+        wc = self._ensure_workflow_canvas()
+        ws_id = self.workspace.active_workspace_id()
+        ws_name = (
+            self.workspace_inspector.title_edit.text().strip()
+            or self.workspace.active_workspace_name()
+            or "Main Workflow"
+        )
+        wc.open_for_workspace(ws_id, ws_name)
+        self.center_stack.setCurrentWidget(wc)
+        wc._emit_status_hint()
+        self._sync_window_title()
+
     def _on_editor_side_state_changed(self, visible: bool, width: int) -> None:
         self.config.editor_side_visible = bool(visible)
         if width >= 200:
@@ -1987,7 +2091,7 @@ class MainWindow(QMainWindow):
         """True only when pointer is over Left, Middle (Files/Workspace), or Right panel."""
         if widget is None:
             return False
-        if self.is_editor_active():
+        if self.is_editor_active() or self.is_workflow_active():
             return False
         overlay = getattr(self.inspector, "_large_overlay", None)
         if overlay is not None and overlay.isVisible():
@@ -2003,6 +2107,8 @@ class MainWindow(QMainWindow):
             if cur is mb or isinstance(cur, (QMenu, QDialog)):
                 return False
             if cur is self.shot_editor:
+                return False
+            if getattr(self, "_workflow_canvas", None) is not None and cur is self._workflow_canvas:
                 return False
             if overlay is not None and cur is overlay:
                 return False
@@ -2084,6 +2190,9 @@ class MainWindow(QMainWindow):
                 self.shot_editor.canvas.update()
                 return
             self.shot_editor.close_editor()
+            return
+        if self.is_workflow_active():
+            self._workflow_canvas.close_canvas()
             return
         if self.center_stack.currentIndex() != 0:
             self.return_to_files()
@@ -2319,6 +2428,8 @@ class MainWindow(QMainWindow):
             self.workspace_inspector.meta_label.setToolTip(
                 f"{kind_txt} · {count} item{'s' if count != 1 else ''}"
             )
+            if self._workflow_canvas is not None:
+                self._workflow_canvas.sync_workspace_name(str(ws.get("name") or ""))
         self._sync_window_title()
 
     def _on_active_workspace_changed(self, workspace_id: str) -> None:
@@ -2799,6 +2910,7 @@ class MainWindow(QMainWindow):
         ov = self.config.shortcut_overrides or {}
         return [
             CommandEntry("Save Prompt (current Workspace)", "Export", effective_shortcut("save_prompt", ov), self._save_prompt_bundle),
+            CommandEntry("Open Workflow Canvas", "Workspace", "", self._open_workflow_canvas),
             CommandEntry("Quick Open (Files & Workspaces)", "Browse", effective_shortcut("quick_open", ov), self._open_quick_open),
             CommandEntry("Toggle Left Panel", "View", effective_shortcut("toggle_left_panel", ov), lambda: self.act_toggle_folders.trigger()),
             CommandEntry("Keyboard Shortcuts", "Help", "", self._show_shortcuts_dialog),
@@ -2893,6 +3005,8 @@ class MainWindow(QMainWindow):
         self.job_board.set_store(self.store)
         self.search_pane.set_store(self.store)
         self.shot_editor.set_store(self.store)
+        if self._workflow_canvas is not None:
+            self._workflow_canvas.set_store(self.store)
         self.explorer.refresh()
         self.inspector.show_selection([])
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
@@ -2917,9 +3031,14 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
         if self._pre_editor_state is not None:
-            self.shot_editor.flush_meta()
+            if self.is_workflow_active():
+                self._workflow_canvas.flush_save()
+            else:
+                self.shot_editor.flush_meta()
             self.center_stack.setCurrentIndex(0)
             self._restore_pre_editor_state()
+        if self._workflow_canvas is not None:
+            self._workflow_canvas.flush_save()
         self.workspace_inspector.flush_save()
         self.inspector.flush_save()
         self.job_board.flush_save()

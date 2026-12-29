@@ -80,6 +80,7 @@ class WorkspaceInspectorPane(QWidget):
     workspace_saved = Signal(str, str)  # (workspace_id, hh:mm:ss)
     save_prompt_requested = Signal()
     export_requested = Signal(str)  # "references" | "resources"
+    workflow_requested = Signal()
     reference_clicked = Signal(str)  # item_id (file or screenshot)
     tag_suggestion_delete_requested = Signal(str)
     status_message = Signal(str)
@@ -152,6 +153,14 @@ class WorkspaceInspectorPane(QWidget):
         self.meta_label.setFixedHeight(20)
         self.meta_label.setMinimumWidth(22)
         title_row.addWidget(self.meta_label)
+
+        self.workflow_btn = QPushButton()
+        self.workflow_btn.setObjectName("iconBtn")
+        self.workflow_btn.setIcon(lucide_icon("workflow", color="#4FC1FF", size=15))
+        self.workflow_btn.setFixedSize(26, 26)
+        self.workflow_btn.setToolTip("Workflow Canvas — Map your production process")
+        self.workflow_btn.clicked.connect(self.workflow_requested.emit)
+        title_row.addWidget(self.workflow_btn)
         lay.addLayout(title_row)
 
         # Compact Note header with visual "@ link" pill

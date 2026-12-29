@@ -113,6 +113,7 @@ class DataStore:
         self._ensure_image_marks_tables()
         self._ensure_label_schema_tables()
         self._ensure_exports_tables()
+        self._ensure_workflows_tables()
         # FTS5 full-text index (gracefully skipped if SQLite lacks FTS5)
         self._fts_enabled = False
         need_fts_rebuild = False
@@ -1434,9 +1435,18 @@ class DataStore:
                 "updated_at": ws["updated_at"],
             },
             "items": raw_items,
+            "workflows": [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT id, workspace_id, name, is_default, viewport_json, created_at, updated_at "
+                    "FROM workflows WHERE workspace_id = ?",
+                    (workspace_id,),
+                ).fetchall()
+            ],
             "was_active": prev_active == workspace_id,
             "prev_active_id": prev_active,
         }
+        self.conn.execute("DELETE FROM workflows WHERE workspace_id = ?", (workspace_id,))
         self.conn.execute("DELETE FROM workspace_items WHERE workspace_id = ?", (workspace_id,))
         self.conn.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
         for item in raw_items:
@@ -1486,6 +1496,21 @@ class DataStore:
                 ),
             )
             self._sync_item_status_from_membership(str(item["item_type"]), str(item["item_id"]))
+        for wf in snapshot.get("workflows", []):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO workflows("
+                "id, workspace_id, name, is_default, viewport_json, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wf["id"],
+                    ws_id,
+                    wf["name"],
+                    int(wf.get("is_default", 1)),
+                    wf.get("viewport_json", "{}"),
+                    wf["created_at"],
+                    wf.get("updated_at") or utc_now_iso(),
+                ),
+            )
         self.conn.commit()
         if snapshot.get("was_active", True):
             self.set_meta("active_workspace_id", ws_id)
@@ -1496,6 +1521,98 @@ class DataStore:
             "UPDATE workspaces SET updated_at = ? WHERE id = ?",
             (utc_now_iso(), workspace_id),
         )
+
+    # ------------------------------------------------------------------
+    # Workflow Canvas (Phase 1: per-workspace workflow + viewport state)
+    # ------------------------------------------------------------------
+
+    def _ensure_workflows_tables(self) -> None:
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS workflows ("
+            "id TEXT PRIMARY KEY, "
+            "workspace_id TEXT NOT NULL, "
+            "name TEXT NOT NULL, "
+            "is_default INTEGER NOT NULL DEFAULT 1, "
+            "viewport_json TEXT NOT NULL DEFAULT '{}', "
+            "created_at TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflows_workspace ON workflows(workspace_id)"
+        )
+
+    @staticmethod
+    def _decode_workflow_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            vp = json.loads(d.get("viewport_json") or "{}")
+            if not isinstance(vp, dict):
+                vp = {}
+        except (json.JSONDecodeError, TypeError):
+            vp = {}
+        d["viewport"] = vp
+        return d
+
+    def get_workflow(self, workflow_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM workflows WHERE id = ?", (workflow_id,)
+        ).fetchone()
+        return self._decode_workflow_row(row)
+
+    def list_workflows(self, workspace_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM workflows WHERE workspace_id = ? "
+            "ORDER BY is_default DESC, created_at ASC",
+            (workspace_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            dec = self._decode_workflow_row(r)
+            if dec is not None:
+                out.append(dec)
+        return out
+
+    def get_or_create_default_workflow(
+        self, workspace_id: str, name: str | None = None
+    ) -> dict[str, Any]:
+        if not workspace_id:
+            workspace_id = self.get_active_workspace_id()
+        row = self.conn.execute(
+            "SELECT * FROM workflows WHERE workspace_id = ? "
+            "ORDER BY is_default DESC, created_at ASC LIMIT 1",
+            (workspace_id,),
+        ).fetchone()
+        if row is not None:
+            return self._decode_workflow_row(row)  # type: ignore[return-value]
+        ws = self.get_workspace(workspace_id)
+        wf_name = (name or (ws["name"] if ws else "") or "Main Workflow").strip()
+        wf_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        default_vp = json.dumps({"zoom": 1.0, "cx": 0.0, "cy": 0.0})
+        self.conn.execute(
+            "INSERT INTO workflows("
+            "id, workspace_id, name, is_default, viewport_json, created_at, updated_at"
+            ") VALUES (?, ?, ?, 1, ?, ?, ?)",
+            (wf_id, workspace_id, wf_name, default_vp, now, now),
+        )
+        self.conn.commit()
+        return self.get_workflow(wf_id)  # type: ignore[return-value]
+
+    def save_workflow_viewport(self, workflow_id: str, viewport: dict[str, Any]) -> None:
+        if not workflow_id:
+            return
+        safe_vp = {
+            "zoom": max(0.15, min(4.0, float(viewport.get("zoom", 1.0) or 1.0))),
+            "cx": float(viewport.get("cx", 0.0) or 0.0),
+            "cy": float(viewport.get("cy", 0.0) or 0.0),
+        }
+        self.conn.execute(
+            "UPDATE workflows SET viewport_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(safe_vp), utc_now_iso(), workflow_id),
+        )
+        self.conn.commit()
 
     def add_workspace_file(self, file_path: str | Path, *, workspace_id: str | None = None) -> dict[str, Any]:
         target_ws = workspace_id or self.get_active_workspace_id()
