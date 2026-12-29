@@ -30,12 +30,27 @@ from app.ui.widgets import CollapsibleSection
 from app.ui.icons import lucide_icon, lucide_pixmap
 from app.ui.note_editor import RichNoteEditor
 from app.ui.tag_chips import TagChipsEditor
+from app.ui.theme import theme_colors
 from app.ui.visuals import ICON_HAS_NOTE, ICON_TEMP, ICON_WORKSPACE, pill_stylesheet, status_shape_icon
+
+_MORE_FIELDS_TITLE = "More fields (Product, Type, Production, Approval, Tags)"
+_WS_STATUS_TOOLTIP = "Workflow progress for this workspace (separate from individual file/card dots and client approval)."
+_APPROVAL_TOOLTIP = "Client / stakeholder sign-off for this design (separate from Workspace Status)."
+_EXPORT_REFS_TIP = (
+    "Export with References — writes prompt.md, report.pdf & labels.jsonl pointing to original paths "
+    "(originals on disk stay untouched)."
+)
+_EXPORT_RES_TIP = (
+    "Export with Resources — copies referenced files into a portable folder "
+    "(copy-only; originals on disk stay untouched)."
+)
+_EXPORT_EMPTY_TIP = "Add items to workspace first"
 
 
 def _field_header(icon_name: str, text: str, help_text: str = "") -> tuple[QWidget, QLabel, QLabel]:
     """Create a compact icon + label row with no trailing colon and icon hover help."""
     wrap = QWidget()
+    wrap.setStyleSheet("background: transparent;")
     hl = QHBoxLayout(wrap)
     hl.setContentsMargins(0, 2, 0, 0)
     hl.setSpacing(5)
@@ -95,6 +110,10 @@ class WorkspaceInspectorPane(QWidget):
         self.store = store
         self.thumbnails = thumbnails
         self._workspace_id: str = ""
+        self._item_count: int = 0
+        self._ws_name: str = ""
+        self._ws_is_temp: bool = False
+        self._colors: dict[str, str] = dict(theme_colors("dark"))
         self._loading = False
         self._dirty = False
         self._custom_widgets: dict[str, tuple[str, QWidget]] = {}
@@ -117,21 +136,19 @@ class WorkspaceInspectorPane(QWidget):
         self.reload_field_schema(reload_current=False)
 
     def _build_ui(self) -> None:
+        self.setObjectName("workspaceInspector")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # ---- Sticky Top Header (never scrolls away) ----
+        self.sticky_header = QWidget()
+        self.sticky_header.setObjectName("inspStickyHeader")
+        sh_lay = QVBoxLayout(self.sticky_header)
+        sh_lay.setContentsMargins(10, 8, 10, 7)
+        sh_lay.setSpacing(0)
 
-        body = QWidget()
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(10, 8, 10, 6)
-        lay.setSpacing(5)
-
-        # Compact header row: workspace icon + title + count badge (no repeated headings)
+        # Compact header row: workspace icon + title + count badge + Workflow Canvas icon
         title_row = QHBoxLayout()
         title_row.setSpacing(6)
         self.ws_kind_icon = QLabel()
@@ -144,6 +161,7 @@ class WorkspaceInspectorPane(QWidget):
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("Workspace name…")
         self.title_edit.setToolTip("Workspace title (saved automatically)")
+        self.title_edit.setAccessibleName("Workspace title")
         self.title_edit.textChanged.connect(self._mark_dirty)
         title_row.addWidget(self.title_edit, 1)
 
@@ -152,16 +170,31 @@ class WorkspaceInspectorPane(QWidget):
         self.meta_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.meta_label.setFixedHeight(20)
         self.meta_label.setMinimumWidth(22)
+        self.meta_label.setToolTip("0 references in this workspace")
+        self.meta_label.setAccessibleName("0 references in this workspace")
         title_row.addWidget(self.meta_label)
 
         self.workflow_btn = QPushButton()
         self.workflow_btn.setObjectName("iconBtn")
         self.workflow_btn.setIcon(lucide_icon("workflow", color="#4FC1FF", size=15))
         self.workflow_btn.setFixedSize(26, 26)
-        self.workflow_btn.setToolTip("Workflow Canvas — Map your production process")
+        self.workflow_btn.setToolTip("Open Workflow Canvas — map process steps & links for this workspace")
+        self.workflow_btn.setAccessibleName("Open Workflow Canvas")
         self.workflow_btn.clicked.connect(self.workflow_requested.emit)
         title_row.addWidget(self.workflow_btn)
-        lay.addLayout(title_row)
+        sh_lay.addLayout(title_row)
+        outer.addWidget(self.sticky_header, 0)
+
+        # ---- Middle isolated scroll area (fields only) ----
+        self.fields_scroll = QScrollArea()
+        self.fields_scroll.setWidgetResizable(True)
+        self.fields_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.fields_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(10, 8, 10, 14)
+        lay.setSpacing(5)
 
         # Compact Note header with visual "@ link" pill
         note_hdr = QHBoxLayout()
@@ -193,13 +226,12 @@ class WorkspaceInspectorPane(QWidget):
         self.hdr_ws_status, self.lbl_ws_status, self.ico_ws_status = _field_header(
             "layers",
             "Workspace Status",
-            "Overall status for this workspace only. Individual card & file dots update from exports and workspace membership.",
+            _WS_STATUS_TOOLTIP,
         )
         lay.addWidget(self.hdr_ws_status)
         self.status_combo = QComboBox()
-        self.status_combo.setToolTip(
-            "Status for the workspace itself (separate from each file or screenshot card)."
-        )
+        self.status_combo.setToolTip(_WS_STATUS_TOOLTIP)
+        self.status_combo.setAccessibleName("Workspace Status")
         self.status_combo.currentIndexChanged.connect(self._mark_dirty)
         lay.addWidget(self.status_combo)
 
@@ -218,7 +250,8 @@ class WorkspaceInspectorPane(QWidget):
         lay.addLayout(self.primary_custom_host)
 
         # Collapsible More fields section (closed by default, remembers user's choice)
-        self.more_details = CollapsibleSection("More fields (tags, step)", expanded=False)
+        self.more_details = CollapsibleSection(_MORE_FIELDS_TITLE, expanded=False)
+        self.more_details.toggled.connect(lambda _exp: self.update_more_fields_summary())
         md_lay = QVBoxLayout()
         md_lay.setContentsMargins(0, 4, 0, 0)
         md_lay.setSpacing(4)
@@ -242,9 +275,11 @@ class WorkspaceInspectorPane(QWidget):
         self.prod_type_combo.currentTextChanged.connect(self._mark_dirty)
 
         self.hdr_approval, self.lbl_approval, self.ico_approval = _field_header(
-            "circle-check", "Approval", "Where this design stands with the client right now."
+            "circle-check", "Approval", _APPROVAL_TOOLTIP
         )
         self.approval_combo = _make_editable_combo("e.g. Draft")
+        self.approval_combo.setToolTip(_APPROVAL_TOOLTIP)
+        self.approval_combo.setAccessibleName("Approval")
         self.approval_combo.currentTextChanged.connect(self._mark_dirty)
 
         self.hdr_tags, self.lbl_tags, self.ico_tags = _field_header(
@@ -277,13 +312,13 @@ class WorkspaceInspectorPane(QWidget):
         self.save_state_label.setVisible(False)
         lay.addWidget(self.save_state_label)
 
-        scroll.setWidget(body)
-        outer.addWidget(scroll, 1)
+        self.fields_scroll.setWidget(body)
+        outer.addWidget(self.fields_scroll, 1)
 
-        # Two dedicated export buttons pinned at bottom (side-by-side when wide, stacked when narrow)
-        footer = QWidget()
-        footer.setObjectName("sidePanel")
-        fl = QVBoxLayout(footer)
+        # ---- Sticky Bottom Export Footer (never scrolls away) ----
+        self.sticky_footer = QWidget()
+        self.sticky_footer.setObjectName("inspStickyFooter")
+        fl = QVBoxLayout(self.sticky_footer)
         fl.setContentsMargins(10, 7, 10, 10)
         fl.setSpacing(5)
 
@@ -311,7 +346,9 @@ class WorkspaceInspectorPane(QWidget):
         self.export_refs_btn.setIcon(lucide_icon("file-text", color="#CCCCCC", size=14))
         self.export_refs_btn.setMinimumHeight(32)
         self.export_refs_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.export_refs_btn.setToolTip("Export with References")
+        self.export_refs_btn.setAccessibleName("Export with References")
+        self.export_refs_btn.setToolTip(_EXPORT_EMPTY_TIP)
+        self.export_refs_btn.setEnabled(False)
         self.export_refs_btn.clicked.connect(lambda: self.export_requested.emit("references"))
 
         self.export_res_btn = QPushButton("Resources")
@@ -319,7 +356,9 @@ class WorkspaceInspectorPane(QWidget):
         self.export_res_btn.setIcon(lucide_icon("folder-output", color="#FFFFFF", size=14))
         self.export_res_btn.setMinimumHeight(32)
         self.export_res_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.export_res_btn.setToolTip("Export with Resources")
+        self.export_res_btn.setAccessibleName("Export with Resources")
+        self.export_res_btn.setToolTip(_EXPORT_EMPTY_TIP)
+        self.export_res_btn.setEnabled(False)
         self.export_res_btn.clicked.connect(lambda: self.export_requested.emit("resources"))
 
         self._export_stacked: bool | None = None
@@ -328,7 +367,7 @@ class WorkspaceInspectorPane(QWidget):
 
         # Keep alias so layout/zoom/tooltip helpers stay compatible
         self.save_prompt_btn = self.export_res_btn
-        outer.addWidget(footer)
+        outer.addWidget(self.sticky_footer, 0)
 
         self._builtin_label_widgets = {
             "client_brand": self.lbl_client,
@@ -499,6 +538,79 @@ class WorkspaceInspectorPane(QWidget):
     def set_link_color(self, color_hex: str) -> None:
         self.note_edit.set_link_color(color_hex)
 
+    def apply_theme(self, effective: str) -> None:
+        self._colors = dict(theme_colors("dark" if effective != "light" else "light"))
+        self.set_link_color(self._colors["link_fg"])
+        self.meta_label.setStyleSheet(pill_stylesheet(self._colors["insp_pill_fg"], font_pt=7.5))
+        self.update_item_count(self._item_count, self._ws_name, is_temp=self._ws_is_temp)
+
+    def update_item_count(self, count: int, ws_name: str = "", *, is_temp: bool = False) -> None:
+        n = max(0, int(count))
+        self._item_count = n
+        if ws_name:
+            self._ws_name = ws_name
+        self._ws_is_temp = bool(is_temp)
+        label_ws = self._ws_name or "this workspace"
+        noun = "reference" if n == 1 else "references"
+        tip = f"{n} {noun} in {label_ws}"
+        self.meta_label.setText(str(n))
+        self.meta_label.setToolTip(tip)
+        self.meta_label.setAccessibleName(tip)
+
+        can_export = n >= 1
+        self.export_refs_btn.setEnabled(can_export)
+        self.export_res_btn.setEnabled(can_export)
+        if can_export:
+            self.export_refs_btn.setToolTip(_EXPORT_REFS_TIP)
+            self.export_res_btn.setToolTip(_EXPORT_RES_TIP)
+        else:
+            self.export_refs_btn.setToolTip(_EXPORT_EMPTY_TIP)
+            self.export_res_btn.setToolTip(_EXPORT_EMPTY_TIP)
+
+    def update_more_fields_summary(self) -> None:
+        if not hasattr(self, "more_details"):
+            return
+        if self.more_details.is_expanded():
+            self.more_details.toggle_btn.setText(_MORE_FIELDS_TITLE)
+            self.more_details.toggle_btn.setToolTip("Collapse extra metadata fields")
+            return
+        parts: list[str] = []
+        for val in (
+            self.product_combo.currentText().strip(),
+            self.design_type_combo.currentText().strip(),
+            self.prod_type_combo.currentText().strip(),
+            self.approval_combo.currentText().strip(),
+        ):
+            if val:
+                parts.append(val)
+        tags_raw = self.tags_edit.text().strip()
+        if tags_raw:
+            tlist = [t.strip() for t in tags_raw.split(",") if t.strip()]
+            if tlist:
+                parts.append(f"{len(tlist)} tag{'s' if len(tlist) != 1 else ''}")
+        cf = self._read_custom_values()
+        for ftype, cw in self._custom_widgets.values():
+            if ftype == "checkbox" and cw.isChecked():
+                parts.append(cw.text())
+        for fk, val in cf.items():
+            ftype = self._custom_widgets.get(fk, ("", None))[0]
+            if ftype in ("checkbox", "number", "date"):
+                continue
+            if isinstance(val, list) and val:
+                parts.append(f"{len(val)} items")
+            elif isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        if parts:
+            shown = " · ".join(parts[:3])
+            extra = f" (+{len(parts) - 3})" if len(parts) > 3 else ""
+            self.more_details.toggle_btn.setText(f"More fields · {shown}{extra}")
+            self.more_details.toggle_btn.setToolTip(
+                "Populated fields: " + " · ".join(parts) + "\nClick to expand."
+            )
+        else:
+            self.more_details.toggle_btn.setText(_MORE_FIELDS_TITLE)
+            self.more_details.toggle_btn.setToolTip("Expand Product, Design Type, Production, Approval, and Style Tags")
+
     def load_workspace(self, workspace_id: str) -> None:
         """Load the active workspace into the right panel (flushes prior edits first)."""
         if self._dirty and self._workspace_id and self._workspace_id != workspace_id:
@@ -518,8 +630,7 @@ class WorkspaceInspectorPane(QWidget):
                 lucide_pixmap(ICON_TEMP if is_temp else ICON_WORKSPACE, color="#CCA700" if is_temp else "#4FC1FF", size=15)
             )
             self.ws_kind_icon.setToolTip(kind_txt)
-            self.meta_label.setText(str(count))
-            self.meta_label.setToolTip(f"{kind_txt} · {count} item{'s' if count != 1 else ''}")
+            self.update_item_count(count, ws.get("name") or "", is_temp=is_temp)
             self.note_edit.set_workspace_id(workspace_id)
             self.note_edit.set_canonical_note(ws.get("note") or "")
             idx = self.status_combo.findData(ws.get("status") or "unlabeled")
@@ -559,6 +670,7 @@ class WorkspaceInspectorPane(QWidget):
                     else:
                         cw.setText(str(val or ""))
             self.save_state_label.setText("Saved automatically")
+            self.update_more_fields_summary()
         finally:
             self._loading = False
 
@@ -586,6 +698,7 @@ class WorkspaceInspectorPane(QWidget):
             return
         self._dirty = True
         self.save_state_label.setText("Saving…")
+        self.update_more_fields_summary()
         self._autosave.start()
 
     def flush_save(self) -> None:

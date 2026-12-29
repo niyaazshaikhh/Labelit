@@ -146,6 +146,25 @@ _LIGHT = {
     "ws_remove_fg": "#334155",
     "ws_empty_hint_fg": "#64748B",
     "ws_drop_border": "#B6D4F2",
+    "insp_bg": "#F3F3F3",
+    "insp_divider": "#D6DADF",
+    "insp_input_bg": "#FFFFFF",
+    "insp_input_border": "#CBD5E1",
+    "insp_input_hover_border": "#94A3B8",
+    "insp_input_focus_border": "#0078D4",
+    "insp_combo_drop_bg": "transparent",
+    "insp_combo_drop_hover_bg": "#E2E8F0",
+    "insp_combo_chevron_fg": "#475569",
+    "insp_btn_disabled_bg": "#E2E8F0",
+    "insp_btn_disabled_fg": "#94A3B8",
+    "insp_btn_disabled_border": "#CBD5E1",
+    "insp_pill_bg": "#E2E8F0",
+    "insp_pill_fg": "#334155",
+    "insp_pill_border": "#CBD5E1",
+    "insp_chip_bg": "#E6F2FB",
+    "insp_chip_fg": "#0369A1",
+    "insp_chip_border": "#BAE6FD",
+    "insp_summary_fg": "#475569",
 }
 
 # Exact VS Code "Dark Modern" palette
@@ -242,6 +261,25 @@ _DARK = {
     "ws_remove_fg": "#CCCCCC",
     "ws_empty_hint_fg": "#8B8B8B",
     "ws_drop_border": "#3A3D41",
+    "insp_bg": "#181818",
+    "insp_divider": "#2D2D30",
+    "insp_input_bg": "#252526",
+    "insp_input_border": "#3C3C3C",
+    "insp_input_hover_border": "#505050",
+    "insp_input_focus_border": "#0078D4",
+    "insp_combo_drop_bg": "transparent",
+    "insp_combo_drop_hover_bg": "#323236",
+    "insp_combo_chevron_fg": "#9E9E9E",
+    "insp_btn_disabled_bg": "#252526",
+    "insp_btn_disabled_fg": "#6E6E6E",
+    "insp_btn_disabled_border": "#333337",
+    "insp_pill_bg": "#2A2D2E",
+    "insp_pill_fg": "#CCCCCC",
+    "insp_pill_border": "#3E3E42",
+    "insp_chip_bg": "#04395E",
+    "insp_chip_fg": "#E6F2FB",
+    "insp_chip_border": "#0078D4",
+    "insp_summary_fg": "#9E9E9E",
 }
 
 
@@ -270,6 +308,24 @@ def build_palette(effective: Literal["light", "dark"]) -> QPalette:
     pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(c["muted"]))
     pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(c["muted"]))
     return pal
+
+
+def _ensure_combo_chevron_svg(color_hex: str) -> str:
+    import tempfile
+    from pathlib import Path
+
+    safe = color_hex.lstrip("#").lower()
+    folder = Path(tempfile.gettempdir()) / "labelit_ui_icons"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"chevron_down_{safe}.svg"
+    if not path.is_file():
+        path.write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" '
+            f'fill="none" stroke="{color_hex}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+            f'<path d="m6 9 6 6 6-6"/></svg>',
+            encoding="utf-8",
+        )
+    return path.as_posix()
 
 
 def build_stylesheet(effective: Literal["light", "dark"]) -> str:
@@ -623,6 +679,72 @@ QFrame#dropSlot {{
 QWidget#wsSidebar {{
     background-color: {c["ws_rail_bg"]};
     border-right: 1px solid {c["border"]};
+}}
+/* Inspector Phase 1 scoped tokens */
+QWidget#workspaceInspector {{
+    background-color: {c["insp_bg"]};
+}}
+QWidget#inspStickyHeader {{
+    background-color: {c["insp_bg"]};
+    border-bottom: 1px solid {c["insp_divider"]};
+}}
+QWidget#inspStickyFooter {{
+    background-color: {c["insp_bg"]};
+    border-top: 1px solid {c["insp_divider"]};
+}}
+QWidget#workspaceInspector QLineEdit,
+QWidget#workspaceInspector QPlainTextEdit,
+QWidget#workspaceInspector QComboBox,
+QWidget#workspaceInspector QDoubleSpinBox,
+QWidget#workspaceInspector QDateEdit {{
+    background-color: {c["insp_input_bg"]};
+    border: 1px solid {c["insp_input_border"]};
+    border-radius: 4px;
+    padding: 3px 7px;
+    min-height: 22px;
+}}
+QWidget#workspaceInspector QLineEdit:hover,
+QWidget#workspaceInspector QPlainTextEdit:hover,
+QWidget#workspaceInspector QComboBox:hover,
+QWidget#workspaceInspector QDoubleSpinBox:hover,
+QWidget#workspaceInspector QDateEdit:hover {{
+    border-color: {c["insp_input_hover_border"]};
+}}
+QWidget#workspaceInspector QLineEdit:focus,
+QWidget#workspaceInspector QPlainTextEdit:focus,
+QWidget#workspaceInspector QComboBox:focus,
+QWidget#workspaceInspector QDoubleSpinBox:focus,
+QWidget#workspaceInspector QDateEdit:focus {{
+    border-color: {c["insp_input_focus_border"]};
+}}
+QWidget#workspaceInspector QComboBox {{
+    padding-right: 22px;
+}}
+QWidget#workspaceInspector QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 20px;
+    border: none;
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+    background-color: {c["insp_combo_drop_bg"]};
+}}
+QWidget#workspaceInspector QComboBox::drop-down:hover {{
+    background-color: {c["insp_combo_drop_hover_bg"]};
+}}
+QWidget#workspaceInspector QComboBox::down-arrow {{
+    image: url("{_ensure_combo_chevron_svg(c["insp_combo_chevron_fg"])}");
+    width: 11px;
+    height: 11px;
+}}
+QWidget#workspaceInspector QComboBox::down-arrow:on {{
+    image: url("{_ensure_combo_chevron_svg(c["insp_input_focus_border"])}");
+}}
+QWidget#workspaceInspector QPushButton#primaryBtn:disabled,
+QWidget#workspaceInspector QPushButton#secondaryBtn:disabled {{
+    background-color: {c["insp_btn_disabled_bg"]};
+    color: {c["insp_btn_disabled_fg"]};
+    border: 1px solid {c["insp_btn_disabled_border"]};
 }}
 QFrame#wsUndoBanner {{
     background-color: {c["sel_bg"]};

@@ -1753,7 +1753,7 @@ class MainWindow(QMainWindow):
             clear_icon_cache()
             self.inspector.set_link_color(colors["link_fg"])
             if hasattr(self, "workspace_inspector"):
-                self.workspace_inspector.set_link_color(colors["link_fg"])
+                self.workspace_inspector.apply_theme(eff)
                 if hasattr(self.workspace_inspector, "workflow_btn"):
                     self.workspace_inspector.workflow_btn.setIcon(
                         lucide_icon("workflow", color=colors["link_fg"], size=15)
@@ -3148,9 +3148,8 @@ class MainWindow(QMainWindow):
                     self.workspace_inspector.title_edit.blockSignals(True)
                     self.workspace_inspector.title_edit.setText(ws_name)
                     self.workspace_inspector.title_edit.blockSignals(False)
-            self.workspace_inspector.meta_label.setText(str(count))
-            self.workspace_inspector.meta_label.setToolTip(
-                f"{kind_txt} · {count} item{'s' if count != 1 else ''}"
+            self.workspace_inspector.update_item_count(
+                count, ws_name, is_temp=bool(ws.get("is_temp"))
             )
             if self._workflow_canvas is not None:
                 self._workflow_canvas.sync_workspace_name(ws_name)
