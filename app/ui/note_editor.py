@@ -155,6 +155,7 @@ class RichNoteEditor(QTextEdit):
         self._placeholder_text: str = ""
 
         self.setAcceptRichText(False)
+        self.setTabChangesFocus(True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self.setPlaceholderText("Notes autosave. Type @ to link an item in this workspace...")
@@ -476,6 +477,11 @@ class RichNoteEditor(QTextEdit):
         finally:
             self._loading = False
         self.note_changed.emit()
+
+    def focusNextPrevChild(self, next_child: bool) -> bool:  # noqa: N802
+        if self._popup.isVisible():
+            return False
+        return super().focusNextPrevChild(next_child)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if self._popup.isVisible():

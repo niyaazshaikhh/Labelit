@@ -58,6 +58,7 @@ class AppConfig:
     mid_splitter_sizes: list[int] | None = None
     more_details_expanded: bool = False
     ws_more_details_expanded: bool = False
+    inspector_more_expanded: bool = False
     more_filters_expanded: bool = False
     active_center_tab: int = 0
     active_right_tab: int = 0

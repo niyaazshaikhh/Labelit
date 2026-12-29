@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -93,6 +93,7 @@ class WorkspaceInspectorPane(QWidget):
     """Single workspace-scoped right panel: clicking files/cards never changes it."""
 
     workspace_saved = Signal(str, str)  # (workspace_id, hh:mm:ss)
+    save_state_changed = Signal(str, str)  # ("saving"|"saved"|"error", display_message)
     save_prompt_requested = Signal()
     export_requested = Signal(str)  # "references" | "resources"
     workflow_requested = Signal()
@@ -110,6 +111,9 @@ class WorkspaceInspectorPane(QWidget):
         self.store = store
         self.thumbnails = thumbnails
         self._workspace_id: str = ""
+        self._saved_title: str = ""
+        self._save_state: str = "saved"
+        self._last_save_error: str = ""
         self._item_count: int = 0
         self._ws_name: str = ""
         self._ws_is_temp: bool = False
@@ -160,9 +164,11 @@ class WorkspaceInspectorPane(QWidget):
 
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("Workspace name…")
-        self.title_edit.setToolTip("Workspace title (saved automatically)")
+        self.title_edit.setToolTip("Workspace title (Enter commits, Esc reverts, saved automatically)")
         self.title_edit.setAccessibleName("Workspace title")
         self.title_edit.textChanged.connect(self._mark_dirty)
+        self.title_edit.returnPressed.connect(self.commit_title_edit)
+        self.title_edit.installEventFilter(self)
         title_row.addWidget(self.title_edit, 1)
 
         self.meta_label = QLabel("0")
@@ -208,10 +214,18 @@ class WorkspaceInspectorPane(QWidget):
         self.note_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
         note_hdr.addWidget(self.note_lbl)
         note_hdr.addStretch(1)
-        at_pill = QLabel("@ link")
-        at_pill.setStyleSheet(pill_stylesheet("#4FC1FF", font_pt=7.0))
-        at_pill.setToolTip("Type @ to mention items in this workspace")
-        note_hdr.addWidget(at_pill)
+        self.at_link_btn = QPushButton("@ link")
+        self.at_link_btn.setObjectName("atLinkBtn")
+        self.at_link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.at_link_btn.setStyleSheet(
+            "QPushButton#atLinkBtn { " + pill_stylesheet("#4FC1FF", font_pt=7.0) + " min-height: 16px; }"
+            "QPushButton#atLinkBtn:hover { background-color: rgba(79, 193, 255, 0.22); }"
+            "QPushButton#atLinkBtn:focus { border: 1px solid #0078D4; }"
+        )
+        self.at_link_btn.setToolTip("Insert @ to mention items in this workspace")
+        self.at_link_btn.setAccessibleName("Insert @ link")
+        self.at_link_btn.clicked.connect(self._insert_at_trigger)
+        note_hdr.addWidget(self.at_link_btn)
         lay.addLayout(note_hdr)
 
         self.note_edit = RichNoteEditor(self.store, self.thumbnails)
@@ -404,6 +418,150 @@ class WorkspaceInspectorPane(QWidget):
             "approval_status": self.approval_combo,
             "style_tags_raw": self.tags_edit,
         }
+        self._install_input_filters()
+        self._apply_tab_order()
+
+    def _insert_at_trigger(self) -> None:
+        self.note_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        cur = self.note_edit.textCursor()
+        cur.insertText("@")
+        self.note_edit.setTextCursor(cur)
+
+    def _input_filter_targets(self) -> list[QWidget]:
+        targets: list[QWidget] = [
+            self.title_edit,
+            self.note_edit,
+            self.status_combo,
+            self.client_edit,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+            self.tags_edit.input_edit,
+        ]
+        for combo in (self.product_combo, self.design_type_combo, self.prod_type_combo, self.approval_combo):
+            le = combo.lineEdit()
+            if le is not None:
+                targets.append(le)
+        for _ftype, cw in self._custom_widgets.values():
+            targets.append(cw)
+            if isinstance(cw, QComboBox) and cw.lineEdit() is not None:
+                targets.append(cw.lineEdit())
+        return targets
+
+    def _install_input_filters(self) -> None:
+        for w in self._input_filter_targets():
+            w.installEventFilter(self)
+
+    def _apply_tab_order(self) -> None:
+        chain: list[QWidget] = [
+            self.title_edit,
+            self.workflow_btn,
+            self.at_link_btn,
+            self.note_edit,
+            self.status_combo,
+            self.client_edit,
+            self.more_details.toggle_btn,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+            self.tags_edit.input_edit,
+            self.export_refs_btn,
+            self.export_res_btn,
+        ]
+        for a, b in zip(chain, chain[1:]):
+            QWidget.setTabOrder(a, b)
+
+    def save_state(self) -> str:
+        return self._save_state
+
+    def commit_title_edit(self) -> bool:
+        """Trim, validate (non-empty, <=64 chars), and flush workspace title immediately."""
+        if not self._workspace_id:
+            return False
+        raw = self.title_edit.text().strip()
+        if not raw:
+            self.title_edit.blockSignals(True)
+            self.title_edit.setText(self._saved_title)
+            self.title_edit.blockSignals(False)
+            self.status_message.emit("Workspace name cannot be empty — reverted.")
+            return False
+        if len(raw) > 64:
+            raw = raw[:64]
+            self.title_edit.blockSignals(True)
+            self.title_edit.setText(raw)
+            self.title_edit.blockSignals(False)
+            self.status_message.emit("Workspace name capped at 64 characters.")
+        elif self.title_edit.text() != raw:
+            self.title_edit.blockSignals(True)
+            self.title_edit.setText(raw)
+            self.title_edit.blockSignals(False)
+        self._dirty = True
+        return self.flush_save()
+
+    def revert_title_edit(self) -> bool:
+        """Revert unsaved edits in title_edit back to _saved_title."""
+        if self.title_edit.text() == self._saved_title:
+            return False
+        self.title_edit.blockSignals(True)
+        self.title_edit.setText(self._saved_title)
+        self.title_edit.blockSignals(False)
+        self.status_message.emit("Reverted workspace title.")
+        return True
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype == QEvent.Type.ShortcutOverride:
+            key = event.key()
+            mods = event.modifiers()
+            has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            if has_ctrl and not has_alt and not has_shift and key == Qt.Key.Key_S:
+                event.accept()
+                return True
+            if obj is getattr(self, "title_edit", None) and key == Qt.Key.Key_Escape:
+                event.accept()
+                return True
+            if not has_alt and (
+                key in (
+                    Qt.Key.Key_Backspace,
+                    Qt.Key.Key_Delete,
+                    Qt.Key.Key_Space,
+                    Qt.Key.Key_Left,
+                    Qt.Key.Key_Right,
+                    Qt.Key.Key_Up,
+                    Qt.Key.Key_Down,
+                    Qt.Key.Key_Home,
+                    Qt.Key.Key_End,
+                )
+                or (has_ctrl and key in (Qt.Key.Key_Z, Qt.Key.Key_Y, Qt.Key.Key_A, Qt.Key.Key_F))
+            ):
+                if isinstance(obj, (QLineEdit, QPlainTextEdit)):
+                    event.accept()
+                    return True
+                if obj is getattr(self, "note_edit", None):
+                    event.accept()
+                    return True
+        elif etype == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            if has_ctrl and not has_alt and not has_shift and key == Qt.Key.Key_S:
+                if self._dirty or self._save_state == "error":
+                    self.flush_save()
+                else:
+                    stamp = datetime.now().strftime("%H:%M:%S")
+                    self.save_state_changed.emit("saved", f"Saved {stamp}")
+                    self.status_message.emit("All changes saved.")
+                return True
+            if obj is getattr(self, "title_edit", None) and key == Qt.Key.Key_Escape:
+                self.revert_title_edit()
+                return True
+        return super().eventFilter(obj, event)
 
     def reload_field_schema(self, *, reload_current: bool = True) -> None:
         """Rebuild dropdown choices, built-in labels/visibility, and custom fields."""
@@ -525,6 +683,8 @@ class WorkspaceInspectorPane(QWidget):
             self._custom_widgets[fk] = (ftype, cw)
 
         self.refresh_tag_suggestions()
+        self._install_input_filters()
+        self._apply_tab_order()
         if reload_current and self._workspace_id:
             self.load_workspace(self._workspace_id)
 
@@ -622,7 +782,9 @@ class WorkspaceInspectorPane(QWidget):
         self._loading = True
         self._dirty = False
         try:
-            self.title_edit.setText(ws.get("name") or "")
+            loaded_name = ws.get("name") or ""
+            self._saved_title = loaded_name
+            self.title_edit.setText(loaded_name)
             count = int(ws.get("item_count") or 0)
             is_temp = bool(ws.get("is_temp"))
             kind_txt = "Temporary workspace" if is_temp else "Saved workspace"
@@ -697,35 +859,56 @@ class WorkspaceInspectorPane(QWidget):
         if self._loading or not self._workspace_id:
             return
         self._dirty = True
+        self._save_state = "saving"
         self.save_state_label.setText("Saving…")
+        self.save_state_changed.emit("saving", "Saving…")
         self.update_more_fields_summary()
         self._autosave.start()
 
-    def flush_save(self) -> None:
+    def flush_save(self) -> bool:
         self._autosave.stop()
         if not self._dirty or not self._workspace_id:
-            return
+            return True
         if not self.tags_edit.input_edit.hasFocus():
             self.tags_edit.flush_pending()
+        raw_title = self.title_edit.text().strip()
+        if not raw_title:
+            safe_title = self._saved_title or None
+        else:
+            safe_title = raw_title[:64]
+            if len(raw_title) > 64:
+                self.title_edit.blockSignals(True)
+                self.title_edit.setText(safe_title)
+                self.title_edit.blockSignals(False)
         prod_val = self.product_combo.currentText().strip()
         dt_val = self.design_type_combo.currentText().strip()
         pt_val = self.prod_type_combo.currentText().strip()
         ap_val = self.approval_combo.currentText().strip()
         tags_val = self.tags_edit.text().strip()
         cf_vals = self._read_custom_values()
-        ws = self.store.save_workspace_labels(
-            self._workspace_id,
-            name=self.title_edit.text().strip() or None,
-            note=self.note_edit.get_canonical_note(),
-            status=str(self.status_combo.currentData() or "unlabeled"),
-            client_brand=self.client_edit.text().strip(),
-            product=prod_val,
-            design_type=dt_val,
-            production_type=pt_val,
-            approval_status=ap_val,
-            style_tags_raw=tags_val,
-            custom_fields=cf_vals,
-        )
+        try:
+            ws = self.store.save_workspace_labels(
+                self._workspace_id,
+                name=safe_title,
+                note=self.note_edit.get_canonical_note(),
+                status=str(self.status_combo.currentData() or "unlabeled"),
+                client_brand=self.client_edit.text().strip(),
+                product=prod_val,
+                design_type=dt_val,
+                production_type=pt_val,
+                approval_status=ap_val,
+                style_tags_raw=tags_val,
+                custom_fields=cf_vals,
+            )
+        except Exception as exc:
+            self._dirty = True
+            self._save_state = "error"
+            self._last_save_error = str(exc)
+            self.save_state_label.setText("Save failed — Retry")
+            self.save_state_changed.emit("error", "Save failed — Retry")
+            self.status_message.emit(f"Save failed: {exc}")
+            return False
+        self._saved_title = str(ws.get("name") or self._saved_title)
         # Remember newly typed dropdown choices immediately across restarts & panels
         for fk, val, combo in (
             ("product", prod_val, self.product_combo),
@@ -742,9 +925,13 @@ class WorkspaceInspectorPane(QWidget):
                     _ensure_combo_option(cw, cval)
         self.refresh_tag_suggestions()
         self._dirty = False
+        self._save_state = "saved"
+        self._last_save_error = ""
         stamp = datetime.now().strftime("%H:%M:%S")
         self.save_state_label.setText(f"Saved {stamp}")
+        self.save_state_changed.emit("saved", f"Saved {stamp}")
         self.workspace_saved.emit(ws["id"], stamp)
+        return True
 
     def _relayout_export_buttons(self, *, force: bool = False) -> None:
         fm = self.export_refs_btn.fontMetrics()

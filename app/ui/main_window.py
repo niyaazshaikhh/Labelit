@@ -843,6 +843,7 @@ class MainWindow(QMainWindow):
         self.workspace_inspector.workflow_requested.connect(self._open_workflow_canvas)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
         self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
+        self.workspace_inspector.save_state_changed.connect(self._on_inspector_save_state_changed)
         self.workspace_inspector.tag_suggestion_delete_requested.connect(self._on_delete_tag_suggestion)
         self.workspace_inspector.status_message.connect(self._show_temp_message)
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
@@ -971,7 +972,9 @@ class MainWindow(QMainWindow):
             self.restore_layout_banner.setVisible(True)
 
         self.inspector.more_details.set_expanded(config.more_details_expanded)
-        self.workspace_inspector.more_details.set_expanded(config.ws_more_details_expanded)
+        self.workspace_inspector.more_details.set_expanded(
+            bool(getattr(config, "inspector_more_expanded", False) or config.ws_more_details_expanded)
+        )
         self.workspace_inspector.more_details.toggled.connect(self._on_ws_more_details_toggled)
         self.search_pane.more_filters.set_expanded(config.more_filters_expanded)
 
@@ -1650,9 +1653,14 @@ class MainWindow(QMainWindow):
         )
         self.zoom_badge.setVisible(False)
         bar.addPermanentWidget(self.zoom_badge)
-        self.autosave_label = QLabel("✓ Saved")
-        self.autosave_label.setStyleSheet("color: #73C991; padding: 0 6px;")
+        self.autosave_label = QPushButton("✓ Saved")
+        self.autosave_label.setFlat(True)
+        self.autosave_label.setCursor(Qt.CursorShape.ArrowCursor)
+        self.autosave_label.setStyleSheet(
+            "QPushButton { color: #73C991; background: transparent; border: none; padding: 0 6px; font-size: 8pt; }"
+        )
         self.autosave_label.setToolTip("Changes save automatically")
+        self.autosave_label.clicked.connect(self._on_autosave_label_clicked)
         self.offline_badge = QLabel()
         self.offline_badge.setObjectName("offlineBadge")
         from app.ui.icons import lucide_pixmap
@@ -2827,6 +2835,12 @@ class MainWindow(QMainWindow):
         if self.workspace.is_filter_open():
             self.workspace.close_inline_filter()
             return
+        if (
+            hasattr(self, "workspace_inspector")
+            and self.workspace_inspector.title_edit.hasFocus()
+            and self.workspace_inspector.revert_title_edit()
+        ):
+            return
         self.workspace.clear_drag_visuals()
         self.workspace.clear_selection()
         self.explorer.clear_selection()
@@ -3034,12 +3048,45 @@ class MainWindow(QMainWindow):
             if rec:
                 self.inspector.show_selection([Path(rec["resolved_path"])])
 
+    def _on_autosave_label_clicked(self) -> None:
+        if hasattr(self, "workspace_inspector") and self.workspace_inspector.save_state() == "error":
+            self.workspace_inspector.flush_save()
+
+    def _on_inspector_save_state_changed(self, state: str, message: str) -> None:
+        if state == "saving":
+            self.autosave_label.setText("Saving…")
+            self.autosave_label.setCursor(Qt.CursorShape.ArrowCursor)
+            self.autosave_label.setStyleSheet(
+                "QPushButton { color: #CCA700; background: transparent; border: none; padding: 0 6px; font-size: 8pt; }"
+            )
+            self.autosave_label.setToolTip("Saving changes…")
+        elif state == "error":
+            self.autosave_label.setText(message or "Save failed — Retry")
+            self.autosave_label.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.autosave_label.setStyleSheet(
+                "QPushButton { color: #FFFFFF; background-color: #9E2B25; border: 1px solid #F14C4C; "
+                "border-radius: 3px; padding: 0 7px; font-size: 7.5pt; font-weight: 600; }"
+                "QPushButton:hover { background-color: #C83E37; }"
+            )
+            self.autosave_label.setToolTip("Click to retry saving changes")
+        else:
+            self.autosave_label.setText("✓ Saved")
+            self.autosave_label.setCursor(Qt.CursorShape.ArrowCursor)
+            self.autosave_label.setStyleSheet(
+                "QPushButton { color: #73C991; background: transparent; border: none; padding: 0 6px; font-size: 8pt; }"
+            )
+            self.autosave_label.setToolTip(f"{message or 'Saved automatically'}")
+
     def _on_workspace_labels_saved(self, _ws_id: str, stamp: str) -> None:
         self.workspace.refresh()
+        ws_name = self.workspace.active_workspace_name()
+        if hasattr(self, "explorer"):
+            self.explorer.set_active_workspace_name(ws_name)
         self.autosave_label.setText("✓ Saved")
         self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
         self.bus.tags_changed.emit()
         self._update_counts(len(self.explorer.selected_file_paths()))
+        self._sync_window_title()
 
     def _open_item_note_dialog(self, item_type: str, item_id: str) -> None:
         """Open optional per-item note & labels dialog from a Workspace card's right-click menu."""
@@ -3756,6 +3803,7 @@ class MainWindow(QMainWindow):
 
     def _on_ws_more_details_toggled(self, expanded: bool) -> None:
         self.config.ws_more_details_expanded = bool(expanded)
+        self.config.inspector_more_expanded = bool(expanded)
         self.config.save(self.data_paths["root"])
 
     def _update_counts(self, selected: int) -> None:
@@ -3833,6 +3881,7 @@ class MainWindow(QMainWindow):
             self.config.mid_splitter_sizes = self._sanitize_mid_sizes(self.config.mid_splitter_sizes)
         self.config.more_details_expanded = self.inspector.more_details.is_expanded()
         self.config.ws_more_details_expanded = self.workspace_inspector.more_details.is_expanded()
+        self.config.inspector_more_expanded = self.workspace_inspector.more_details.is_expanded()
         self.config.more_filters_expanded = self.search_pane.more_filters.is_expanded()
         self.config.left_panel_visible = self.left_panel.isVisible()
         self.config.explorer_expanded_keys = self.nav_pane.get_expanded_keys()

@@ -712,10 +712,15 @@ QWidget#workspaceInspector QDateEdit:hover {{
 }}
 QWidget#workspaceInspector QLineEdit:focus,
 QWidget#workspaceInspector QPlainTextEdit:focus,
+QWidget#workspaceInspector QTextEdit:focus,
 QWidget#workspaceInspector QComboBox:focus,
 QWidget#workspaceInspector QDoubleSpinBox:focus,
 QWidget#workspaceInspector QDateEdit:focus {{
     border-color: {c["insp_input_focus_border"]};
+}}
+QWidget#workspaceInspector QPushButton:focus,
+QWidget#workspaceInspector QToolButton:focus {{
+    border: 1px solid {c["insp_input_focus_border"]};
 }}
 QWidget#workspaceInspector QComboBox {{
     padding-right: 22px;
