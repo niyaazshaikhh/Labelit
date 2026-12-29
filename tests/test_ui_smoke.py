@@ -66,12 +66,14 @@ def test_mainwindow_browse_label_autosave_and_close_backup(tmp_path: Path) -> No
     assert win.explorer.view_mode == "grid"
     win.explorer.set_view_mode("list")
 
-    # Verify NO top toolbar and exactly ONE Save Prompt button in the whole window
+    # Verify NO top toolbar and dedicated References / Resources export buttons
     from PySide6.QtWidgets import QPushButton, QToolBar
 
     assert win.findChildren(QToolBar) == []
-    save_btns = [b for b in win.findChildren(QPushButton) if "save prompt" in b.text().lower()]
-    assert len(save_btns) == 1
+    assert win.workspace_inspector.export_refs_btn.text() == "References"
+    assert win.workspace_inspector.export_res_btn.text() == "Resources"
+    assert win.workspace_inspector.export_refs_btn.toolTip() == "Export with References"
+    assert win.workspace_inspector.export_res_btn.toolTip() == "Export with Resources"
     assert not win.explorer.list_view_btn.icon().isNull()
     assert not win.explorer.grid_view_btn.icon().isNull()
     assert win.explorer.list_view_btn.text() == ""

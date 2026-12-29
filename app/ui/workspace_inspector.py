@@ -12,12 +12,14 @@ from PySide6.QtWidgets import (
     QDateEdit,
     QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -269,32 +271,52 @@ class WorkspaceInspectorPane(QWidget):
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
-        # Two dedicated export buttons pinned at bottom (no mode radio needed inside dialog)
+        # Two dedicated export buttons pinned at bottom (side-by-side when wide, stacked when narrow)
         footer = QWidget()
         footer.setObjectName("sidePanel")
         fl = QVBoxLayout(footer)
-        fl.setContentsMargins(10, 8, 10, 10)
-        fl.setSpacing(6)
-        self.export_refs_btn = QPushButton("Export with References")
+        fl.setContentsMargins(10, 7, 10, 10)
+        fl.setSpacing(5)
+
+        exp_hdr = QHBoxLayout()
+        exp_hdr.setContentsMargins(0, 0, 0, 0)
+        exp_hdr.setSpacing(4)
+        exp_ico = QLabel()
+        exp_ico.setPixmap(lucide_pixmap("folder-output", color="#8B8B8B", size=11))
+        exp_ico.setFixedSize(13, 13)
+        exp_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.export_heading = QLabel("Export")
+        self.export_heading.setObjectName("mutedLabel")
+        self.export_heading.setStyleSheet("font-size: 7.5pt; font-weight: 600;")
+        exp_hdr.addWidget(exp_ico)
+        exp_hdr.addWidget(self.export_heading)
+        exp_hdr.addStretch(1)
+        fl.addLayout(exp_hdr)
+
+        self.export_btns_grid = QGridLayout()
+        self.export_btns_grid.setContentsMargins(0, 0, 0, 0)
+        self.export_btns_grid.setSpacing(6)
+
+        self.export_refs_btn = QPushButton("References")
         self.export_refs_btn.setObjectName("secondaryBtn")
         self.export_refs_btn.setIcon(lucide_icon("file-text", color="#CCCCCC", size=14))
         self.export_refs_btn.setMinimumHeight(32)
-        self.export_refs_btn.setToolTip(
-            "Export prompt.md, report.pdf, labels.jsonl, and screenshots with original file paths (no design files copied)"
-        )
+        self.export_refs_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.export_refs_btn.setToolTip("Export with References")
         self.export_refs_btn.clicked.connect(lambda: self.export_requested.emit("references"))
 
-        self.export_res_btn = QPushButton("Export with Resources")
+        self.export_res_btn = QPushButton("Resources")
         self.export_res_btn.setObjectName("primaryBtn")
         self.export_res_btn.setIcon(lucide_icon("folder-output", color="#FFFFFF", size=14))
         self.export_res_btn.setMinimumHeight(32)
-        self.export_res_btn.setToolTip(
-            "Export a portable folder with copied files in resources/ and relative paths only"
-        )
+        self.export_res_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.export_res_btn.setToolTip("Export with Resources")
         self.export_res_btn.clicked.connect(lambda: self.export_requested.emit("resources"))
 
-        fl.addWidget(self.export_refs_btn)
-        fl.addWidget(self.export_res_btn)
+        self._export_stacked: bool | None = None
+        self._relayout_export_buttons(force=True)
+        fl.addLayout(self.export_btns_grid)
+
         # Keep alias so layout/zoom/tooltip helpers stay compatible
         self.save_prompt_btn = self.export_res_btn
         outer.addWidget(footer)
@@ -601,3 +623,41 @@ class WorkspaceInspectorPane(QWidget):
         stamp = datetime.now().strftime("%H:%M:%S")
         self.save_state_label.setText(f"Saved {stamp}")
         self.workspace_saved.emit(ws["id"], stamp)
+
+    def _relayout_export_buttons(self, *, force: bool = False) -> None:
+        fm = self.export_refs_btn.fontMetrics()
+        btn_h = max(32, fm.height() + 14)
+        self.export_refs_btn.setFixedHeight(btn_h)
+        self.export_res_btn.setFixedHeight(btn_h)
+        need_each = max(
+            fm.horizontalAdvance(self.export_refs_btn.text()),
+            fm.horizontalAdvance(self.export_res_btn.text()),
+        ) + 46  # icon + spacing + horizontal padding
+        avail_w = max(0, self.width() - 20)
+        want_stacked = avail_w > 0 and avail_w < (need_each * 2 + 6)
+        if not force and want_stacked == self._export_stacked:
+            return
+        self._export_stacked = want_stacked
+        self.export_btns_grid.removeWidget(self.export_refs_btn)
+        self.export_btns_grid.removeWidget(self.export_res_btn)
+        if want_stacked:
+            self.export_btns_grid.addWidget(self.export_refs_btn, 0, 0)
+            self.export_btns_grid.addWidget(self.export_res_btn, 1, 0)
+            self.export_btns_grid.setColumnStretch(0, 1)
+            self.export_btns_grid.setColumnStretch(1, 0)
+        else:
+            self.export_btns_grid.addWidget(self.export_refs_btn, 0, 0)
+            self.export_btns_grid.addWidget(self.export_res_btn, 0, 1)
+            self.export_btns_grid.setColumnStretch(0, 1)
+            self.export_btns_grid.setColumnStretch(1, 1)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._relayout_export_buttons()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        from PySide6.QtCore import QEvent
+
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange) and hasattr(self, "export_refs_btn"):
+            self._relayout_export_buttons(force=True)
