@@ -412,6 +412,7 @@ class _WorkspaceCard(QFrame):
     clicked = Signal(str, str, str, object)  # (row_id, item_type, item_id, Qt.KeyboardModifiers)
     double_clicked = Signal(str, str, str)  # open image/screenshot editor
     remove_clicked = Signal(str)
+    kind_icon_clicked = Signal(str, str, str)  # (row_id, item_type, item_id)
     context_menu_requested = Signal(str, str, str, object)  # (row_id, item_type, item_id, global_pos)
 
     def __init__(
@@ -441,6 +442,7 @@ class _WorkspaceCard(QFrame):
         self.item_id = item_id
         self._colors = dict(colors or theme_colors("dark"))
         self._has_real_preview = bool(has_real_preview)
+        self._kb_focused = False
         self._drag_start_pos: QPoint | None = None
         self._drag_paths_provider = None
         s = max(0.6, min(1.8, float(scale)))
@@ -504,18 +506,28 @@ class _WorkspaceCard(QFrame):
 
         # Compact visual badges with explicit source tooltips (W5)
         self.kind_icon = QLabel()
+        self.kind_icon.setCursor(Qt.CursorShape.PointingHandCursor)
         if item_type == "file":
             self.kind_icon.setPixmap(lucide_pixmap(ICON_PATH_ONLY, color="#8B8B8B", size=12))
-            self.kind_icon.setToolTip(source_tooltip or "Path only — original file stays on disk")
+            self.kind_icon.setToolTip(
+                source_tooltip or (f"Show in Labelit Browser: {subtitle}" if subtitle else "Show in Labelit Browser")
+            )
             self.kind_icon.setStyleSheet(
                 "QLabel { background: transparent; border-radius: 3px; }"
-                "QLabel:hover { background: rgba(255, 255, 255, 0.10); }"
+                "QLabel:hover { background: rgba(255, 255, 255, 0.14); }"
             )
         else:
             self.kind_icon.setPixmap(lucide_pixmap(ICON_SCREENSHOT, color="#4FC1FF", size=12))
-            self.kind_icon.setToolTip(source_tooltip or "Workspace capture — unlinked (not on disk)")
+            self.kind_icon.setToolTip(
+                source_tooltip or "Workspace capture — unlinked (click to preview)"
+            )
+            self.kind_icon.setStyleSheet(
+                "QLabel { background: transparent; border-radius: 3px; }"
+                "QLabel:hover { background: rgba(79, 193, 255, 0.16); }"
+            )
         self.kind_icon.setFixedSize(16, 15)
         self.kind_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.kind_icon.installEventFilter(self)
         bottom.addWidget(self.kind_icon)
 
         step_info = step_badge_info(step_label)
@@ -581,6 +593,10 @@ class _WorkspaceCard(QFrame):
                 self._rem_opacity.setOpacity(1.0)
             elif event.type() == QEvent.Type.Leave:
                 self._rem_opacity.setOpacity(0.85 if self.underMouse() else 0.30)
+        elif obj is getattr(self, "kind_icon", None):
+            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self.kind_icon_clicked.emit(self.workspace_id, self.item_type, self.item_id)
+                return True
         return super().eventFilter(obj, event)
 
     def enterEvent(self, event) -> None:  # noqa: N802
@@ -600,6 +616,27 @@ class _WorkspaceCard(QFrame):
             self.style().unpolish(self)
             self.style().polish(self)
             self.update()
+
+    def set_kb_focused(self, focused: bool) -> None:
+        val = bool(focused)
+        if self._kb_focused != val:
+            self._kb_focused = val
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._kb_focused:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            is_sel = self.objectName() == "wsCardSelected"
+            ring_col = QColor("#E6F2FB" if is_sel else self._colors["ws_card_focus_ring"])
+            pen = QPen(ring_col, 1)
+            if is_sel:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(2, 2, -3, -3), 4, 4)
+            painter.end()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -655,6 +692,8 @@ class WorkspacePane(QWidget):
     item_selected = Signal(str, str)  # (item_type: 'file'|'screenshot', item_id)
     item_edit_requested = Signal(str, str)  # (item_type, item_id)
     item_note_requested = Signal(str, str)  # (item_type, item_id)
+    quick_preview_requested = Signal(str)  # (row_id)
+    reveal_in_browser_requested = Signal(str)  # (resolved disk path)
     workspace_changed = Signal()
     active_workspace_changed = Signal(str)  # workspace id
     sidebar_state_changed = Signal(bool, int)  # (expanded, width)
@@ -691,6 +730,7 @@ class WorkspacePane(QWidget):
         self._selected_row_ids: set[str] = set()
         self._selection_order: list[str] = []
         self._selection_anchor_id: str = ""
+        self._focused_row_id: str = ""
         self._deleted_stack: list[dict] = []
         self._syncing_list: bool = False
         self._saved_sidebar_width: int = max(200, int(sidebar_width or 215))
@@ -766,6 +806,50 @@ class WorkspacePane(QWidget):
                         gpos = self.ws_list.viewport().mapToGlobal(QPoint(16, 16))
                     self._show_ws_menu_at(cur_id, gpos)
                     return True
+        if obj in (getattr(self, "cards_holder", None), getattr(self, "cards_scroll", None)):
+            if etype == QEvent.Type.FocusIn:
+                if not self._focused_row_id and self._selection_order:
+                    if self._selection_anchor_id in self._selection_order:
+                        self._focused_row_id = self._selection_anchor_id
+                    else:
+                        self._focused_row_id = self._selection_order[0]
+                self._sync_card_selection_visuals()
+            elif etype == QEvent.Type.FocusOut:
+                self._sync_card_selection_visuals()
+            elif etype == QEvent.Type.ShortcutOverride:
+                key = event.key()
+                mods = event.modifiers()
+                has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+                if not has_alt and key in (
+                    Qt.Key.Key_Left,
+                    Qt.Key.Key_Right,
+                    Qt.Key.Key_Up,
+                    Qt.Key.Key_Down,
+                    Qt.Key.Key_Home,
+                    Qt.Key.Key_End,
+                    Qt.Key.Key_Space,
+                    Qt.Key.Key_Return,
+                    Qt.Key.Key_Enter,
+                    Qt.Key.Key_Delete,
+                    Qt.Key.Key_Backspace,
+                ):
+                    event.accept()
+                    return True
+                if has_ctrl and not has_alt:
+                    if key == Qt.Key.Key_A and not has_shift:
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_C and has_shift:
+                        event.accept()
+                        return True
+                    if key == Qt.Key.Key_Z and not has_shift:
+                        event.accept()
+                        return True
+            elif etype == QEvent.Type.KeyPress:
+                if self._handle_tray_key_event(event.key(), event.modifiers()):
+                    return True
         if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
             if event.mimeData() is not None and event.mimeData().hasFormat(_WS_REORDER_MIME):
                 return False
@@ -794,6 +878,7 @@ class WorkspacePane(QWidget):
                     self.cards_holder,
                     getattr(self, "drop_slot", None),
                 ):
+                    self.cards_holder.setFocus(Qt.FocusReason.MouseFocusReason)
                     self.clear_selection()
         elif etype == QEvent.Type.Resize and obj is self.cards_scroll.viewport():
             self.cards_layout.invalidate()
@@ -1092,6 +1177,7 @@ class WorkspacePane(QWidget):
         # Scroll ONLY vertically, wrap cards into rows to fill ALL remaining space
         self.cards_scroll = QScrollArea()
         self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cards_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.cards_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.cards_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1100,6 +1186,8 @@ class WorkspacePane(QWidget):
         self.cards_scroll.customContextMenuRequested.connect(self._show_content_context_menu)
 
         self.cards_holder = QWidget()
+        self.cards_holder.setObjectName("wsCardsHolder")
+        self.cards_holder.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.cards_holder.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.cards_holder.customContextMenuRequested.connect(self._show_content_context_menu)
         self.cards_holder.setContentsMargins(0, 0, 0, 10)
@@ -1250,6 +1338,8 @@ class WorkspacePane(QWidget):
         self._selected_row_ids.intersection_update(valid_ids)
         if self._selection_anchor_id not in valid_ids:
             self._selection_anchor_id = next(iter(self._selected_row_ids), "")
+        if self._focused_row_id not in valid_ids:
+            self._focused_row_id = self._selection_anchor_id or ""
         self._selection_order = [item["workspace_id"] for item in items]
 
         for item in items:
@@ -1267,7 +1357,7 @@ class WorkspacePane(QWidget):
                 has_real_prev = self.thumbnails.has_cached_preview(path)
                 fallback = "Missing file"
                 subtitle = str(path.parent)
-                source_tip = f"Folder: {path.parent}"
+                source_tip = f"Show in Labelit Browser: {path.parent}"
                 title = rec["name"]
                 st_key = str(rec.get("status") or "unlabeled")
             else:
@@ -1299,7 +1389,7 @@ class WorkspacePane(QWidget):
                                 self._shot_pix_cache[pkey] = pix
                 fallback = "Image missing"
                 subtitle = "Workspace capture — unlinked (not on disk)"
-                source_tip = "Workspace capture — unlinked (not on disk)"
+                source_tip = "Workspace capture — unlinked (click to preview)"
                 title = rec.get("title") or "Screenshot"
                 st_key = str(rec.get("status") or "in_progress")
                 try:
@@ -1337,12 +1427,15 @@ class WorkspacePane(QWidget):
             card.clicked.connect(self._on_card_clicked)
             card.double_clicked.connect(self._on_card_double_clicked)
             card.remove_clicked.connect(self._on_remove_clicked)
+            card.kind_icon_clicked.connect(self._on_card_kind_icon_clicked)
             card.context_menu_requested.connect(self._on_card_context_menu)
             card.setAcceptDrops(True)
             card.installEventFilter(self)
             self.cards_layout.addWidget(card)
             if wid in fade_ids and self.isVisible():
                 animate_opacity(card, 0.0, 1.0, 150)
+
+        self._sync_card_selection_visuals()
 
         self.drop_slot = QFrame()
         self.drop_slot.setObjectName("dropSlot")
@@ -1712,6 +1805,26 @@ class WorkspacePane(QWidget):
             if ok:
                 self.status_message.emit(f"Restored '{entry['label']}' to workspace")
             return ok
+        if kind == "items_batch":
+            snaps = sorted(entry.get("snapshots") or [], key=lambda s: (s.get("sort_order", 0), s.get("added_at", "")))
+            restored_cnt = 0
+            for snap in snaps:
+                if self.store.restore_workspace_item_snapshot(snap):
+                    restored_cnt += 1
+            if restored_cnt:
+                restored_ids = [str(s["id"]) for s in snaps if s.get("workspace_id") == self.active_workspace_id()]
+                if restored_ids:
+                    self._selected_row_ids = set(restored_ids)
+                    self._selection_anchor_id = restored_ids[0]
+                    self._focused_row_id = restored_ids[0]
+            self._update_undo_banner()
+            self.refresh()
+            self.workspace_changed.emit()
+            if restored_cnt:
+                self.status_message.emit(
+                    f"Restored {restored_cnt} reference{'s' if restored_cnt != 1 else ''} to workspace"
+                )
+            return restored_cnt > 0
         snap = entry["snapshot"] if "snapshot" in entry else entry
         restored = self.store.restore_workspace_snapshot(snap)
         self._active_ws_id = self.store.get_active_workspace_id()
@@ -1753,6 +1866,8 @@ class WorkspacePane(QWidget):
             kind = top.get("kind")
             if kind == "added_items":
                 msg = f"Added {top.get('label', 'files')} to '{top.get('ws_name', 'workspace')}'."
+            elif kind == "items_batch":
+                msg = f"Removed {top.get('label', 'items')}."
             elif kind == "item":
                 msg = f"Removed '{top['label']}'."
             else:
@@ -1911,12 +2026,326 @@ class WorkspacePane(QWidget):
     def selected_row_ids(self) -> list[str]:
         return [rid for rid in self._selection_order if rid in self._selected_row_ids]
 
+    def focused_row_id(self) -> str:
+        if self._focused_row_id in self._selection_order:
+            return self._focused_row_id
+        return self._selected_workspace_item_id
+
+    def tray_has_focus(self) -> bool:
+        return bool(self.cards_holder.hasFocus() or self.cards_scroll.hasFocus())
+
+    def focus_tray(self, reason: Qt.FocusReason = Qt.FocusReason.ShortcutFocusReason) -> None:
+        self.cards_holder.setFocus(reason)
+        if not self._focused_row_id and self._selection_order:
+            self._focused_row_id = (
+                self._selection_anchor_id if self._selection_anchor_id in self._selection_order else self._selection_order[0]
+            )
+        self._sync_card_selection_visuals()
+
     def _sync_card_selection_visuals(self) -> None:
+        has_kb_focus = self.tray_has_focus()
         for rid, card in self._cards_by_row_id.items():
             try:
                 card.set_selected(rid in self._selected_row_ids)
+                card.set_kb_focused(has_kb_focus and rid == self._focused_row_id)
             except RuntimeError:
                 pass
+
+    def select_all_cards(self) -> int:
+        if not self._selection_order:
+            return 0
+        self._selected_row_ids = set(self._selection_order)
+        if self._selection_anchor_id not in self._selection_order:
+            self._selection_anchor_id = self._selection_order[0]
+        if self._focused_row_id not in self._selection_order:
+            self._focused_row_id = self._selection_order[0]
+        self._sync_card_selection_visuals()
+        return len(self._selected_row_ids)
+
+    def tray_row_order_geometry(self) -> list[list[str]]:
+        """Return laid-out visual rows of card row_ids from FlowLayout geometry."""
+        entries: list[tuple[int, int, str]] = []
+        for rid in self._selection_order:
+            card = self._cards_by_row_id.get(rid)
+            if card is None:
+                continue
+            try:
+                geo = card.geometry()
+            except RuntimeError:
+                continue
+            entries.append((geo.top(), geo.left(), rid))
+        if not entries:
+            return []
+        entries.sort(key=lambda t: (t[0], t[1]))
+        rows: list[list[tuple[int, str]]] = []
+        row_tops: list[int] = []
+        for top, left, rid in entries:
+            if not rows or abs(top - row_tops[-1]) > 8:
+                rows.append([(left, rid)])
+                row_tops.append(top)
+            else:
+                rows[-1].append((left, rid))
+        return [[rid for _l, rid in sorted(r, key=lambda x: x[0])] for r in rows]
+
+    def _ensure_card_visible(self, row_id: str) -> None:
+        card = self._cards_by_row_id.get(row_id)
+        if card is not None:
+            try:
+                self.cards_scroll.ensureWidgetVisible(card, 12, 12)
+            except RuntimeError:
+                pass
+
+    def _apply_tray_navigation(self, target_id: str, flat: list[str], mods) -> None:
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if has_shift and target_id in flat:
+            anchor = self._selection_anchor_id if self._selection_anchor_id in flat else (
+                self._focused_row_id if self._focused_row_id in flat else target_id
+            )
+            self._selection_anchor_id = anchor
+            i1 = flat.index(anchor)
+            i2 = flat.index(target_id)
+            lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+            span = set(flat[lo : hi + 1])
+            if has_ctrl:
+                self._selected_row_ids.update(span)
+            else:
+                self._selected_row_ids = span
+            self._focused_row_id = target_id
+        elif has_ctrl:
+            # Move keyboard focus ring only; keep existing multi-selection intact
+            self._focused_row_id = target_id
+        else:
+            self._selected_row_ids = {target_id}
+            self._selection_anchor_id = target_id
+            self._focused_row_id = target_id
+        self._sync_card_selection_visuals()
+        self._ensure_card_visible(target_id)
+
+    def copy_selected_paths_text(self) -> int:
+        """Copy full disk path(s) of selected cards as plain text (Ctrl+Shift+C)."""
+        sel_ids = set(self.selected_row_ids())
+        if not sel_ids and self._focused_row_id:
+            sel_ids = {self._focused_row_id}
+        if not sel_ids:
+            return 0
+        paths: list[str] = []
+        for it in self.store.list_workspace_items(self.active_workspace_id()):
+            if it["workspace_id"] in sel_ids and it["item_type"] == "file":
+                rec = it.get("record") or {}
+                rp = str(rec.get("resolved_path") or "")
+                if rp:
+                    paths.append(rp)
+        if not paths:
+            self.status_message.emit("No disk file paths in selection.")
+            return 0
+        QApplication.clipboard().setText("\n".join(paths))
+        n = len(paths)
+        self.status_message.emit(f"Copied {n} path{'s' if n != 1 else ''}")
+        return n
+
+    def remove_selected_cards_with_guard(self) -> int:
+        """Remove selected (or focused) references from active workspace. Never touches disk."""
+        sel_ids = self.selected_row_ids()
+        if not sel_ids and self._focused_row_id in self._selection_order:
+            sel_ids = [self._focused_row_id]
+        if not sel_ids:
+            return 0
+        if len(sel_ids) > 5:
+            from app.ui.dialog_base import ask_confirm
+
+            if not ask_confirm(
+                self,
+                "Remove References",
+                f"Remove {len(sel_ids)} references from '{self.active_workspace_name()}'?\n\n"
+                "Your real design files on disk will NOT be moved or deleted.\n"
+                "You can undo this with Ctrl+Z.",
+                confirm_text="Remove",
+                danger=True,
+            ):
+                return 0
+        items_by_id = {it["workspace_id"]: it for it in self.store.list_workspace_items(self.active_workspace_id())}
+        removed_snaps: list[dict] = []
+        last_name = "item"
+        # Pick a sensible next focus target after removal
+        old_order = list(self._selection_order)
+        sel_set = set(sel_ids)
+        next_focus = ""
+        if sel_ids:
+            first_idx = min(old_order.index(r) for r in sel_ids if r in old_order)
+            for r in old_order[first_idx:]:
+                if r not in sel_set:
+                    next_focus = r
+                    break
+            if not next_focus:
+                for r in reversed(old_order[:first_idx]):
+                    if r not in sel_set:
+                        next_focus = r
+                        break
+        for rid in sel_ids:
+            it = items_by_id.get(rid)
+            if it is not None:
+                last_name = str(it.get("name") or last_name)
+            snap = self.store.remove_workspace_item(rid)
+            if snap is not None:
+                removed_snaps.append(snap)
+        if not removed_snaps:
+            return 0
+        if len(removed_snaps) == 1:
+            self._deleted_stack.append({"kind": "item", "snapshot": removed_snaps[0], "label": last_name})
+            msg = f"Removed '{last_name}' — Ctrl+Z to undo (original file untouched)"
+        else:
+            n = len(removed_snaps)
+            self._deleted_stack.append(
+                {
+                    "kind": "items_batch",
+                    "snapshots": removed_snaps,
+                    "label": f"{n} items",
+                }
+            )
+            msg = f"Removed {n} references — Ctrl+Z to undo (originals untouched)"
+        self._selected_row_ids.clear()
+        self._selection_anchor_id = ""
+        self._focused_row_id = next_focus
+        self._update_undo_banner()
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(msg)
+        return len(removed_snaps)
+
+    def _activate_focused_or_selected(self) -> None:
+        from app.services.filesystem import open_in_coreldraw, open_in_default_app
+
+        target_ids = self.selected_row_ids()
+        if not target_ids and self._focused_row_id in self._selection_order:
+            target_ids = [self._focused_row_id]
+        if not target_ids:
+            return
+        items_by_id = {it["workspace_id"]: it for it in self.store.list_workspace_items(self.active_workspace_id())}
+        file_paths: list[Path] = []
+        shots: list[tuple[str, str]] = []
+        for rid in target_ids:
+            it = items_by_id.get(rid)
+            if it is None:
+                continue
+            if it["item_type"] == "file":
+                rp = str((it.get("record") or {}).get("resolved_path") or "")
+                if rp:
+                    file_paths.append(Path(rp))
+            else:
+                shots.append((rid, str(it["item_id"])))
+        if len(file_paths) > 5:
+            from app.ui.dialog_base import ask_confirm
+
+            if not ask_confirm(
+                self,
+                "Open Multiple Files",
+                f"Open {len(file_paths)} files in their default apps?",
+                confirm_text=f"Open {len(file_paths)}",
+            ):
+                return
+        last_msg = ""
+        for fp in file_paths:
+            _ok, msg = open_in_coreldraw(fp) if fp.suffix.lower() == ".cdr" else open_in_default_app(fp)
+            if msg:
+                last_msg = msg
+        if not file_paths and shots:
+            _rid, sid = shots[0]
+            self.item_edit_requested.emit("screenshot", sid)
+            return
+        if last_msg:
+            self.status_message.emit(last_msg)
+
+    def _on_card_kind_icon_clicked(self, row_id: str, item_type: str, item_id: str) -> None:
+        if item_type == "file":
+            rec = self.store.get_file_record(item_id)
+            if rec and rec.get("resolved_path"):
+                self.reveal_in_browser_requested.emit(str(rec["resolved_path"]))
+            return
+        self.quick_preview_requested.emit(row_id)
+
+    def _handle_tray_key_event(self, key: int, mods) -> bool:
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        if has_alt:
+            return False
+        if has_ctrl and key == Qt.Key.Key_A and not has_shift:
+            self.select_all_cards()
+            return True
+        if has_ctrl and key == Qt.Key.Key_C and has_shift:
+            self.copy_selected_paths_text()
+            return True
+        if has_ctrl and key == Qt.Key.Key_Z and not has_shift:
+            if self.undo_last_removal():
+                return True
+            self.status_message.emit("Nothing to undo.")
+            return True
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and not has_ctrl:
+            self.remove_selected_cards_with_guard()
+            return True
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not has_ctrl:
+            self._activate_focused_or_selected()
+            return True
+        if key == Qt.Key.Key_Space:
+            target = self.focused_row_id()
+            if has_ctrl:
+                if target and target in self._selection_order:
+                    if target in self._selected_row_ids:
+                        self._selected_row_ids.discard(target)
+                    else:
+                        self._selected_row_ids.add(target)
+                    self._selection_anchor_id = target
+                    self._focused_row_id = target
+                    self._sync_card_selection_visuals()
+                    self._ensure_card_visible(target)
+                return True
+            if target and target in self._selection_order:
+                self.quick_preview_requested.emit(target)
+            return True
+        if key not in (
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+        ):
+            return False
+        rows = self.tray_row_order_geometry()
+        if not rows:
+            return False
+        flat = [rid for r in rows for rid in r]
+        cur_id = self._focused_row_id if self._focused_row_id in flat else (
+            self._selection_anchor_id if self._selection_anchor_id in flat else ""
+        )
+        if not cur_id:
+            self._apply_tray_navigation(flat[0], flat, mods)
+            return True
+        if key == Qt.Key.Key_Home:
+            self._apply_tray_navigation(flat[0], flat, mods)
+            return True
+        if key == Qt.Key.Key_End:
+            self._apply_tray_navigation(flat[-1], flat, mods)
+            return True
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            idx = flat.index(cur_id)
+            nxt = max(0, min(len(flat) - 1, idx + (-1 if key == Qt.Key.Key_Left else 1)))
+            self._apply_tray_navigation(flat[nxt], flat, mods)
+            return True
+        # Up / Down using real laid-out visual row/col geometry
+        cur_r, cur_c = 0, 0
+        for ri, row in enumerate(rows):
+            if cur_id in row:
+                cur_r, cur_c = ri, row.index(cur_id)
+                break
+        if key == Qt.Key.Key_Up:
+            tgt_r = max(0, cur_r - 1)
+        else:
+            tgt_r = min(len(rows) - 1, cur_r + 1)
+        tgt_c = min(cur_c, len(rows[tgt_r]) - 1)
+        self._apply_tray_navigation(rows[tgt_r][tgt_c], flat, mods)
+        return True
 
     def clear_selection(self) -> None:
         if not self._selected_row_ids and not self._selection_anchor_id:
@@ -1955,6 +2384,8 @@ class WorkspacePane(QWidget):
         else:
             self._selected_row_ids = {workspace_id}
             self._selection_anchor_id = workspace_id
+        self._focused_row_id = workspace_id
+        self.cards_holder.setFocus(Qt.FocusReason.MouseFocusReason)
         self._sync_card_selection_visuals()
         if workspace_id in self._selected_row_ids:
             self.item_selected.emit(item_type, item_id)

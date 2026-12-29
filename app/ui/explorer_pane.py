@@ -3630,6 +3630,7 @@ class ExplorerPane(QWidget):
         if not file_path.exists():
             return
         self.navigate_to(file_path.parent)
+        self.wait_for_load(2500)
         target_key = _norm_key(file_path)
         if self._view_mode == "list":
             self.table.blockSignals(True)

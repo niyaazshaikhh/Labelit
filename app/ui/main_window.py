@@ -1012,6 +1012,8 @@ class MainWindow(QMainWindow):
         self.explorer.view_mode_changed.connect(self._on_explorer_view_mode_changed)
         self.explorer.quick_preview_requested.connect(self._open_quick_preview)
         self._qp_active = False
+        self._quick_preview_source: str = ""  # "" | "browser" | "workspace"
+        self._quick_preview_ws_row_id: str = ""
         self.inspector._large_overlay.step_requested.connect(self._step_quick_preview)
         self.inspector._large_overlay.closed.connect(self._on_quick_preview_closed)
         self.explorer.file_activated.connect(self._on_file_activated)
@@ -1030,6 +1032,8 @@ class MainWindow(QMainWindow):
         self.workspace.item_selected.connect(self._on_workspace_item_selected)
         self.workspace.item_edit_requested.connect(self._open_image_editor)
         self.workspace.item_note_requested.connect(self._open_item_note_dialog)
+        self.workspace.quick_preview_requested.connect(self._open_workspace_quick_preview)
+        self.workspace.reveal_in_browser_requested.connect(self._reveal_file_in_browser)
         self.workspace.workspace_changed.connect(self._on_workspace_changed)
         self.workspace.workspace_changed.connect(self.explorer.update_file_statuses)
         self.workspace.active_workspace_changed.connect(self._on_active_workspace_changed)
@@ -1529,6 +1533,9 @@ class MainWindow(QMainWindow):
             self._workflow_canvas.select_all()
             return
         if self.center_stack.currentIndex() == 0:
+            if self.workspace.tray_has_focus():
+                self.workspace.select_all_cards()
+                return
             if self.explorer.view_mode == "list":
                 self.explorer.table.selectAll()
             else:
@@ -2617,6 +2624,17 @@ class MainWindow(QMainWindow):
             parts.append(f"{idx + 1} / {total}")
         return "  ·  ".join(parts)
 
+    def _reveal_file_in_browser(self, path_str: str) -> None:
+        p = Path(path_str)
+        if not p.exists():
+            self._show_temp_message(f"File not found: {p.name}")
+            return
+        self.return_to_files()
+        self.explorer.select_file_path(p)
+        if hasattr(self, "nav_pane"):
+            self.nav_pane.sync_to_path(str(p.parent))
+        self._show_temp_message(f"Revealed '{p.name}' in {p.parent}")
+
     def _open_quick_preview(self, path_str: str) -> None:
         p = Path(path_str)
         paths = self.explorer.visible_paths()
@@ -2624,6 +2642,8 @@ class MainWindow(QMainWindow):
         total = len(paths)
         ov = self.inspector._large_overlay
         self._qp_active = True
+        self._quick_preview_source = "browser"
+        self._quick_preview_ws_row_id = ""
         if p.is_dir():
             meta = self._build_quick_preview_meta(p, QPixmap(), idx, total)
             ov.show_preview(
@@ -2647,8 +2667,89 @@ class MainWindow(QMainWindow):
             fallback_text="No preview available for this file type",
         )
 
+    def _open_workspace_quick_preview(self, row_id: str) -> None:
+        from app.services.filesystem import format_size
+        from PySide6.QtGui import QImageReader
+
+        items = self.store.list_workspace_items(self.workspace.active_workspace_id())
+        if not items:
+            return
+        idx = next((i for i, it in enumerate(items) if it["workspace_id"] == row_id), 0)
+        item = items[idx]
+        total = len(items)
+        itype = item["item_type"]
+        rec = item.get("record") or {}
+        ov = self.inspector._large_overlay
+        self._qp_active = True
+        self._quick_preview_source = "workspace"
+        self._quick_preview_ws_row_id = item["workspace_id"]
+
+        if itype == "file":
+            p = Path(str(rec.get("resolved_path") or ""))
+            pm = QPixmap()
+            if p.is_file():
+                try:
+                    _fmt, pm = self.thumbnails.load_preview_pixmap(p, QSize(1600, 1200))
+                except OSError:
+                    pm = QPixmap()
+            meta = self._build_quick_preview_meta(p, pm, idx, total)
+            ov.show_preview(
+                pm,
+                title=rec.get("name") or p.name,
+                status_text=meta,
+                fallback_text="No preview available for this file" if p.is_file() else "File missing on disk",
+            )
+            return
+
+        # Unlinked workspace screenshot
+        title = str(rec.get("title") or "Screenshot")
+        img_rel = str(rec.get("image_relpath") or "")
+        img_path = self.workspace.media_dir / Path(*img_rel.split("/")) if img_rel else None
+        pm = QPixmap()
+        parts: list[str] = [title]
+        if img_path is not None and img_path.is_file():
+            pm = QPixmap(str(img_path))
+            dim_w, dim_h = pm.width(), pm.height()
+            try:
+                sz = QImageReader(str(img_path)).size()
+                if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                    dim_w, dim_h = sz.width(), sz.height()
+            except OSError:
+                pass
+            if dim_w > 0 and dim_h > 0:
+                parts.append(f"{dim_w}×{dim_h} px")
+            try:
+                parts.append(format_size(img_path.stat().st_size))
+            except OSError:
+                pass
+        else:
+            parts.append("Image missing")
+        if total > 0:
+            parts.append(f"{idx + 1} / {total}")
+        ov.show_preview(
+            pm,
+            title=title,
+            status_text="  ·  ".join(parts),
+            fallback_text="Screenshot image missing",
+        )
+
     def _step_quick_preview(self, delta: int) -> None:
         if not getattr(self, "_qp_active", False):
+            return
+        if getattr(self, "_quick_preview_source", "") == "workspace":
+            order = list(self.workspace._selection_order)
+            if not order:
+                return
+            cur_id = getattr(self, "_quick_preview_ws_row_id", "") or self.workspace.focused_row_id()
+            cur = order.index(cur_id) if cur_id in order else 0
+            nxt = max(0, min(len(order) - 1, cur + int(delta)))
+            nxt_id = order[nxt]
+            self.workspace._selected_row_ids = {nxt_id}
+            self.workspace._selection_anchor_id = nxt_id
+            self.workspace._focused_row_id = nxt_id
+            self.workspace._sync_card_selection_visuals()
+            self.workspace._ensure_card_visible(nxt_id)
+            self._open_workspace_quick_preview(nxt_id)
             return
         paths = self.explorer.visible_paths()
         if not paths:
@@ -2663,10 +2764,16 @@ class MainWindow(QMainWindow):
 
     def _on_quick_preview_closed(self) -> None:
         if getattr(self, "_qp_active", False):
+            src = getattr(self, "_quick_preview_source", "")
             self._qp_active = False
+            self._quick_preview_source = ""
+            self._quick_preview_ws_row_id = ""
             if self.center_stack.currentIndex() == 0:
                 self.activateWindow()
-                self.explorer.active_view().setFocus(Qt.FocusReason.ShortcutFocusReason)
+                if src == "workspace":
+                    self.workspace.focus_tray(Qt.FocusReason.ShortcutFocusReason)
+                else:
+                    self.explorer.active_view().setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _on_escape(self) -> None:
         if self.center_stack.currentIndex() == 4:
@@ -2757,6 +2864,11 @@ class MainWindow(QMainWindow):
         if self.explorer.grid.hasFocus() or self.explorer.table.hasFocus():
             if self.explorer.undo_last_action():
                 return
+        if self.workspace.tray_has_focus():
+            if self.workspace.undo_last_removal():
+                return
+            self._show_temp_message("Nothing to undo.")
+            return
         last_src = getattr(self, "_last_undo_source", "")
         if last_src == "workspace" and self.workspace.can_undo_delete():
             self.workspace.undo_last_removal()
