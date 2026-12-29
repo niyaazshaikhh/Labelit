@@ -242,11 +242,11 @@ def test_workspace_ui_sidebar_vertical_scroll_menu_and_undo(tmp_path: Path, monk
     # Annotate menu hidden on main screen, visible only while editor is open
     assert not win.menu_annotate.menuAction().isVisible()
 
-    # Path bar navigation buttons and Library Home removed (live in Go/View menus)
-    assert not hasattr(win.explorer, "back_btn")
-    assert not hasattr(win.explorer, "fwd_btn")
-    assert not hasattr(win.explorer, "up_btn")
-    assert not hasattr(win.explorer, "refresh_btn")
+    # Explorer-style top bar exposes Back, Forward, Up, and Refresh (replacing old hidden-button rule)
+    assert hasattr(win.explorer, "back_btn")
+    assert hasattr(win.explorer, "fwd_btn")
+    assert hasattr(win.explorer, "up_btn")
+    assert hasattr(win.explorer, "refresh_btn")
     assert not hasattr(win, "home_btn")
 
     # Workspace sidebar has only ONE "+" button, and no Paste/Add/Clear buttons on workspace bar

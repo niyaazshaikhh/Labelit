@@ -185,3 +185,38 @@ After verifying the application name `Labelit` (`%LOCALAPPDATA%\Labelit`, `D:\La
 - **Low #6 Fixed:** `workspace_pane.py` skips unnecessary widen/collapse animation when already collapsed (`width <= 52`), and `test_multi_workspace.py` gives the animation settle loop `1.5s` headroom under heavy load. Passed **4/4**.
 - **Low #7 Fixed:** `verify_export_bundle()` now accepts `failed_files` and emits warning strings. Verified (`EXPORT_FAILED: 1`, warning emitted).
 - **Live Data Migration Verified:** Consistent SQLite backup created and restore-verified in `D:\Labelit-Backups\backup_2026-12-28_223144_pre_rename`; copied to `%LOCALAPPDATA%\Labelit` with `ROW_COUNT_DIFFS={}`. Old folders and shortcut kept intact pending owner confirmation.
+
+---
+
+## 8. Bug Hunt & Full Regression Pass (2026-12-29)
+
+Ran **only on isolated synthetic temp files, DBs, configs, and output folders** — zero real labels or originals touched.
+
+### Status of the 8 Specifically Reported Problems
+
+| Reported Issue | Result | Notes |
+| --- | :---: | --- |
+| Back/Forward crash (`deleted QAction`) | **Fixed / Verified** | 6 rapid folder + workspace + editor round-trips + `nav_back()` / `nav_forward()`; `act_refresh` stays valid. `test_back_forward_stability.py` passes. |
+| Stuck screen with panels missing | **Fixed / Verified** | Hiding all 3 panels leaves clickable restore strips; `Alt+Home` restores all 3 cleanly. `test_panel_recovery_guard.py` & `test_layout_recovery.py` pass. |
+| Slowness | **Fixed / Verified** | 1,000-file synthetic folder: `list=238 ms`, `grid=108 ms`; note typing max keystroke `53.1 ms`; cold synthetic startup `2.4–2.8 s` (initial Qt + Windows shell icon init). |
+| Stuck selection in Workspace | **Fixed / Verified** | Click selects 1 card; `Esc` / empty-space / outside click clears; Ctrl/Shift multi-select; right panel unchanged. `test_selection_behavior.py` passes. |
+| Status colours not updating | **Fixed / Verified** | Immediate updates on add, remove, undo remove, clear, delete workspace, undo delete, switch workspace, export, and startup repair. Right panel clearly labeled `Workspace Status`. |
+| `"Done"` after export is deleted | **Fixed (including race condition)** | Deleting last reachable export reverts to `In progress` / `Unlabeled`; unreachable drives & legacy `Done` kept safe. **New race bug found & fixed below.** |
+| Half-typed style tags | **Fixed / Verified** | `TagChipsEditor` commits only on `Enter`, `,`, completer pick, or leaving field; bad suggestions deletable via right-click. |
+| Reversed-looking scroll bars | **Fixed / Verified** | Dark track `#181818` vs solid handle `#424242` (higher luminance on dark; `#F4F6F9` vs `#C1C1C1` on light). |
+
+### Bugs Found & Fixed (in priority order, separate commits)
+
+| Severity | Bug & Steps to Reproduce | Root Cause | Fix & Commit | Test |
+| --- | --- | --- | --- | --- |
+| **Data safety / High** | Corrupt SQLite DB left an open OS file handle on Windows (`WinError 32` when replacing/deleting the file). Steps: open a non-SQLite file with `DataStore(bad_db, lib)`. | `DataStore.__init__()` ran `_init_schema()` without closing `self.conn` if `sqlite3.DatabaseError` was raised. | Wrapped PRAGMAs + `_init_schema()` in `try/except` that closes `self.conn` before re-raising. | `test_store_and_paths.py::test_corrupt_db_closes_handle_without_overwrite` |
+| **Crash / High** | Re-hashing an **already-registered** file while locked (`msvcrt.LK_NBLCK`, e.g., open in CorelDRAW) raised unhandled `PermissionError`. | Only the new-file branch of `get_or_register_file()` caught `OSError`; line 249 (`else:` branch) was unguarded. | Caught `OSError`, logged warning, kept prior DB hash. | `test_store_and_paths.py::test_locked_existing_file_rehash_does_not_crash` |
+| **Wrong result / Medium** | Pressing **Refresh** (`F5`) right after deleting an export folder while a startup or activation export check was already running silently dropped the refresh, leaving `Done` stuck. Caught by full pytest baseline (`test_done_depends_on_export_and_refresh_updates_ui:174`). | `_check_exports_in_background()` returned early when `_export_check_in_flight` was `True` without queuing a follow-up check. | Added `_export_check_pending` flag so forced Refresh queues one fresh run immediately when the in-flight check ends. | `test_export_done_tracking_and_tags.py::test_done_depends_on_export_and_refresh_updates_ui` |
+| **Stale tests / Low** | `test_multi_workspace.py:246` expected `back_btn` absent (before Explorer top bar returned); `test_ui_smoke.py:74` expected `"Save Prompt"` (before `References` / `Resources` buttons). | Tests weren't updated after approved UI changes. | Updated both assertions to match current approved controls. | `test_multi_workspace.py`, `test_ui_smoke.py`, `test_menu_and_icons.py` |
+
+### Stress & Failure-Mode Checks (Synthetic Data Only)
+- **Pass:** Scrollbar contrast (Dark & Light), 1,000-file folder (`list=238 ms`, `grid=108 ms`), 6× Back/Forward + editor round-trips, panel restore strips + `Alt+Home`, note typing (`max=53.1 ms`), Workspace selection + `Esc`, disconnected drive `Q:\` + unreachable UNC `\\__no_such_host__`, locked file add to Workspace, corrupt CDR (`unknown_cdr`, `None`), cancelled Resources export (`leftover=0`, stays `in_progress`), Style Tags no half-typed words, missing file during export, original synthetic file SHA-256 unchanged (`changed=[]`), damaged `config.json` recovery, damaged SQLite DB preserved without overwrite, force-close `.running` marker.
+
+### What Wasn't Fixed / Couldn't Be Tested
+- **Not fixed (known lower-priority notes):** Cold synthetic startup is `~2.4–2.8 s` (mostly first-time Qt + Windows shell icon init); `test_multi_workspace.py` drag test emits PySide6 deprecation warnings for the 5-arg `QDragEnterEvent` constructor.
+- **Not tested (physical/external limits):** Physically unplugging the live network share, truly full disk (`ENOSPC`), physical two-finger trackpad swipe/pinch hardware gestures, live CorelDRAW 2022 COM hang against `D:\Projects\sample-copies` (folder not yet populated), and Phase 5/6 unbuilt features.
