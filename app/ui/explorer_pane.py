@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -69,11 +70,18 @@ from app.services.filesystem import format_size
 from app.services.thumbnails import ThumbnailService
 from app.services.win_icons import is_hidden_or_system
 from app.services.win_nav import (
+    delete_path_permanently,
     get_local_and_mapped_drives,
     get_network_drive_roots,
     is_drive_root,
     is_network_or_unc_path,
     is_protected_system_path,
+    next_new_folder_name,
+    open_windows_properties,
+    resolve_collision_path,
+    reveal_in_windows_explorer,
+    send_folder_to_recycle_bin,
+    validate_windows_folder_name,
 )
 from app.ui.icons import lucide_icon, lucide_pixmap, status_icon_name_and_color
 from app.ui.theme import theme_colors
@@ -480,6 +488,84 @@ class _BrowserGridDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+def _make_drag_badge_pixmap(paths: list[str]) -> QPixmap:
+    """Create a crisp translucent count pill for single/multi-select drags."""
+    n = len(paths)
+    if n == 1:
+        p = Path(paths[0])
+        lbl = p.name if len(p.name) <= 22 else p.name[:19] + "…"
+    else:
+        lbl = f"{n} items"
+    pm = QPixmap(1, 1)
+    from PySide6.QtGui import QFont
+
+    f = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+    fm = QFontMetrics(f)
+    w = min(220, max(68, fm.horizontalAdvance(lbl) + 22))
+    h = 26
+    pm = QPixmap(w, h)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setBrush(QColor(4, 57, 94, 232))
+    p.setPen(QPen(QColor("#0078D4"), 1.2))
+    p.drawRoundedRect(1, 1, w - 2, h - 2, 6, 6)
+    p.setFont(f)
+    p.setPen(QColor("#FFFFFF"))
+    p.drawText(QRect(8, 0, w - 16, h), int(Qt.AlignmentFlag.AlignCenter), lbl)
+    p.end()
+    return pm
+
+
+class _BrowserRenameEdit(QLineEdit):
+    """Inline file/folder rename editor isolated from browser shortcuts; stem-only pre-select."""
+
+    commit_requested = Signal()
+    cancel_requested = Signal()
+
+    def event(self, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.ShortcutOverride:
+            k = event.key()
+            mods = event.modifiers()
+            if k in (
+                Qt.Key.Key_Escape,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Backspace,
+                Qt.Key.Key_Delete,
+                Qt.Key.Key_F2,
+                Qt.Key.Key_Space,
+            ) or (
+                (mods & Qt.KeyboardModifier.ControlModifier)
+                and k in (Qt.Key.Key_Z, Qt.Key.Key_A, Qt.Key.Key_C, Qt.Key.Key_X, Qt.Key.Key_V)
+            ):
+                event.accept()
+                return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        k = event.key()
+        if k == Qt.Key.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.commit_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        reason = event.reason()
+        if reason in (
+            Qt.FocusReason.MouseFocusReason,
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+        ):
+            self.cancel_requested.emit()
+        super().focusOutEvent(event)
+
+
 class _DraggableTable(QTableWidget):
     """QTableWidget supporting reliable real-mouse drags into Workspace."""
 
@@ -524,6 +610,8 @@ class _DraggableTable(QTableWidget):
         mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
         drag = QDrag(self)
         drag.setMimeData(mime)
+        drag.setPixmap(_make_drag_badge_pixmap(paths))
+        drag.setHotSpot(QPoint(16, 13))
         drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
 
 
@@ -710,6 +798,8 @@ class _DraggableList(QListWidget):
         mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
         drag = QDrag(self)
         drag.setMimeData(mime)
+        drag.setPixmap(_make_drag_badge_pixmap(paths))
+        drag.setHotSpot(QPoint(16, 13))
         drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
 
 
@@ -822,6 +912,9 @@ class ExplorerPane(QWidget):
     sort_changed = Signal(str, bool, bool)  # (field, descending, folders_first)
     view_mode_changed = Signal(str)  # "list" | "grid"
     quick_preview_requested = Signal(str)  # path str
+    workspace_add_requested = Signal(list)  # list[Path]
+    workspace_remove_requested = Signal(list)  # list[Path]
+    fs_changed = Signal(str)  # folder path mutated by CRUD
     external_fs_changed = Signal(str)  # folder path changed in Windows Explorer
     status_message = Signal(str)
 
@@ -868,6 +961,15 @@ class ExplorerPane(QWidget):
         self._typeahead_timer.timeout.connect(self.clear_typeahead)
         self._colors = dict(theme_colors("dark"))
         self._active_ws_name: str = "Workspace 1"
+        self._ws_membership_fn = None
+        self._cut_paths: set[str] = set()
+        self._cut_is_active: bool = False
+        self._undo_stack: list[dict] = []
+        self._rename_edit: _BrowserRenameEdit | None = None
+        self._rename_target_path: Path | None = None
+        self._pending_rename_path: str = ""
+        self._recycle_bin_fn = send_folder_to_recycle_bin
+        self._perm_delete_fn = delete_path_permanently
         self._drive_labels: dict[str, str] = self._load_drive_labels()
         self._syncing_tree: bool = False
         self._pending_tree_path: str = ""
@@ -1236,7 +1338,7 @@ class ExplorerPane(QWidget):
         self.state_clear_search_btn.clicked.connect(self._clear_search)
         btn_row.addWidget(self.state_clear_search_btn)
         self.state_search_sub_btn = QPushButton("Search Subfolders")
-        self.state_search_sub_btn.setIcon(lucide_icon("folder-search", size=13))
+        self.state_search_sub_btn.setIcon(lucide_icon("search", size=13))
         self.state_search_sub_btn.setVisible(False)
         self.state_search_sub_btn.clicked.connect(self._switch_to_subfolders_and_search)
         btn_row.addWidget(self.state_search_sub_btn)
@@ -1293,6 +1395,357 @@ class ExplorerPane(QWidget):
         except Exception:
             pass
         return labels
+
+    def set_workspace_membership_fn(self, fn) -> None:
+        self._ws_membership_fn = fn
+
+    def _ws_member_keys(self) -> set[str]:
+        if callable(self._ws_membership_fn):
+            try:
+                return {_norm_key(str(x)) for x in self._ws_membership_fn()}
+            except Exception:
+                return set()
+        return set()
+
+    def is_renaming(self) -> bool:
+        return self._rename_edit is not None
+
+    def clear_cut_state(self) -> bool:
+        had = bool(self._cut_paths or self._cut_is_active)
+        self._cut_paths.clear()
+        self._cut_is_active = False
+        for i in range(self.grid.count()):
+            it = self.grid.item(i)
+            if it is not None and it.data(_ROLE_IS_CUT):
+                it.setData(_ROLE_IS_CUT, False)
+        self.grid.viewport().update()
+        return had
+
+    def _apply_cut_roles(self) -> None:
+        for i in range(self.grid.count()):
+            it = self.grid.item(i)
+            if it is not None:
+                p_str = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                it.setData(_ROLE_IS_CUT, bool(p_str and _norm_key(p_str) in self._cut_paths))
+        self.grid.viewport().update()
+
+    def _push_undo(self, action: dict) -> None:
+        self._undo_stack.append(action)
+        if len(self._undo_stack) > 30:
+            self._undo_stack = self._undo_stack[-30:]
+
+    def undo_last_action(self) -> bool:
+        if not self._undo_stack:
+            return False
+        act = self._undo_stack.pop()
+        kind = act.get("kind")
+        try:
+            if kind == "rename":
+                old_p = Path(act["old_path"])
+                new_p = Path(act["new_path"])
+                if new_p.exists() and not old_p.exists():
+                    os.rename(new_p, old_p)
+                    self.status_message.emit(f"Undid rename: '{new_p.name}' → '{old_p.name}'")
+                    self.fs_changed.emit(str(old_p.parent))
+                    self.refresh(preserve_scroll=True)
+                    return True
+            elif kind == "move":
+                moves = list(act.get("moves") or [])
+                restored = 0
+                for src_s, dst_s in reversed(moves):
+                    src_p, dst_p = Path(src_s), Path(dst_s)
+                    if dst_p.exists() and src_p.parent.is_dir():
+                        target, _rn = resolve_collision_path(src_p.parent, src_p.name)
+                        shutil.move(str(dst_p), str(target))
+                        restored += 1
+                if restored:
+                    self.status_message.emit(f"Undid move ({restored} item{'s' if restored != 1 else ''})")
+                    self.fs_changed.emit(self._current_folder)
+                    self.refresh(preserve_scroll=True)
+                    return True
+            elif kind == "mkdir":
+                p = Path(act["path"])
+                if p.is_dir() and not any(p.iterdir()):
+                    p.rmdir()
+                    self.status_message.emit(f"Undid new folder '{p.name}'")
+                    self.fs_changed.emit(str(p.parent))
+                    self.refresh(preserve_scroll=True)
+                    return True
+        except OSError as exc:
+            self.status_message.emit(f"Undo failed: {exc}")
+        return False
+
+    def cancel_inline_rename(self) -> bool:
+        edit = self._rename_edit
+        if edit is None:
+            return False
+        self._rename_edit = None
+        self._rename_target_path = None
+        edit.hide()
+        edit.deleteLater()
+        self.active_view().setFocus(Qt.FocusReason.ShortcutFocusReason)
+        return True
+
+    def begin_inline_rename(self, target_path: Path | None = None) -> bool:
+        if target_path is None:
+            paths = self._selected_all_paths()
+            if not paths:
+                cur = self._current_index_row()
+                p = self._path_at_row(cur)
+                paths = [p] if p is not None else []
+            if len(paths) != 1:
+                return False
+            target_path = paths[0]
+        if is_protected_system_path(target_path):
+            self.status_message.emit(f"Cannot rename protected system item: {target_path.name}")
+            return False
+        self.cancel_inline_rename()
+        target_key = _norm_key(target_path)
+        view = self.active_view()
+        vp = view.viewport()
+        rect = QRect()
+        if self._view_mode == "grid":
+            for r in range(self.grid.count()):
+                it = self.grid.item(r)
+                if it is not None and _norm_key(str(it.data(Qt.ItemDataRole.UserRole) or "")) == target_key:
+                    self.grid.scrollToItem(it)
+                    cell_r = self.grid.visualRect(self.grid.model().index(r, 0))
+                    _card_r, _thumb_r, label_r = self.grid_delegate.card_rects(cell_r)
+                    rect = QRect(label_r.left() - 2, label_r.top() - 2, label_r.width() + 4, 24)
+                    break
+        else:
+            for r in range(self.table.rowCount()):
+                it = self.table.item(r, 0)
+                if it is not None and _norm_key(str(it.data(Qt.ItemDataRole.UserRole) or "")) == target_key:
+                    self.table.scrollToItem(it)
+                    rect = self.table.visualRect(self.table.model().index(r, 0)).adjusted(22, 1, -2, -1)
+                    break
+        if rect.isEmpty():
+            return False
+
+        edit = _BrowserRenameEdit(vp)
+        edit.setText(target_path.name)
+        edit.setGeometry(rect)
+        edit.setStyleSheet(
+            "QLineEdit { background-color: #252526; color: #FFFFFF; border: 1px solid #0078D4; "
+            "border-radius: 3px; padding: 0 4px; font-size: 8.5pt; }"
+        )
+        edit.commit_requested.connect(self._commit_inline_rename)
+        edit.cancel_requested.connect(self.cancel_inline_rename)
+        self._rename_edit = edit
+        self._rename_target_path = target_path
+        edit.show()
+        edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        # Stem-only pre-selection for files; full name for folders & leading-dot extensionless names
+        name = target_path.name
+        if not target_path.is_dir():
+            dot = name.rfind(".")
+            if dot > 0:
+                edit.setSelection(0, dot)
+            else:
+                edit.selectAll()
+        else:
+            edit.selectAll()
+        return True
+
+    def _commit_inline_rename(self) -> None:
+        edit = self._rename_edit
+        target = self._rename_target_path
+        if edit is None or target is None:
+            return
+        new_name = edit.text()
+        if new_name == target.name:
+            self.cancel_inline_rename()
+            return
+        try:
+            siblings = [p.name for p in target.parent.iterdir()]
+        except OSError:
+            siblings = []
+        ok, err = validate_windows_folder_name(new_name, siblings, current_name=target.name)
+        if not ok:
+            edit.setToolTip(err)
+            edit.setStyleSheet(
+                "QLineEdit { background-color: #252526; color: #FFFFFF; border: 1px solid #E57373; "
+                "border-radius: 3px; padding: 0 4px; font-size: 8.5pt; }"
+            )
+            self.status_message.emit(err)
+            return
+        new_path = target.parent / new_name
+        try:
+            os.rename(target, new_path)
+        except OSError as exc:
+            self.status_message.emit(f"Rename failed: {exc}")
+            return
+        self.cancel_inline_rename()
+        self._push_undo({"kind": "rename", "old_path": str(target), "new_path": str(new_path)})
+        self.status_message.emit(f"Renamed '{target.name}' → '{new_name}'")
+        self.fs_changed.emit(str(target.parent))
+        self.refresh(preserve_scroll=True)
+        self.wait_for_load(1500)
+        self._select_path_if_present(new_path)
+
+    def _select_path_if_present(self, target: Path) -> None:
+        key = _norm_key(target)
+        for r in range(self._item_count()):
+            p = self._path_at_row(r)
+            if p is not None and _norm_key(p) == key:
+                self._sel_anchor = r
+                self._select_row_set({r}, current=r)
+                return
+
+    def create_new_folder(self) -> Path | None:
+        if not self._current_folder:
+            return None
+        cur = Path(self._current_folder)
+        if is_protected_system_path(cur):
+            self.status_message.emit(f"Cannot create folders in protected system location: {cur}")
+            return None
+        name = next_new_folder_name(cur)
+        new_dir = cur / name
+        try:
+            new_dir.mkdir()
+        except OSError as exc:
+            self.status_message.emit(f"Could not create folder: {exc}")
+            return None
+        self._push_undo({"kind": "mkdir", "path": str(new_dir)})
+        self._pending_rename_path = str(new_dir)
+        self.status_message.emit(f"Created '{name}'")
+        self.fs_changed.emit(self._current_folder)
+        self.refresh(preserve_scroll=True)
+        return new_dir
+
+    def delete_selected(self, *, permanent: bool = False) -> int:
+        paths = self._selected_all_paths()
+        if not paths:
+            cur = self._current_index_row()
+            p = self._path_at_row(cur)
+            if p is not None:
+                paths = [p]
+        if not paths:
+            return 0
+        for p in paths:
+            if is_protected_system_path(p):
+                self.status_message.emit(f"Cannot delete protected system item: {p.name}")
+                return 0
+            if permanent and is_network_or_unc_path(str(p), self._network_roots):
+                self.status_message.emit("Permanent delete is disabled on network locations.")
+                return 0
+        from app.ui.dialog_base import ask_confirm
+
+        n = len(paths)
+        label = f"'{paths[0].name}'" if n == 1 else f"{n} selected items"
+        if permanent:
+            ok = ask_confirm(
+                self,
+                "Delete Permanently?",
+                f"Permanently delete {label}?\nThis cannot be undone.",
+                confirm_text="Delete Permanently",
+                cancel_text="Cancel",
+                danger=True,
+            )
+        else:
+            ok = ask_confirm(
+                self,
+                "Move to Recycle Bin?",
+                f"Move {label} to the Windows Recycle Bin?\nYou can restore items from Recycle Bin later.",
+                confirm_text="Move to Recycle Bin",
+                cancel_text="Cancel",
+                danger=True,
+            )
+        if not ok:
+            return 0
+        deleted = 0
+        last_msg = ""
+        for p in paths:
+            if permanent:
+                res_ok, msg = self._perm_delete_fn(p)
+            else:
+                res_ok, msg = self._recycle_bin_fn(p)
+            last_msg = msg
+            if res_ok:
+                deleted += 1
+        if deleted:
+            self.status_message.emit(
+                last_msg if n == 1 else f"Moved {deleted} item(s) to Windows Recycle Bin" if not permanent else f"Permanently deleted {deleted} item(s)"
+            )
+            self.fs_changed.emit(self._current_folder)
+            self.refresh(preserve_scroll=True)
+        elif last_msg:
+            self.status_message.emit(last_msg)
+        return deleted
+
+    def copy_selected_paths_text(self) -> int:
+        paths = self._selected_all_paths()
+        if not paths:
+            cur = self._current_index_row()
+            p = self._path_at_row(cur)
+            if p is not None:
+                paths = [p]
+        if not paths:
+            return 0
+        QApplication.clipboard().setText("\n".join(str(p) for p in paths))
+        n = len(paths)
+        self.status_message.emit(f"Copied {n} path{'s' if n != 1 else ''}")
+        return n
+
+    def paste_from_clipboard(self, dest_dir: Path | None = None) -> int:
+        dest = dest_dir or (Path(self._current_folder) if self._current_folder else None)
+        if dest is None or not dest.is_dir():
+            return 0
+        if is_protected_system_path(dest):
+            self.status_message.emit(f"Cannot paste into protected system location: {dest}")
+            return 0
+        mime = QApplication.clipboard().mimeData()
+        if mime is None:
+            return 0
+        src_paths: list[Path] = []
+        if mime.hasFormat("application/x-labelit-paths"):
+            raw = bytes(mime.data("application/x-labelit-paths")).decode("utf-8", errors="ignore")
+            for line in raw.splitlines():
+                s = line.strip()
+                if s:
+                    src_paths.append(Path(s))
+        elif mime.hasUrls():
+            for u in mime.urls():
+                if u.isLocalFile():
+                    src_paths.append(Path(u.toLocalFile()))
+        if not src_paths:
+            return 0
+
+        is_cut = bool(mime.hasFormat("application/x-labelit-cut") or self._cut_is_active)
+        done_moves: list[tuple[str, str]] = []
+        count = 0
+        renamed_any = False
+        for src in src_paths:
+            if not src.exists():
+                continue
+            target, was_renamed = resolve_collision_path(dest, src.name)
+            if was_renamed:
+                renamed_any = True
+            try:
+                if is_cut:
+                    if is_protected_system_path(src):
+                        continue
+                    shutil.move(str(src), str(target))
+                    done_moves.append((str(src), str(target)))
+                elif src.is_dir():
+                    shutil.copytree(str(src), str(target))
+                else:
+                    shutil.copy2(str(src), str(target))
+                count += 1
+            except OSError as exc:
+                self.status_message.emit(f"Paste failed for '{src.name}': {exc}")
+        if is_cut and count:
+            self.clear_cut_state()
+            if done_moves:
+                self._push_undo({"kind": "move", "moves": done_moves})
+        if count:
+            suffix = " (auto-renamed to avoid overwrite)" if renamed_any else ""
+            verb = "Moved" if is_cut else "Pasted"
+            self.status_message.emit(f"{verb} {count} item{'s' if count != 1 else ''}{suffix}")
+            self.fs_changed.emit(str(dest))
+            self.refresh(preserve_scroll=True)
+        return count
 
     def apply_theme(self, effective: Literal["light", "dark"]) -> None:
         self._colors = dict(theme_colors(effective))
@@ -1448,10 +1901,10 @@ class ExplorerPane(QWidget):
         icon_map = {
             "loading": ("loader-circle", self._colors["primary"]),
             "empty": ("folder-open", "#8B8B8B"),
-            "no_matches": ("search-x", "#8B8B8B"),
+            "no_matches": ("search", "#8B8B8B"),
             "offline": ("wifi-off", "#CCA700"),
-            "denied": ("shield-alert", "#E57373"),
-            "error": ("alert-triangle", "#E57373"),
+            "denied": ("lock", "#E57373"),
+            "error": ("info", "#E57373"),
         }
         ic_name, ic_col = icon_map.get(kind, ("folder-open", "#8B8B8B"))
         self.state_icon_label.setPixmap(lucide_pixmap(ic_name, color=ic_col, size=32, dpr=2.0))
@@ -2383,6 +2836,8 @@ class ExplorerPane(QWidget):
 
         self._entries = raw_entries
         self._apply_filter_and_sort()
+        if self._cut_paths:
+            self._apply_cut_roles()
         if self._dir_pending_restore_scroll is not None:
             self.set_scroll_value(self._dir_pending_restore_scroll)
         elif self._dir_pending_preserve_scroll:
@@ -2391,6 +2846,13 @@ class ExplorerPane(QWidget):
             self.grid.verticalScrollBar().setValue(0)
             self.table.verticalScrollBar().setValue(0)
         self._dir_pending_restore_scroll = None
+        if self._pending_rename_path:
+            pend = self._pending_rename_path
+            self._pending_rename_path = ""
+            p_obj = Path(pend)
+            if p_obj.exists():
+                self._select_path_if_present(p_obj)
+                self.begin_inline_rename(p_obj)
 
     def refresh(self, *, preserve_scroll: bool = True, restore_scroll: int | None = None) -> None:
         if not self._current_folder:
@@ -2738,49 +3200,163 @@ class ExplorerPane(QWidget):
         ]
 
     def _show_list_context_menu(self, pos) -> None:
-        self._show_context_menu(self.table.viewport().mapToGlobal(pos))
+        idx = self.table.indexAt(pos)
+        if idx.isValid():
+            r = idx.row()
+            if r not in self._selected_rows_set():
+                self._sel_anchor = r
+                self._select_row_set({r}, current=r)
+            self._show_context_menu(self.table.viewport().mapToGlobal(pos), on_item=True)
+        else:
+            self._show_context_menu(self.table.viewport().mapToGlobal(pos), on_item=False)
 
     def _show_grid_context_menu(self, pos) -> None:
-        self._show_context_menu(self.grid.viewport().mapToGlobal(pos))
+        idx = self.grid.indexAt(pos)
+        if idx.isValid():
+            r = idx.row()
+            if r not in self._selected_rows_set():
+                self._sel_anchor = r
+                self._select_row_set({r}, current=r)
+            self._show_context_menu(self.grid.viewport().mapToGlobal(pos), on_item=True)
+        else:
+            self._show_context_menu(self.grid.viewport().mapToGlobal(pos), on_item=False)
+
+    def _show_context_menu_for_focus(self) -> None:
+        view = self.active_view()
+        cur = self._current_index_row()
+        if cur >= 0:
+            idx = view.model().index(cur, 0)
+            r = view.visualRect(idx)
+            gpos = view.viewport().mapToGlobal(r.center() if not r.isEmpty() else QPoint(24, 24))
+            self._show_context_menu(gpos, on_item=True)
+        else:
+            self._show_context_menu(view.viewport().mapToGlobal(QPoint(24, 24)), on_item=False)
 
     def copy_selected_to_clipboard(self, *, is_cut: bool = False) -> int:
-        """Put selected file paths on the system clipboard as paths + file URLs (never moves files)."""
-        paths = [p for p in self.selected_file_paths() if p.is_file()]
+        """Put selected paths on clipboard as paths + file URLs. Cut marks items dimmed (0.50)."""
+        paths = self._selected_all_paths()
         if not paths:
-            self.status_message.emit("Select one or more files first.")
+            cur = self._current_index_row()
+            p = self._path_at_row(cur)
+            if p is not None:
+                paths = [p]
+        if not paths:
+            self.status_message.emit("Select one or more items first.")
+            return 0
+        if is_cut and any(is_protected_system_path(p) for p in paths):
+            self.status_message.emit("Cannot cut protected system item(s).")
             return 0
         mime = QMimeData()
         mime.setData("application/x-labelit-paths", "\n".join(str(p) for p in paths).encode("utf-8"))
         mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+        if is_cut:
+            mime.setData("application/x-labelit-cut", b"1")
+            self._cut_paths = {_norm_key(str(p)) for p in paths}
+            self._cut_is_active = True
+            self._apply_cut_roles()
+        else:
+            self.clear_cut_state()
         QApplication.clipboard().setMimeData(mime)
         n = len(paths)
         if is_cut:
-            self.status_message.emit(
-                f"Cut treated as copy — {n} file path{'s' if n != 1 else ''} on clipboard (originals untouched)"
-            )
+            self.status_message.emit(f"Cut {n} item{'s' if n != 1 else ''} — press Ctrl+V in target folder or Esc to cancel")
         else:
-            self.status_message.emit(f"Copied {n} file path{'s' if n != 1 else ''} to clipboard")
+            self.status_message.emit(f"Copied {n} item{'s' if n != 1 else ''} to clipboard")
         return n
 
-    def _show_context_menu(self, global_pos) -> None:
-        paths = self.selected_file_paths()
-        if not paths:
+    def _build_item_context_menu(self, menu: QMenu) -> None:
+        all_paths = self._selected_all_paths()
+        if not all_paths:
             return
-        menu = QMenu(self)
-        act_copy = menu.addAction(lucide_icon("copy", size=14), "Copy (Ctrl+C)")
-        act_copy.triggered.connect(lambda: self.copy_selected_to_clipboard(is_cut=False))
-        act_cut = menu.addAction(lucide_icon("scissors", size=14), "Cut (Ctrl+X)")
+        file_paths = [p for p in all_paths if p.is_file()]
+        single = all_paths[0] if len(all_paths) == 1 else None
+        any_protected = any(is_protected_system_path(p) for p in all_paths)
+        ws_name = self._active_ws_name or "Workspace 1"
+        ws_keys = self._ws_member_keys()
+
+        act_open = menu.addAction(lucide_icon("external-link", size=14), "Open\tEnter")
+        act_open.triggered.connect(self._activate_current_or_selected)
+        act_qp = menu.addAction(lucide_icon("eye", size=14), "Quick Preview\tSpace")
+        act_qp.triggered.connect(self._trigger_quick_preview)
+        menu.addSeparator()
+
+        if file_paths:
+            all_in_ws = all(_norm_key(str(p)) in ws_keys for p in file_paths)
+            if all_in_ws:
+                act_ws = menu.addAction(lucide_icon("minus", size=14), f"Remove from {ws_name}")
+                act_ws.triggered.connect(lambda: self.workspace_remove_requested.emit(file_paths))
+            else:
+                act_ws = menu.addAction(lucide_icon("plus", size=14), f"Add to {ws_name}")
+                act_ws.triggered.connect(lambda: self.workspace_add_requested.emit(file_paths))
+            act_job = menu.addAction(lucide_icon("briefcase", size=14), f"Add {len(file_paths)} file(s) to Job / Group…")
+            act_job.triggered.connect(lambda: self.add_to_job_requested.emit(file_paths))
+            if len(file_paths) >= 2:
+                act_link = menu.addAction(lucide_icon("link", size=14), f"Link {len(file_paths)} selected files together…")
+                act_link.triggered.connect(lambda: self.link_files_requested.emit(file_paths))
+            menu.addSeparator()
+
+        act_cut = menu.addAction(lucide_icon("scissors", size=14), "Cut\tCtrl+X")
+        act_cut.setEnabled(not any_protected)
         act_cut.triggered.connect(lambda: self.copy_selected_to_clipboard(is_cut=True))
+        act_copy = menu.addAction(lucide_icon("copy", size=14), "Copy\tCtrl+C")
+        act_copy.triggered.connect(lambda: self.copy_selected_to_clipboard(is_cut=False))
+        paste_target = single if (single is not None and single.is_dir()) else Path(self._current_folder)
+        act_paste = menu.addAction(lucide_icon("clipboard-paste", size=14), "Paste\tCtrl+V")
+        act_paste.setEnabled(bool(paste_target and paste_target.is_dir() and not is_protected_system_path(paste_target)))
+        act_paste.triggered.connect(lambda _c=False, t=paste_target: self.paste_from_clipboard(t))
+        act_cp_path = menu.addAction(lucide_icon("copy", size=14), "Copy Path\tCtrl+Shift+C")
+        act_cp_path.triggered.connect(self.copy_selected_paths_text)
         menu.addSeparator()
-        act_job = menu.addAction(f"Add {len(paths)} file(s) to Job / Group…")
-        act_job.triggered.connect(lambda: self.add_to_job_requested.emit(paths))
-        if len(paths) >= 2:
-            act_link = menu.addAction(f"Link {len(paths)} selected files together…")
-            act_link.triggered.connect(lambda: self.link_files_requested.emit(paths))
+
+        if single is not None:
+            act_rev = menu.addAction(lucide_icon("folder-open", size=14), "Reveal in Windows Explorer")
+            act_rev.triggered.connect(lambda _c=False, p=single: reveal_in_windows_explorer(p))
+            act_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename\tF2")
+            act_ren.setEnabled(not any_protected)
+            act_ren.triggered.connect(lambda _c=False, p=single: self.begin_inline_rename(p))
+        act_del = menu.addAction(lucide_icon("trash", size=14), "Delete (Recycle Bin)…\tDel")
+        act_del.setEnabled(not any_protected)
+        act_del.triggered.connect(lambda: self.delete_selected(permanent=False))
+        if single is not None:
+            act_prop = menu.addAction(lucide_icon("info", size=14), "Properties")
+            act_prop.triggered.connect(lambda _c=False, p=single: open_windows_properties(p))
+
+    def _build_empty_context_menu(self, menu: QMenu) -> None:
+        cur = Path(self._current_folder) if self._current_folder else None
+        protected = bool(cur is None or is_protected_system_path(cur))
+        act_nf = menu.addAction(lucide_icon("folder-plus", size=14), "New Folder\tCtrl+Shift+N")
+        act_nf.setEnabled(not protected)
+        act_nf.triggered.connect(self.create_new_folder)
+        act_paste = menu.addAction(lucide_icon("clipboard-paste", size=14), "Paste\tCtrl+V")
+        act_paste.setEnabled(not protected)
+        act_paste.triggered.connect(lambda: self.paste_from_clipboard(cur))
         menu.addSeparator()
-        if len(paths) == 1:
-            act_open = menu.addAction("Open")
-            act_open.triggered.connect(lambda: self.file_activated.emit(str(paths[0])))
+        sort_sub = menu.addMenu("Sort by")
+        self.populate_sort_menu(sort_sub)
+        view_sub = menu.addMenu("View")
+        act_l = view_sub.addAction("List")
+        act_l.setCheckable(True)
+        act_l.setChecked(self._view_mode == "list")
+        act_l.triggered.connect(lambda: self.set_view_mode("list"))
+        act_g = view_sub.addAction("Grid")
+        act_g.setCheckable(True)
+        act_g.setChecked(self._view_mode == "grid")
+        act_g.triggered.connect(lambda: self.set_view_mode("grid"))
+        menu.addSeparator()
+        act_sa = menu.addAction("Select All\tCtrl+A")
+        act_sa.triggered.connect(self.select_all_visible)
+        act_ref = menu.addAction(lucide_icon("refresh-cw", size=14), "Refresh\tF5")
+        act_ref.triggered.connect(self.refresh)
+        if cur is not None:
+            act_exp = menu.addAction(lucide_icon("folder-open", size=14), "Open in Windows Explorer")
+            act_exp.triggered.connect(lambda _c=False, p=cur: reveal_in_windows_explorer(p))
+
+    def _show_context_menu(self, global_pos, *, on_item: bool = True) -> None:
+        menu = QMenu(self)
+        if on_item and self._selected_all_paths():
+            self._build_item_context_menu(menu)
+        else:
+            self._build_empty_context_menu(menu)
         menu.exec(global_pos)
 
     def _update_sort_btn_tooltip(self) -> None:
@@ -2919,10 +3495,25 @@ class ExplorerPane(QWidget):
                         Qt.Key.Key_Return,
                         Qt.Key.Key_Enter,
                         Qt.Key.Key_Space,
+                        Qt.Key.Key_F2,
+                        Qt.Key.Key_Delete,
+                        Qt.Key.Key_Menu,
                     ):
                         event.accept()
                         return True
-                    if has_ctrl and key in (Qt.Key.Key_R, Qt.Key.Key_A, Qt.Key.Key_F):
+                    if key == Qt.Key.Key_F10 and has_shift:
+                        event.accept()
+                        return True
+                    if has_ctrl and key in (
+                        Qt.Key.Key_R,
+                        Qt.Key.Key_A,
+                        Qt.Key.Key_F,
+                        Qt.Key.Key_X,
+                        Qt.Key.Key_C,
+                        Qt.Key.Key_V,
+                        Qt.Key.Key_Z,
+                        Qt.Key.Key_N,
+                    ):
                         event.accept()
                         return True
             if etype == QEvent.Type.KeyPress:
@@ -2931,9 +3522,37 @@ class ExplorerPane(QWidget):
                 has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
                 has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
                 has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-                if key == Qt.Key.Key_Escape and self.clear_typeahead():
-                    return True
+                if key == Qt.Key.Key_Escape:
+                    if self.clear_typeahead() or self.clear_cut_state():
+                        return True
                 if not has_alt:
+                    if key == Qt.Key.Key_F2 and not has_ctrl:
+                        self.begin_inline_rename()
+                        return True
+                    if key == Qt.Key.Key_Delete and not has_ctrl:
+                        self.delete_selected(permanent=has_shift)
+                        return True
+                    if (key == Qt.Key.Key_F10 and has_shift) or (key == Qt.Key.Key_Menu and not has_ctrl):
+                        self._show_context_menu_for_focus()
+                        return True
+                    if key == Qt.Key.Key_N and has_ctrl and has_shift:
+                        self.create_new_folder()
+                        return True
+                    if key == Qt.Key.Key_X and has_ctrl:
+                        self.copy_selected_to_clipboard(is_cut=True)
+                        return True
+                    if key == Qt.Key.Key_C and has_ctrl:
+                        if has_shift:
+                            self.copy_selected_paths_text()
+                        else:
+                            self.copy_selected_to_clipboard(is_cut=False)
+                        return True
+                    if key == Qt.Key.Key_V and has_ctrl:
+                        self.paste_from_clipboard()
+                        return True
+                    if key == Qt.Key.Key_Z and has_ctrl:
+                        if self.undo_last_action():
+                            return True
                     if key == Qt.Key.Key_Backspace and not has_ctrl:
                         self.go_up()
                         return True

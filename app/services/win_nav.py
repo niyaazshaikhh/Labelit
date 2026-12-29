@@ -527,6 +527,22 @@ def send_folder_to_recycle_bin(folder_path: Path) -> tuple[bool, str]:
         return False, f"Could not move to Recycle Bin: {exc}"
 
 
+def delete_path_permanently(target_path: Path) -> tuple[bool, str]:
+    """Permanently delete a file or folder (caller MUST guard protected/network paths & confirm)."""
+    import shutil
+
+    try:
+        if not target_path.exists():
+            return False, f"Not found: {target_path}"
+        if target_path.is_dir() and not target_path.is_symlink():
+            shutil.rmtree(target_path)
+        else:
+            target_path.unlink()
+        return True, f"Permanently deleted '{target_path.name}'."
+    except OSError as exc:
+        return False, f"Could not delete '{target_path.name}': {exc}"
+
+
 def reveal_in_windows_explorer(folder_path: Path) -> tuple[bool, str]:
     """Open Windows Explorer selecting `folder_path` (or opening drive root directly)."""
     raw = str(folder_path)

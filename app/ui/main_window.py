@@ -1015,6 +1015,10 @@ class MainWindow(QMainWindow):
         self.inspector._large_overlay.step_requested.connect(self._step_quick_preview)
         self.inspector._large_overlay.closed.connect(self._on_quick_preview_closed)
         self.explorer.file_activated.connect(self._on_file_activated)
+        self.explorer.workspace_add_requested.connect(self._on_explorer_ws_add)
+        self.explorer.workspace_remove_requested.connect(self._on_explorer_ws_remove)
+        self.explorer.fs_changed.connect(self.bus.folder_fs_changed.emit)
+        self.explorer.set_workspace_membership_fn(self._explorer_ws_member_paths)
         self.explorer.add_to_job_requested.connect(self._add_paths_to_job_dialog)
         self.explorer.link_files_requested.connect(self._link_selected_files_dialog)
         self.explorer.back_requested.connect(self.nav_back)
@@ -2673,6 +2677,9 @@ class MainWindow(QMainWindow):
         if overlay is not None and overlay.isVisible():
             overlay.close_overlay()
             return
+        if self.explorer.is_renaming():
+            self.explorer.cancel_inline_rename()
+            return
         if self.explorer.addr_stack.currentIndex() == 1:
             self.explorer.cancel_path_edit()
             return
@@ -2686,6 +2693,8 @@ class MainWindow(QMainWindow):
             self.explorer._clear_search()
             return
         if self.explorer.clear_typeahead():
+            return
+        if self.explorer.clear_cut_state():
             return
         self.workspace.clear_selection()
         self.explorer.clear_selection()
@@ -2701,6 +2710,9 @@ class MainWindow(QMainWindow):
             return
         if self.is_workflow_active():
             self._workflow_canvas.paste_from_clipboard()
+            return
+        if self.explorer.grid.hasFocus() or self.explorer.table.hasFocus():
+            self.explorer.paste_from_clipboard()
             return
         self.workspace.paste_from_clipboard()
 
@@ -2721,6 +2733,9 @@ class MainWindow(QMainWindow):
             if not focus.isReadOnly():
                 focus.undo()
             return
+        if self.explorer.grid.hasFocus() or self.explorer.table.hasFocus():
+            if self.explorer.undo_last_action():
+                return
         last_src = getattr(self, "_last_undo_source", "")
         if last_src == "workspace" and self.workspace.can_undo_delete():
             self.workspace.undo_last_removal()
@@ -2932,10 +2947,54 @@ class MainWindow(QMainWindow):
         # Keep workspace right panel strictly synced to active workspace (never replaced!)
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
 
+    def _explorer_ws_member_paths(self) -> list[str]:
+        ws_id = self.workspace.active_workspace_id()
+        out: list[str] = []
+        for it in self.store.list_workspace_items(ws_id):
+            if it.get("item_type") != "file":
+                continue
+            rp = it.get("resolved_path") or ""
+            if not rp and it.get("item_id"):
+                rec = self.store.get_file_record(str(it["item_id"]))
+                rp = (rec or {}).get("resolved_path") or ""
+            if rp:
+                out.append(str(rp))
+        return out
+
+    def _on_explorer_ws_add(self, paths: list[Path]) -> None:
+        if paths:
+            self.workspace.add_files(paths)
+            self.explorer.update_file_statuses()
+            self._update_counts(self.explorer.selected_item_count())
+
+    def _on_explorer_ws_remove(self, paths: list[Path]) -> None:
+        ws_id = self.workspace.active_workspace_id()
+        norm_targets = {os.path.normcase(os.path.normpath(str(p))) for p in paths}
+        removed = 0
+        for it in list(self.store.list_workspace_items(ws_id)):
+            if it.get("item_type") != "file":
+                continue
+            rp = str(it.get("resolved_path") or "")
+            if not rp and it.get("item_id"):
+                rec = self.store.get_file_record(str(it["item_id"]))
+                rp = str((rec or {}).get("resolved_path") or "")
+            if rp and os.path.normcase(os.path.normpath(rp)) in norm_targets:
+                wid = it.get("workspace_id") or it.get("id")
+                if wid:
+                    self.store.remove_workspace_item(str(wid))
+                    removed += 1
+        if removed:
+            self.workspace.refresh()
+            self.explorer.update_file_statuses()
+            self._update_counts(self.explorer.selected_item_count())
+            self._show_temp_message(f"Removed {removed} reference{'s' if removed != 1 else ''} from {self.workspace.active_workspace_name()}")
+
     def _on_workspace_changed(self) -> None:
         if self.workspace.can_undo_delete():
             self._last_undo_source = "workspace"
-        self._update_counts(len(self.explorer.selected_file_paths()))
+        if hasattr(self, "explorer"):
+            self.explorer.update_file_statuses()
+        self._update_counts(self.explorer.selected_item_count() if hasattr(self, "explorer") else 0)
         ws_id = self.workspace.active_workspace_id()
         ws = self.store.get_workspace(ws_id)
         if ws is not None:
@@ -2957,7 +3016,8 @@ class MainWindow(QMainWindow):
         self.workspace_inspector.load_workspace(workspace_id)
         if hasattr(self, "explorer"):
             self.explorer.set_active_workspace_name(self.workspace.active_workspace_name())
-        self._update_counts(len(self.explorer.selected_file_paths()))
+            self.explorer.update_file_statuses()
+        self._update_counts(self.explorer.selected_item_count() if hasattr(self, "explorer") else 0)
         self._sync_window_title()
 
     def _on_preview_height_changed(self, height: int) -> None:
