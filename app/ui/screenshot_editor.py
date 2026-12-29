@@ -14,12 +14,13 @@ Original image files are NEVER modified; marks and crop stay editable in SQLite.
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import uuid
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -31,6 +32,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -994,11 +996,108 @@ def _h_sep(color_hex: str = "#2B2B2B") -> QFrame:
     return f
 
 
+_log = logging.getLogger(__name__)
+
+
+class _MarkRowWidget(QWidget):
+    """Row widget whose decorative labels pass clicks/drags through while buttons remain clickable."""
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        event.ignore()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        event.ignore()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        event.ignore()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        event.ignore()
+
+
+class _MarksListWidget(QListWidget):
+    """Marks list supporting drag-to-reorder z-order with a 2px insertion line."""
+
+    row_reordered = Signal(list, int)  # (dragged_mark_ids, insert_row)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._drop_insert_row = -1
+        self._accent_color = theme_colors("dark")["ed_sel_accent"]
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(False)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+
+    def set_accent_color(self, hex_color: str) -> None:
+        self._accent_color = hex_color
+        self.viewport().update()
+
+    def _compute_insert_row(self, y: float) -> int:
+        n = self.count()
+        for i in range(n):
+            r = self.visualItemRect(self.item(i))
+            if y < r.center().y():
+                return i
+        return n
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if event.source() is not self:
+            event.ignore()
+            return
+        self._drop_insert_row = self._compute_insert_row(event.position().y())
+        self.viewport().update()
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._drop_insert_row = -1
+        self.viewport().update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if event.source() is not self:
+            self._drop_insert_row = -1
+            self.viewport().update()
+            event.ignore()
+            return
+        insert_row = self._compute_insert_row(event.position().y())
+        dragged_ids = [
+            str(it.data(Qt.ItemDataRole.UserRole))
+            for it in sorted(self.selectedItems(), key=lambda x: self.row(x))
+            if it.data(Qt.ItemDataRole.UserRole)
+        ]
+        if not dragged_ids and self.currentItem() is not None:
+            mid = self.currentItem().data(Qt.ItemDataRole.UserRole)
+            if mid:
+                dragged_ids = [str(mid)]
+        self._drop_insert_row = -1
+        self.viewport().update()
+        event.accept()
+        if dragged_ids:
+            self.row_reordered.emit(dragged_ids, insert_row)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if 0 <= self._drop_insert_row <= self.count() and self.count() > 0:
+            if self._drop_insert_row < self.count():
+                y = float(self.visualItemRect(self.item(self._drop_insert_row)).top())
+            else:
+                y = float(self.visualItemRect(self.item(self.count() - 1)).bottom())
+            y = max(1.0, min(float(self.viewport().height() - 2), y))
+            p = QPainter(self.viewport())
+            p.setPen(QPen(QColor(self._accent_color), 2.0))
+            p.drawLine(4, int(round(y)), max(4, self.viewport().width() - 4), int(round(y)))
+            p.end()
+
+
 class ScreenshotEditorPane(QWidget):
     """Non-destructive Screenshot & Image Editor inside the app window (CorelDRAW 2022 layout)."""
 
     closed = Signal()
     state_saved = Signal(str, str)
+    save_state_changed = Signal(str, str)  # ("saving" | "saved" | "error", message)
     side_panel_state_changed = Signal(bool, int)
     status_hint = Signal(str)
 
@@ -1031,6 +1130,10 @@ class ScreenshotEditorPane(QWidget):
         self._loading_mark = False
         self._loading_item_meta = False
         self._item_meta_dirty = False
+        self._marks_dirty = False
+        self._save_state = "saved"
+        self._save_error_msg = ""
+        self._syncing_list_selection = False
         self._prev_tool = "rect"
         self._zoom_oneshot = False
         self._shortcut_overrides: dict[str, str] = {}
@@ -1398,6 +1501,13 @@ class ScreenshotEditorPane(QWidget):
         self.marks_count_pill.setMinimumWidth(20)
         hdr_row.addWidget(self.marks_count_pill)
         hdr_row.addStretch()
+        self.save_status_btn = QPushButton("✓ Saved")
+        self.save_status_btn.setObjectName("edSaveStatusPill")
+        self.save_status_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.save_status_btn.setFixedHeight(20)
+        self.save_status_btn.setCursor(Qt.CursorShape.ArrowCursor)
+        self.save_status_btn.clicked.connect(self._on_save_status_clicked)
+        hdr_row.addWidget(self.save_status_btn)
         sl.addLayout(hdr_row)
 
         # Compact mark action strip: pure icons with 1s tooltips
@@ -1456,12 +1566,13 @@ class ScreenshotEditorPane(QWidget):
         act_row.addStretch()
         sl.addLayout(act_row)
 
-        self.marks_list = QListWidget()
+        self.marks_list = _MarksListWidget()
         self.marks_list.setObjectName("marksList")
         self.marks_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.marks_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.marks_list.setUniformItemSizes(True)
-        self.marks_list.currentRowChanged.connect(self._on_list_row_changed)
+        self.marks_list.itemSelectionChanged.connect(self._on_list_selection_changed)
+        self.marks_list.row_reordered.connect(self._on_marks_list_reordered)
         sl.addWidget(self.marks_list, 1)
 
         el_hdr = QHBoxLayout()
@@ -1550,12 +1661,14 @@ class ScreenshotEditorPane(QWidget):
             f"color: {c['ed_active_tool_fg']}; font-weight: 600; padding: 2px; border-radius: 4px;"
         )
         self.marks_count_pill.setStyleSheet(pill_stylesheet(c["ed_count_pill_fg"], font_pt=7.0))
+        self.marks_list.set_accent_color(c["ed_sel_accent"])
         self.marks_list.setStyleSheet(
             f"QListWidget {{ background: {c['ed_control_bg']}; border: 1px solid {c['ed_border']}; border-radius: 4px; }}"
             f"QListWidget::item {{ border-radius: 3px; }}"
             f"QListWidget::item:hover {{ background: {c['ed_mark_row_hover']}; }}"
             f"QListWidget::item:selected {{ background: {c['ed_mark_row_sel']}; }}"
         )
+        self._apply_save_status_style()
         for sp in self._seps:
             sp.setStyleSheet(f"color: {c['ed_border']};")
 
@@ -1660,44 +1773,103 @@ class ScreenshotEditorPane(QWidget):
         self._zoom_oneshot = True
         self.set_tool("zoom")
 
-    # ---------------- Metadata Autosave ----------------
+    # ---------------- Metadata Autosave & Honest Save Lifecycle ----------------
+    def _apply_save_status_style(self) -> None:
+        c = self._colors
+        st = self._save_state
+        if st == "error":
+            self.save_status_btn.setText("Save failed — Retry")
+            self.save_status_btn.setEnabled(True)
+            self.save_status_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.save_status_btn.setToolTip(
+                f"Save failed: {self._save_error_msg or 'Unknown error'}\nClick to retry saving."
+            )
+            self.save_status_btn.setStyleSheet(
+                f"QPushButton#edSaveStatusPill {{ background: {c['dlg_danger_bg']}; color: {c['dlg_danger']}; "
+                f"border: 1px solid {c['dlg_danger_border']}; border-radius: 9px; padding: 0 8px; "
+                f"font-size: 7.5pt; font-weight: 600; }}"
+            )
+        elif st == "saving":
+            self.save_status_btn.setText("Saving…")
+            self.save_status_btn.setEnabled(False)
+            self.save_status_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            self.save_status_btn.setToolTip("Saving changes…")
+            self.save_status_btn.setStyleSheet(
+                f"QPushButton#edSaveStatusPill {{ background: transparent; color: {c['ed_save_saving']}; "
+                f"border: none; padding: 0 4px; font-size: 7.5pt; font-weight: 600; }}"
+            )
+        else:
+            self.save_status_btn.setText("✓ Saved")
+            self.save_status_btn.setEnabled(False)
+            self.save_status_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            self.save_status_btn.setToolTip("All changes saved")
+            self.save_status_btn.setStyleSheet(
+                f"QPushButton#edSaveStatusPill {{ background: transparent; color: {c['ed_save_ok']}; "
+                f"border: none; padding: 0 4px; font-size: 7.5pt; font-weight: 600; }}"
+            )
+
+    def set_save_state(self, state: str, message: str = "") -> None:
+        self._save_state = state if state in ("saving", "saved", "error") else "saved"
+        self._save_error_msg = message if self._save_state == "error" else ""
+        if self._save_state == "saving":
+            self.item_saved_label.setText("Saving…")
+        elif self._save_state == "error":
+            self.item_saved_label.setText("Save failed — Retry")
+        else:
+            self.item_saved_label.setText("Saved automatically")
+        self._apply_save_status_style()
+        self.save_state_changed.emit(self._save_state, self._save_error_msg)
+
+    def _on_save_status_clicked(self) -> None:
+        if self._save_state == "error":
+            self.flush_all()
+
     def _mark_item_meta_dirty(self) -> None:
         if self._loading_item_meta or not self._owner_id:
             return
         self._item_meta_dirty = True
-        self.item_saved_label.setText("Saving…")
+        self.set_save_state("saving")
         if self._owner_kind == "screenshot":
             self.title_label.setText(self.item_title_edit.text().strip() or "Screenshot")
         self._meta_timer.start()
 
-    def flush_meta(self) -> None:
+    def flush_meta(self) -> bool:
         self._meta_timer.stop()
         if not self._item_meta_dirty or not self._owner_id:
-            return
-        if self._owner_kind == "screenshot":
-            self.store.update_workspace_screenshot(
-                self._owner_id,
-                title=self.item_title_edit.text().strip() or "Screenshot",
-                note=self.item_note_edit.toPlainText(),
-            )
-        else:
-            rec = self.store.get_file_record(self._owner_id)
-            if rec is not None:
-                self.store.save_file_labels(
+            return True
+        self.set_save_state("saving")
+        try:
+            if self._owner_kind == "screenshot":
+                self.store.update_workspace_screenshot(
                     self._owner_id,
-                    status=rec.get("status") or "unlabeled",
-                    client_brand=rec.get("client_brand") or "",
-                    product=rec.get("product") or "",
-                    design_type=rec.get("design_type") or "",
-                    production_type=rec.get("production_type") or "",
-                    approval_status=rec.get("approval_status") or "",
-                    style_tags_raw=rec.get("style_tags_raw") or "",
+                    title=self.item_title_edit.text().strip() or "Screenshot",
                     note=self.item_note_edit.toPlainText(),
-                    custom_fields=rec.get("custom_fields") or {},
                 )
+            else:
+                rec = self.store.get_file_record(self._owner_id)
+                if rec is not None:
+                    self.store.save_file_labels(
+                        self._owner_id,
+                        status=rec.get("status") or "unlabeled",
+                        client_brand=rec.get("client_brand") or "",
+                        product=rec.get("product") or "",
+                        design_type=rec.get("design_type") or "",
+                        production_type=rec.get("production_type") or "",
+                        approval_status=rec.get("approval_status") or "",
+                        style_tags_raw=rec.get("style_tags_raw") or "",
+                        note=self.item_note_edit.toPlainText(),
+                        custom_fields=rec.get("custom_fields") or {},
+                    )
+        except Exception as exc:
+            _log.exception("Failed to save editor metadata for %s:%s", self._owner_kind, self._owner_id)
+            self._item_meta_dirty = True
+            self.set_save_state("error", str(exc))
+            return False
         self._item_meta_dirty = False
-        self.item_saved_label.setText("Saved automatically")
+        if not self._marks_dirty:
+            self.set_save_state("saved")
         self.state_saved.emit(self._owner_kind, self._owner_id)
+        return True
 
     def release_images(self) -> None:
         """Drop full-resolution canvas image & undo buffers after closing the editor."""
@@ -1711,6 +1883,9 @@ class ScreenshotEditorPane(QWidget):
         self._redo_sel_stack.clear()
         self._marks.clear()
         self._crop = None
+        self._marks_dirty = False
+        self._item_meta_dirty = False
+        self.set_save_state("saved")
         self._source_path = None
 
     def open_item(self, owner_kind: str, owner_id: str, image_path: Path, title: str) -> None:
@@ -1722,6 +1897,7 @@ class ScreenshotEditorPane(QWidget):
         self.title_label.setText(title)
         self._marks = self.store.get_image_marks(owner_kind, owner_id)
         self._crop = self.store.get_image_crop(owner_kind, owner_id)
+        self._marks_dirty = False
         self._undo_stack.clear()
         self._redo_stack.clear()
         self._redo_sel_stack.clear()
@@ -1742,7 +1918,7 @@ class ScreenshotEditorPane(QWidget):
                 frec = self.store.get_file_record(owner_id)
                 self.item_title_edit.setText((frec or {}).get("name") or title)
                 self.item_note_edit.setPlainText((frec or {}).get("note") or "")
-            self.item_saved_label.setText("Saved automatically")
+            self.set_save_state("saved")
         finally:
             self._loading_item_meta = False
 
@@ -1937,9 +2113,55 @@ class ScreenshotEditorPane(QWidget):
     def flush_all(self) -> None:
         """Immediately flush pending nudges, metadata, and mark state (Ctrl+S)."""
         self._flush_nudge_undo()
-        self.flush_meta()
+        meta_ok = self.flush_meta()
+        marks_ok = self._persist()
+        if meta_ok and marks_ok:
+            self.set_save_state("saved")
+            self.item_saved_label.setText("Saved")
+
+    def _toggle_mark_lock_by_id(self, mark_id: str) -> bool:
+        mark = self.find_mark(mark_id)
+        if not mark:
+            return False
+        self.push_undo()
+        st = mark.setdefault("style", {})
+        st["locked"] = not bool(st.get("locked"))
         self._persist()
-        self.item_saved_label.setText("Saved")
+        self._refresh_marks_list()
+        self.canvas.update()
+        return True
+
+    def _toggle_mark_hide_by_id(self, mark_id: str) -> bool:
+        mark = self.find_mark(mark_id)
+        if not mark:
+            return False
+        self.push_undo()
+        st = mark.setdefault("style", {})
+        st["hidden"] = not bool(st.get("hidden"))
+        self._persist()
+        self._refresh_marks_list()
+        self.canvas.update()
+        return True
+
+    def _on_marks_list_reordered(self, dragged_ids: list[str], insert_row: int) -> None:
+        drag_set = set(dragged_ids)
+        if not drag_set:
+            return
+        moving = [m for m in self._marks if m["id"] in drag_set]
+        if not moving:
+            return
+        remaining = [m for m in self._marks if m["id"] not in drag_set]
+        clamped = max(0, min(len(self._marks), int(insert_row)))
+        removed_before = sum(1 for i, m in enumerate(self._marks) if i < clamped and m["id"] in drag_set)
+        adj = max(0, min(len(remaining), clamped - removed_before))
+        new_order = remaining[:adj] + moving + remaining[adj:]
+        if [m["id"] for m in new_order] == [m["id"] for m in self._marks]:
+            return
+        self.push_undo()
+        self._marks = new_order
+        self._persist()
+        self._refresh_marks_list()
+        self.canvas.update()
 
     def _selected_marks_in_order(self) -> list[dict[str, Any]]:
         ids = set(self.canvas._selected_ids)
@@ -2303,93 +2525,142 @@ class ScreenshotEditorPane(QWidget):
         self._refresh_active_tool_badge()
 
     def _refresh_marks_list(self) -> None:
+        self._syncing_list_selection = True
         self.marks_list.blockSignals(True)
-        self.marks_list.clear()
-        self.marks_count_pill.setText(str(len(self._marks)))
-        sel_row = -1
-        for idx, m in enumerate(self._marks):
-            st = m.get("style") or {}
-            is_locked = bool(st.get("locked"))
-            is_hidden = bool(st.get("hidden"))
-            gid = str(st.get("group_id") or "")
-            ic_name, ic_color = mark_kind_icon_and_color(m.get("kind", ""))
-            note = (m.get("note") or m.get("text_content") or "").replace("\n", " ").strip()
-            et_raw = str(m.get("element_type") or "").strip()
-            badge_info = element_badge_info(et_raw) if et_raw else None
-
-            item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 28))
-            item.setData(Qt.ItemDataRole.UserRole, m["id"])
-            num = m.get("number_index")
-            tip_parts = [f"#{num}" if num else "", m.get("kind", ""), et_raw, note]
-            if is_locked:
-                tip_parts.append("Locked")
-            if is_hidden:
-                tip_parts.append("Hidden")
-            if gid:
-                tip_parts.append(f"Group {gid[:3]}")
-            item.setToolTip(" · ".join(p for p in tip_parts if p))
-
-            row_w = QWidget()
-            row_w.setStyleSheet("background: transparent;")
-            row_w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            rl = QHBoxLayout(row_w)
-            rl.setContentsMargins(6, 2, 6, 2)
-            rl.setSpacing(5)
-
-            k_ico = QLabel()
-            mark_color = str(st.get("color") or ic_color)
+        try:
+            self.marks_list.clear()
+            self.marks_count_pill.setText(str(len(self._marks)))
+            sel_row = -1
             ec = self._colors
             muted_hid = ec["ed_text_hidden"]
-            k_ico.setPixmap(lucide_pixmap(ic_name, color=muted_hid if is_hidden else mark_color, size=13))
-            k_ico.setFixedSize(16, 16)
-            k_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            rl.addWidget(k_ico)
+            for idx, m in enumerate(self._marks):
+                mid = m["id"]
+                st = m.get("style") or {}
+                is_locked = bool(st.get("locked"))
+                is_hidden = bool(st.get("hidden"))
+                gid = str(st.get("group_id") or "")
+                ic_name, ic_color = mark_kind_icon_and_color(m.get("kind", ""))
+                note = (m.get("note") or m.get("text_content") or "").replace("\n", " ").strip()
+                et_raw = str(m.get("element_type") or "").strip()
+                badge_info = element_badge_info(et_raw) if et_raw else None
 
-            if num:
-                n_lbl = QLabel(f"#{num}")
-                n_lbl.setStyleSheet(
-                    f"color: {muted_hid if is_hidden else ec['ed_text_muted']}; font-size: 7.5pt; font-weight: 700;"
+                item = QListWidgetItem()
+                item.setSizeHint(QSize(0, 28))
+                item.setData(Qt.ItemDataRole.UserRole, mid)
+                num = m.get("number_index")
+                tip_parts = [f"#{num}" if num else "", m.get("kind", ""), et_raw, note]
+                if is_locked:
+                    tip_parts.append("Locked")
+                if is_hidden:
+                    tip_parts.append("Hidden")
+                if gid:
+                    tip_parts.append(f"Group {gid[:3]}")
+                item.setToolTip(" · ".join(p for p in tip_parts if p))
+
+                row_w = _MarkRowWidget()
+                row_w.setStyleSheet("background: transparent;")
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(6, 2, 4, 2)
+                rl.setSpacing(4)
+
+                k_ico = QLabel()
+                k_ico.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                mark_color = str(st.get("color") or ic_color)
+                k_ico.setPixmap(lucide_pixmap(ic_name, color=muted_hid if is_hidden else mark_color, size=13))
+                k_ico.setFixedSize(16, 16)
+                k_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                rl.addWidget(k_ico)
+
+                if num:
+                    n_lbl = QLabel(f"#{num}")
+                    n_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                    n_lbl.setStyleSheet(
+                        f"color: {muted_hid if is_hidden else ec['ed_text_muted']}; font-size: 7.5pt; font-weight: 700;"
+                    )
+                    n_lbl.setMinimumWidth(16)
+                    rl.addWidget(n_lbl)
+
+                if badge_info is not None:
+                    code, bcol = badge_info
+                    b_lbl = QLabel(code)
+                    b_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                    b_lbl.setStyleSheet(pill_stylesheet(muted_hid if is_hidden else bcol, font_pt=6.5))
+                    rl.addWidget(b_lbl)
+
+                display_txt = note or m.get("kind", "").title()
+                t_lbl = QLabel(display_txt)
+                t_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                t_lbl.setStyleSheet(
+                    f"color: {muted_hid if is_hidden else ec['ed_text']}; font-size: 8.5pt;"
                 )
-                n_lbl.setMinimumWidth(16)
-                rl.addWidget(n_lbl)
+                rl.addWidget(t_lbl, 1)
 
-            if badge_info is not None:
-                code, bcol = badge_info
-                b_lbl = QLabel(code)
-                b_lbl.setStyleSheet(pill_stylesheet(muted_hid if is_hidden else bcol, font_pt=6.5))
-                rl.addWidget(b_lbl)
+                if gid:
+                    g_ico = QLabel()
+                    g_ico.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                    g_ico.setPixmap(lucide_pixmap("layers", color=ec["ed_badge_group"], size=11))
+                    rl.addWidget(g_ico)
 
-            display_txt = note or m.get("kind", "").title()
-            t_lbl = QLabel(display_txt)
-            t_lbl.setStyleSheet(
-                f"color: {muted_hid if is_hidden else ec['ed_text']}; font-size: 8.5pt;"
-            )
-            rl.addWidget(t_lbl, 1)
+                lock_btn = QPushButton()
+                lock_btn.setObjectName("iconBtn")
+                lock_btn.setProperty("markAction", "lock")
+                lock_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                lock_btn.setFixedSize(18, 18)
+                lock_btn.setIcon(
+                    lucide_icon("lock" if is_locked else "unlock", color=ec["ed_badge_lock"] if is_locked else ec["ed_icon_muted"], size=11)
+                )
+                lock_btn.setToolTip("Unlock mark" if is_locked else "Lock mark")
+                lock_btn.clicked.connect(lambda _c=False, mk_id=mid: self._toggle_mark_lock_by_id(mk_id))
+                rl.addWidget(lock_btn)
 
-            if gid:
-                g_ico = QLabel()
-                g_ico.setPixmap(lucide_pixmap("layers", color=ec["ed_badge_group"], size=11))
-                rl.addWidget(g_ico)
-            if is_locked:
-                l_ico = QLabel()
-                l_ico.setPixmap(lucide_pixmap("lock", color=ec["ed_badge_lock"], size=11))
-                rl.addWidget(l_ico)
-            elif is_hidden:
-                h_ico = QLabel()
-                h_ico.setPixmap(lucide_pixmap("eye-off", color=ec["ed_badge_hide"], size=11))
-                rl.addWidget(h_ico)
+                hide_btn = QPushButton()
+                hide_btn.setObjectName("iconBtn")
+                hide_btn.setProperty("markAction", "hide")
+                hide_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                hide_btn.setFixedSize(18, 18)
+                hide_btn.setIcon(
+                    lucide_icon("eye-off" if is_hidden else "eye", color=ec["ed_badge_hide"] if is_hidden else ec["ed_icon_muted"], size=11)
+                )
+                hide_btn.setToolTip("Show mark" if is_hidden else "Hide mark")
+                hide_btn.clicked.connect(lambda _c=False, mk_id=mid: self._toggle_mark_hide_by_id(mk_id))
+                rl.addWidget(hide_btn)
 
-            self.marks_list.addItem(item)
-            self.marks_list.setItemWidget(item, row_w)
-            if m["id"] == self.canvas._selected_id:
-                sel_row = idx
-        if sel_row >= 0:
-            self.marks_list.setCurrentRow(sel_row)
-        self.marks_list.blockSignals(False)
+                self.marks_list.addItem(item)
+                self.marks_list.setItemWidget(item, row_w)
+                if mid in self.canvas._selected_ids:
+                    item.setSelected(True)
+                if mid == self.canvas._selected_id:
+                    sel_row = idx
+            if sel_row >= 0:
+                self.marks_list.setCurrentRow(sel_row, QItemSelectionModel.SelectionFlag.NoUpdate)
+        finally:
+            self.marks_list.blockSignals(False)
+            self._syncing_list_selection = False
+
+    def _on_list_selection_changed(self) -> None:
+        if self._syncing_list_selection:
+            return
+        sel_items = self.marks_list.selectedItems()
+        sel_ids = {
+            str(it.data(Qt.ItemDataRole.UserRole))
+            for it in sel_items
+            if it.data(Qt.ItemDataRole.UserRole)
+        }
+        cur_item = self.marks_list.currentItem()
+        cur_id = str(cur_item.data(Qt.ItemDataRole.UserRole)) if cur_item else ""
+        if cur_id not in sel_ids:
+            cur_id = next((m["id"] for m in reversed(self._marks) if m["id"] in sel_ids), "")
+        self._syncing_list_selection = True
+        try:
+            self.canvas._selected_ids = sel_ids
+            self.canvas._selected_id = cur_id
+            self._on_mark_selected(cur_id, refresh_list=False)
+            self.canvas.update()
+        finally:
+            self._syncing_list_selection = False
 
     def _on_list_row_changed(self, row: int) -> None:
-        if row < 0:
+        if self._syncing_list_selection or row < 0:
             return
         item = self.marks_list.item(row)
         if item:
@@ -2398,7 +2669,7 @@ class ScreenshotEditorPane(QWidget):
             self.canvas._select_with_group(m, additive=False)
             self.canvas.update()
 
-    def _on_mark_selected(self, mark_id: str) -> None:
+    def _on_mark_selected(self, mark_id: str, *, refresh_list: bool = True) -> None:
         mark = self.find_mark(mark_id)
         self._loading_mark = True
         try:
@@ -2455,7 +2726,8 @@ class ScreenshotEditorPane(QWidget):
                 self.mark_text_edit.setText("")
         finally:
             self._loading_mark = False
-        self._refresh_marks_list()
+        if refresh_list:
+            self._refresh_marks_list()
         self._refresh_options_bar()
 
     def _on_mark_meta_edited(self) -> None:
@@ -2472,14 +2744,27 @@ class ScreenshotEditorPane(QWidget):
         self._refresh_marks_list()
         self.canvas.update()
 
-    def _persist(self) -> None:
+    def _persist(self) -> bool:
+        self._marks_dirty = True
         if not self._owner_id:
-            return
-        self.store.replace_image_state(self._owner_kind, self._owner_id, self._marks, self._crop)
+            return False
+        self.set_save_state("saving")
+        try:
+            self.store.replace_image_state(self._owner_kind, self._owner_id, self._marks, self._crop)
+        except Exception as exc:
+            _log.exception("Failed to save editor marks for %s:%s", self._owner_kind, self._owner_id)
+            self._marks_dirty = True
+            self.set_save_state("error", str(exc))
+            return False
+        self._marks_dirty = False
+        if not self._item_meta_dirty:
+            self.set_save_state("saved")
         self.state_saved.emit(self._owner_kind, self._owner_id)
+        return True
 
     def close_editor(self) -> None:
         self._flush_nudge_undo()
         self.flush_meta()
-        self._persist()
+        if self._marks_dirty:
+            self._persist()
         self.closed.emit()
