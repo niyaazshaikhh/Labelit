@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPixmap
+from PySide6.QtGui import QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -118,23 +118,29 @@ def clipboard_image_to_png() -> tuple[bytes, int, int] | None:
 
 
 def extract_drop_paths(mime) -> list[Path]:
-    """Extract local file paths from either internal drag mime or Windows Explorer URLs."""
+    """Extract unique local file paths from either internal drag mime or Windows Explorer URLs."""
+    import os
+
     paths: list[Path] = []
     seen: set[str] = set()
     if mime.hasFormat(LABELIT_PATHS_MIME):
         raw = bytes(mime.data(LABELIT_PATHS_MIME)).decode("utf-8", errors="ignore")
         for line in raw.splitlines():
             s = line.strip()
-            if s and s not in seen:
-                seen.add(s)
-                paths.append(Path(s))
+            if s:
+                key = os.path.normcase(os.path.normpath(s))
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(Path(s))
     if mime.hasUrls():
         for url in mime.urls():
             if url.isLocalFile():
                 local = url.toLocalFile()
-                if local and local not in seen:
-                    seen.add(local)
-                    paths.append(Path(local))
+                if local:
+                    key = os.path.normcase(os.path.normpath(local))
+                    if key not in seen:
+                        seen.add(key)
+                        paths.append(Path(local))
     return paths
 
 
@@ -252,6 +258,8 @@ class _WorkspaceCard(QFrame):
         self.workspace_id = workspace_id
         self.item_type = item_type
         self.item_id = item_id
+        self._drag_start_pos: QPoint | None = None
+        self._drag_paths_provider = None
         s = max(0.6, min(1.8, float(scale)))
         card_w = max(100, int(round(148 * s)))
         card_h = max(80, int(round(108 * s)))
@@ -367,6 +375,7 @@ class _WorkspaceCard(QFrame):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = event.position().toPoint()
             self.clicked.emit(self.workspace_id, self.item_type, self.item_id, event.modifiers())
             event.accept()
             return
@@ -377,6 +386,34 @@ class _WorkspaceCard(QFrame):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self.item_type == "file"
+            and self._drag_start_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start_pos).manhattanLength() >= 8
+        ):
+            self._drag_start_pos = None
+            paths: list[str] = []
+            if callable(self._drag_paths_provider):
+                paths = [str(p) for p in self._drag_paths_provider(self.workspace_id) if p]
+            if paths:
+                mime = QMimeData()
+                mime.setData(LABELIT_PATHS_MIME, "\n".join(paths).encode("utf-8"))
+                mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+                drag = QDrag(self)
+                drag.setMimeData(mime)
+                drag.exec(
+                    Qt.DropAction.CopyAction | Qt.DropAction.LinkAction,
+                    Qt.DropAction.CopyAction,
+                )
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_start_pos = None
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -989,6 +1026,7 @@ class WorkspacePane(QWidget):
             )
             if itype == "file":
                 self._cards_by_path[str(Path(rec["resolved_path"]))] = card
+            card._drag_paths_provider = self._get_drag_paths_for_card
             self._cards_by_row_id[wid] = card
             card.clicked.connect(self._on_card_clicked)
             card.double_clicked.connect(self._on_card_double_clicked)
@@ -1022,6 +1060,24 @@ class WorkspacePane(QWidget):
         self.cards_layout.addWidget(self.drop_slot)
         self.cards_layout.invalidate()
         self.cards_holder.updateGeometry()
+
+    def _get_drag_paths_for_card(self, row_id: str) -> list[str]:
+        """Return resolved local file paths for dragging a file card (or multi-selection)."""
+        target_ids = list(self.selected_row_ids()) if row_id in self._selected_row_ids else [row_id]
+        out: list[str] = []
+        seen: set[str] = set()
+        for rid in target_ids:
+            card = self._cards_by_row_id.get(rid)
+            if card is None or card.item_type != "file":
+                continue
+            rec = self.store.get_file_record(card.item_id)
+            if not rec:
+                continue
+            p = str(rec.get("resolved_path") or "")
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
 
     def _on_thumbnail_ready(self, path_str: str, _cdr_format: str, icon) -> None:
         card = self._cards_by_path.get(path_str)

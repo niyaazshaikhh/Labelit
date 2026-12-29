@@ -1158,6 +1158,9 @@ class MainWindow(QMainWindow):
         focus = QApplication.focusWidget()
         in_text = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
         has_mark = editing_img and bool(self.shot_editor.canvas._selected_id)
+        has_wf_sel = self.is_workflow_active() and any(
+            it.isSelected() for it in self._workflow_canvas._nodes_by_id.values()
+        )
         has_files = bool(self.explorer.selected_file_paths()) or (self.workspace.selected_file_path() is not None)
         self.act_undo.setEnabled(
             (editing_img and bool(self.shot_editor._undo_stack))
@@ -1171,7 +1174,7 @@ class MainWindow(QMainWindow):
         self.act_copy.setEnabled(in_text or has_mark or (not editing_img and has_files))
         self.act_paste.setEnabled(in_text or (editing_img and self.shot_editor._clipboard_mark is not None) or True)
         self.act_duplicate.setEnabled(has_mark)
-        self.act_delete.setEnabled(has_mark)
+        self.act_delete.setEnabled(has_mark or has_wf_sel)
         self.act_select_all.setEnabled(in_text or (self.center_stack.currentIndex() == 0))
 
     def _update_view_menu_state(self) -> None:
@@ -1180,7 +1183,7 @@ class MainWindow(QMainWindow):
         self.act_show_hidden.blockSignals(True)
         self.act_show_hidden.setChecked(self.explorer.show_hidden_items())
         self.act_show_hidden.blockSignals(False)
-        editing = self.is_editor_active()
+        editing = self.is_editor_active() or self.is_workflow_active()
         # Context-aware zoom stays available everywhere (image, thumbnails, or whole UI)
         self.act_zoom_in.setEnabled(True)
         self.act_zoom_out.setEnabled(True)
@@ -1294,6 +1297,9 @@ class MainWindow(QMainWindow):
     def _on_delete_action(self) -> None:
         if self.is_editor_active():
             self.shot_editor.delete_selected_mark()
+            return
+        if self.is_workflow_active():
+            self._workflow_canvas.delete_selected_nodes()
 
     def _on_select_all_action(self) -> None:
         focus = QApplication.focusWidget()
@@ -2030,7 +2036,12 @@ class MainWindow(QMainWindow):
         if self._workflow_canvas is None:
             from app.ui.workflow_canvas import WorkflowCanvasPane
 
-            wc = WorkflowCanvasPane(self.store, self)
+            wc = WorkflowCanvasPane(
+                self.store,
+                thumbnails=self.thumbnails,
+                get_current_folder=lambda: self.explorer.current_folder,
+                parent=self,
+            )
             wc.closed.connect(self.return_to_files)
             wc.status_hint.connect(self._on_workflow_status_hint)
             self._workflow_canvas = wc
@@ -2214,6 +2225,9 @@ class MainWindow(QMainWindow):
             return
         if self.is_editor_active():
             self.shot_editor.paste_mark()
+            return
+        if self.is_workflow_active():
+            self._workflow_canvas.paste_from_clipboard()
             return
         self.workspace.paste_from_clipboard()
 
@@ -2488,6 +2502,8 @@ class MainWindow(QMainWindow):
             self.workspace.refresh()
         if self.links_pane.isVisible():
             self.links_pane.refresh()
+        if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.sync_all_nodes()
         self.search_pane.refresh_if_visible()
         self._update_counts(len(self.explorer.selected_file_paths()))
 
@@ -2504,6 +2520,8 @@ class MainWindow(QMainWindow):
 
     def _bus_on_workspaces_changed(self) -> None:
         self.explorer.update_file_statuses()
+        if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.sync_all_nodes()
         self.search_pane.refresh_if_visible()
         self._sync_window_title()
         self._update_counts(len(self.explorer.selected_file_paths()))
@@ -2528,12 +2546,16 @@ class MainWindow(QMainWindow):
         if not self.is_editor_active():
             self.workspace.refresh()
         self.explorer.update_file_statuses()
+        if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.sync_all_nodes()
         self.search_pane.refresh_if_visible()
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _bus_on_folder_fs_changed(self, _folder: str) -> None:
         if not self.is_editor_active():
             self.workspace.refresh()
+        if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.sync_all_nodes()
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _record_current_source_before_jump(self) -> None:

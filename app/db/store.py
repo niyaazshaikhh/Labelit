@@ -1443,6 +1443,15 @@ class DataStore:
                     (workspace_id,),
                 ).fetchall()
             ],
+            "workflow_nodes": [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT wn.* FROM workflow_nodes wn "
+                    "JOIN workflows w ON w.id = wn.workflow_id "
+                    "WHERE w.workspace_id = ?",
+                    (workspace_id,),
+                ).fetchall()
+            ],
             "was_active": prev_active == workspace_id,
             "prev_active_id": prev_active,
         }
@@ -1511,6 +1520,30 @@ class DataStore:
                     wf.get("updated_at") or utc_now_iso(),
                 ),
             )
+        for wn in snapshot.get("workflow_nodes", []):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO workflow_nodes("
+                "id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, "
+                "x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wn["id"],
+                    wn["workflow_id"],
+                    wn.get("node_kind", "file"),
+                    wn.get("ref_type", "file"),
+                    wn.get("ref_id", ""),
+                    wn.get("title", ""),
+                    wn.get("note", ""),
+                    wn.get("step_kind", ""),
+                    wn.get("color", ""),
+                    float(wn.get("x", 0.0)),
+                    float(wn.get("y", 0.0)),
+                    float(wn.get("width", 210.0)),
+                    float(wn.get("height", 74.0)),
+                    wn.get("meta_json", "{}"),
+                    wn.get("updated_at") or utc_now_iso(),
+                ),
+            )
         self.conn.commit()
         if snapshot.get("was_active", True):
             self.set_meta("active_workspace_id", ws_id)
@@ -1539,6 +1572,30 @@ class DataStore:
         )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_workflows_workspace ON workflows(workspace_id)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS workflow_nodes ("
+            "id TEXT PRIMARY KEY, "
+            "workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE, "
+            "node_kind TEXT NOT NULL DEFAULT 'file', "
+            "ref_type TEXT NOT NULL DEFAULT 'file', "
+            "ref_id TEXT NOT NULL DEFAULT '', "
+            "title TEXT NOT NULL DEFAULT '', "
+            "note TEXT NOT NULL DEFAULT '', "
+            "step_kind TEXT NOT NULL DEFAULT '', "
+            "color TEXT NOT NULL DEFAULT '', "
+            "x REAL NOT NULL DEFAULT 0, "
+            "y REAL NOT NULL DEFAULT 0, "
+            "width REAL NOT NULL DEFAULT 210, "
+            "height REAL NOT NULL DEFAULT 74, "
+            "meta_json TEXT NOT NULL DEFAULT '{}', "
+            "updated_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_nodes_wf ON workflow_nodes(workflow_id)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_nodes_ref ON workflow_nodes(ref_type, ref_id)"
         )
 
     @staticmethod
@@ -1612,6 +1669,79 @@ class DataStore:
             "UPDATE workflows SET viewport_json = ?, updated_at = ? WHERE id = ?",
             (json.dumps(safe_vp), utc_now_iso(), workflow_id),
         )
+        self.conn.commit()
+
+    def list_workflow_nodes(self, workflow_id: str) -> list[dict[str, Any]]:
+        if not workflow_id:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM workflow_nodes WHERE workflow_id = ? ORDER BY updated_at ASC, id ASC",
+            (workflow_id,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if d.get("ref_type") == "file" and d.get("ref_id"):
+                d["file_record"] = self.get_file_record(str(d["ref_id"]))
+            else:
+                d["file_record"] = None
+            out.append(d)
+        return out
+
+    def find_workflow_node_by_ref(
+        self, workflow_id: str, ref_type: str, ref_id: str
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM workflow_nodes WHERE workflow_id = ? AND ref_type = ? AND ref_id = ? LIMIT 1",
+            (workflow_id, ref_type, ref_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def add_workflow_file_node(
+        self,
+        workflow_id: str,
+        file_path: str | Path,
+        *,
+        x: float = 0.0,
+        y: float = 0.0,
+    ) -> tuple[dict[str, Any], bool]:
+        """Register file path (read-only!) and add a file node if not already on this workflow.
+
+        Returns `(node_dict, created_bool)`. Never modifies or copies the original file.
+        """
+        rec = self.get_or_register_file(file_path, compute_hash=False)
+        existing = self.find_workflow_node_by_ref(workflow_id, "file", str(rec["id"]))
+        if existing is not None:
+            existing["file_record"] = rec
+            return existing, False
+        nid = str(uuid.uuid4())
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO workflow_nodes("
+            "id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, "
+            "x, y, width, height, meta_json, updated_at"
+            ") VALUES (?, ?, 'file', 'file', ?, ?, '', '', '', ?, ?, 210, 74, '{}', ?)",
+            (nid, workflow_id, str(rec["id"]), str(rec.get("name") or Path(file_path).name), float(x), float(y), now),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_nodes WHERE id = ?", (nid,)).fetchone()
+        out = dict(row)
+        out["file_record"] = rec
+        return out, True
+
+    def update_workflow_node_positions(self, positions: dict[str, tuple[float, float]]) -> None:
+        if not positions:
+            return
+        now = utc_now_iso()
+        for node_id, (nx, ny) in positions.items():
+            self.conn.execute(
+                "UPDATE workflow_nodes SET x = ?, y = ?, updated_at = ? WHERE id = ?",
+                (float(nx), float(ny), now, node_id),
+            )
+        self.conn.commit()
+
+    def delete_workflow_node(self, node_id: str) -> None:
+        self.conn.execute("DELETE FROM workflow_nodes WHERE id = ?", (node_id,))
         self.conn.commit()
 
     def add_workspace_file(self, file_path: str | Path, *, workspace_id: str | None = None) -> dict[str, Any]:
