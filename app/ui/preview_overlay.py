@@ -18,6 +18,7 @@ class LargePreviewOverlay(QWidget):
 
     opened = Signal(str)  # safe title (basename only)
     closed = Signal()
+    step_requested = Signal(int)  # -1 prev, +1 next
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -27,6 +28,7 @@ class LargePreviewOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._pixmap = QPixmap()
         self._status_text = ""
+        self._fallback_text = "No preview available"
         self._zoom = 1.0
         self._pinch_accum = 0.0
 
@@ -83,10 +85,18 @@ class LargePreviewOverlay(QWidget):
         )
         lay.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignHCenter)
 
-    def show_preview(self, pixmap: QPixmap, title: str = "", status_text: str = "") -> None:
+    def show_preview(
+        self,
+        pixmap: QPixmap,
+        title: str = "",
+        status_text: str = "",
+        *,
+        fallback_text: str = "",
+    ) -> None:
         from pathlib import Path
 
         self._pixmap = pixmap
+        self._fallback_text = fallback_text or "No preview available"
         self._zoom = 1.0
         safe_title = Path(title).name if title and ("\\" in title or "/" in title) else (title or "").strip()
         self.title_label.setText(safe_title)
@@ -140,8 +150,11 @@ class LargePreviewOverlay(QWidget):
 
     def _render_scaled(self) -> None:
         if self._pixmap.isNull():
-            self.img_label.setText("No preview available")
+            self.img_label.setPixmap(QPixmap())
+            self.img_label.setText(self._fallback_text or "No preview available")
+            self.img_label.setMinimumSize(QSize(340, 180))
             return
+        self.img_label.setMinimumSize(QSize(0, 0))
         max_w = max(240, int(self.width() * 0.84 * self._zoom))
         max_h = max(200, int(self.height() * 0.78 * self._zoom))
         scaled = self._pixmap.scaled(
@@ -188,8 +201,17 @@ class LargePreviewOverlay(QWidget):
         return super().event(ev)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape:
+        key = event.key()
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_Space):
             self.close_overlay()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Left and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            self.step_requested.emit(-1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Right and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            self.step_requested.emit(1)
             event.accept()
             return
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

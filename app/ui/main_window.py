@@ -6,7 +6,7 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QCursor,
@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QNativeGestureEvent,
     QPainter,
+    QPixmap,
     QShortcut,
     QWheelEvent,
 )
@@ -1009,6 +1010,10 @@ class MainWindow(QMainWindow):
         self.explorer.folder_changed.connect(self._on_folder_changed)
         self.explorer.sort_changed.connect(self._on_explorer_sort_changed)
         self.explorer.view_mode_changed.connect(self._on_explorer_view_mode_changed)
+        self.explorer.quick_preview_requested.connect(self._open_quick_preview)
+        self._qp_active = False
+        self.inspector._large_overlay.step_requested.connect(self._step_quick_preview)
+        self.inspector._large_overlay.closed.connect(self._on_quick_preview_closed)
         self.explorer.file_activated.connect(self._on_file_activated)
         self.explorer.add_to_job_requested.connect(self._add_paths_to_job_dialog)
         self.explorer.link_files_requested.connect(self._link_selected_files_dialog)
@@ -2564,6 +2569,83 @@ class MainWindow(QMainWindow):
         self.config.view_mode = mode
         self.config.save(self.data_paths["root"])
 
+    def _build_quick_preview_meta(self, path: Path, pm: QPixmap, idx: int, total: int) -> str:
+        from app.services.filesystem import format_size
+
+        parts: list[str] = [path.name]
+        if path.is_dir():
+            parts.append("Folder")
+        else:
+            if not pm.isNull():
+                dim_w, dim_h = pm.width(), pm.height()
+                try:
+                    from PySide6.QtGui import QImageReader
+
+                    sz = QImageReader(str(path)).size()
+                    if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                        dim_w, dim_h = sz.width(), sz.height()
+                except Exception:
+                    pass
+                parts.append(f"{dim_w}×{dim_h} px")
+            try:
+                parts.append(format_size(path.stat().st_size))
+            except OSError:
+                pass
+        if total > 0:
+            parts.append(f"{idx + 1} / {total}")
+        return "  ·  ".join(parts)
+
+    def _open_quick_preview(self, path_str: str) -> None:
+        p = Path(path_str)
+        paths = self.explorer.visible_paths()
+        idx = next((i for i, x in enumerate(paths) if str(x) == path_str), 0)
+        total = len(paths)
+        ov = self.inspector._large_overlay
+        self._qp_active = True
+        if p.is_dir():
+            meta = self._build_quick_preview_meta(p, QPixmap(), idx, total)
+            ov.show_preview(
+                QPixmap(),
+                title=p.name,
+                status_text=meta,
+                fallback_text="Folder — press ←/→ to browse or Space/Esc to close",
+            )
+            return
+        pm = QPixmap()
+        if p.is_file():
+            try:
+                _fmt, pm = self.thumbnails.load_preview_pixmap(p, QSize(1600, 1200))
+            except OSError:
+                pm = QPixmap()
+        meta = self._build_quick_preview_meta(p, pm, idx, total)
+        ov.show_preview(
+            pm,
+            title=p.name,
+            status_text=meta,
+            fallback_text="No preview available for this file type",
+        )
+
+    def _step_quick_preview(self, delta: int) -> None:
+        if not getattr(self, "_qp_active", False):
+            return
+        paths = self.explorer.visible_paths()
+        if not paths:
+            return
+        cur = self.explorer._current_index_row()
+        if cur < 0:
+            cur = 0
+        nxt = max(0, min(len(paths) - 1, cur + int(delta)))
+        self.explorer._sel_anchor = nxt
+        self.explorer._select_row_set({nxt}, current=nxt)
+        self._open_quick_preview(str(paths[nxt]))
+
+    def _on_quick_preview_closed(self) -> None:
+        if getattr(self, "_qp_active", False):
+            self._qp_active = False
+            if self.center_stack.currentIndex() == 0:
+                self.activateWindow()
+                self.explorer.active_view().setFocus(Qt.FocusReason.ShortcutFocusReason)
+
     def _on_escape(self) -> None:
         if self.center_stack.currentIndex() == 4:
             if self.shot_editor.canvas._polygon_pts:
@@ -2587,6 +2669,10 @@ class MainWindow(QMainWindow):
         if self.center_stack.currentIndex() != 0:
             self.return_to_files()
             return
+        overlay = getattr(self.inspector, "_large_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            overlay.close_overlay()
+            return
         if self.explorer.addr_stack.currentIndex() == 1:
             self.explorer.cancel_path_edit()
             return
@@ -2598,6 +2684,8 @@ class MainWindow(QMainWindow):
             return
         if self.explorer.search_edit.text() or self.explorer._search_active:
             self.explorer._clear_search()
+            return
+        if self.explorer.clear_typeahead():
             return
         self.workspace.clear_selection()
         self.explorer.clear_selection()
@@ -2768,7 +2856,8 @@ class MainWindow(QMainWindow):
 
     def _on_selection_changed(self, paths: list[Path]) -> None:
         self.inspector.show_selection(paths)
-        self._update_counts(len(paths))
+        sel_cnt = self.explorer.selected_item_count() if hasattr(self, "explorer") else len(paths)
+        self._update_counts(sel_cnt)
 
     def _on_workspace_item_selected(self, item_type: str, item_id: str) -> None:
         if item_type == "screenshot":
@@ -3544,11 +3633,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "nav_pane"):
             self.nav_pane.shutdown()
         if hasattr(self, "explorer"):
-            if hasattr(self.explorer, "_search_cancel") and self.explorer._search_cancel is not None:
-                self.explorer._search_cancel.set()
-            if hasattr(self.explorer, "_search_pool"):
-                self.explorer._search_pool.clear()
-                self.explorer._search_pool.waitForDone(1500)
+            self.explorer.shutdown()
         if hasattr(self, "thumbnails"):
             self.thumbnails.clear_pending()
             if hasattr(self.thumbnails, "_pool"):

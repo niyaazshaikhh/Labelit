@@ -17,6 +17,7 @@ from PySide6.QtCore import (
     QMimeData,
     QModelIndex,
     QObject,
+    QPoint,
     QRect,
     QRunnable,
     QSize,
@@ -386,28 +387,174 @@ class _DraggableTable(QTableWidget):
 
 
 class _DraggableList(QListWidget):
-    """QListWidget supporting reliable real-mouse drags into Workspace (even in Static mode)."""
+    """QListWidget supporting drag-from-card into Workspace AND marquee drag on empty space."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._drag_start_pos = None
+        self._drag_start_pos: QPoint | None = None
+        self._marquee_pending: bool = False
+        self._marquee_active: bool = False
+        self._marquee_origin_vp = QPoint()
+        self._marquee_current_vp = QPoint()
+        self._marquee_origin_content = QPoint()
+        self._marquee_mods = Qt.KeyboardModifier.NoModifier
+        self._marquee_pre_selected: set[int] = set()
+        self._marquee_accent_hex: str = "#0078D4"
+        self._marquee_autoscroll_timer = QTimer(self)
+        self._marquee_autoscroll_timer.setInterval(30)
+        self._marquee_autoscroll_timer.timeout.connect(self._tick_marquee_autoscroll)
+        self._on_marquee_selection_cb = None
+
+    def set_marquee_accent(self, color_hex: str) -> None:
+        self._marquee_accent_hex = color_hex or "#0078D4"
+
+    def set_marquee_callback(self, cb) -> None:
+        self._on_marquee_selection_cb = cb
+
+    def stop_marquee(self) -> None:
+        self._marquee_autoscroll_timer.stop()
+        was_active = self._marquee_active
+        self._marquee_pending = False
+        self._marquee_active = False
+        self._marquee_pre_selected = set()
+        if was_active:
+            self.viewport().update()
+
+    def _marquee_rect_vp(self) -> QRect:
+        scroll_y = self.verticalScrollBar().value()
+        orig_vp = QPoint(self._marquee_origin_content.x(), self._marquee_origin_content.y() - scroll_y)
+        return QRect(orig_vp, self._marquee_current_vp).normalized()
+
+    def _apply_marquee_selection(self) -> None:
+        rect = self._marquee_rect_vp()
+        hit: set[int] = set()
+        model = self.model()
+        for r in range(self.count()):
+            vr = self.visualRect(model.index(r, 0))
+            if not vr.isEmpty() and rect.intersects(vr):
+                hit.add(r)
+        mods = self._marquee_mods
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            target = self._marquee_pre_selected ^ hit
+        elif mods & Qt.KeyboardModifier.ShiftModifier:
+            target = self._marquee_pre_selected | hit
+        else:
+            target = hit
+        self.blockSignals(True)
+        for r in range(self.count()):
+            it = self.item(r)
+            if it is not None:
+                it.setSelected(r in target)
+        self.blockSignals(False)
+        if callable(self._on_marquee_selection_cb):
+            self._on_marquee_selection_cb(target)
+
+    def _tick_marquee_autoscroll(self) -> None:
+        if not self._marquee_active:
+            self._marquee_autoscroll_timer.stop()
+            return
+        sb = self.verticalScrollBar()
+        vp_h = self.viewport().height()
+        y = self._marquee_current_vp.y()
+        old_val = sb.value()
+        if y < 28:
+            step = max(4, (28 - y) // 2 + 4)
+            sb.setValue(max(sb.minimum(), old_val - step))
+        elif y > vp_h - 28:
+            step = max(4, (y - (vp_h - 28)) // 2 + 4)
+            sb.setValue(min(sb.maximum(), old_val + step))
+        if sb.value() != old_val:
+            self._apply_marquee_selection()
+            self.viewport().update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start_pos = event.position().toPoint()
+            pos = event.position().toPoint()
+            if self.indexAt(pos).isValid():
+                self._marquee_pending = False
+                self._marquee_active = False
+                self._drag_start_pos = pos
+                super().mousePressEvent(event)
+                return
+            # Empty viewport press: arm marquee selection (only starts drag after >= 8px)
+            self._drag_start_pos = None
+            self._marquee_pending = True
+            self._marquee_active = False
+            self._marquee_origin_vp = pos
+            self._marquee_current_vp = pos
+            self._marquee_origin_content = QPoint(pos.x(), pos.y() + self.verticalScrollBar().value())
+            self._marquee_mods = event.modifiers()
+            self._marquee_pre_selected = {self.row(it) for it in self.selectedItems()}
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        if self._marquee_pending and (event.buttons() & Qt.MouseButton.LeftButton):
+            if (pos - self._marquee_origin_vp).manhattanLength() >= 8:
+                self._marquee_pending = False
+                self._marquee_active = True
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                self._marquee_current_vp = pos
+                self._marquee_autoscroll_timer.start()
+                self._apply_marquee_selection()
+                self.viewport().update()
+            event.accept()
+            return
+        if self._marquee_active and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._marquee_current_vp = pos
+            self._apply_marquee_selection()
+            self.viewport().update()
+            event.accept()
+            return
         if (
             self._drag_start_pos is not None
             and (event.buttons() & Qt.MouseButton.LeftButton)
-            and (event.position().toPoint() - self._drag_start_pos).manhattanLength()
-            >= 8
+            and (pos - self._drag_start_pos).manhattanLength() >= 8
         ):
             self._drag_start_pos = None
             self.startDrag(Qt.DropAction.CopyAction)
             return
         super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._marquee_autoscroll_timer.stop()
+            if self._marquee_active:
+                self._marquee_current_vp = event.position().toPoint()
+                self._apply_marquee_selection()
+                self.stop_marquee()
+                event.accept()
+                return
+            if self._marquee_pending:
+                mods = self._marquee_mods
+                self._marquee_pending = False
+                self._marquee_pre_selected = set()
+                if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)):
+                    self.clearSelection()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._marquee_active:
+            rect = self._marquee_rect_vp().intersected(self.viewport().rect())
+            if not rect.isEmpty():
+                p = QPainter(self.viewport())
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                border = QColor(self._marquee_accent_hex)
+                fill = QColor(self._marquee_accent_hex)
+                fill.setAlpha(45)
+                p.setPen(QPen(border, 1))
+                p.setBrush(fill)
+                p.drawRect(rect.adjusted(0, 0, -1, -1))
+                p.end()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.stop_marquee()
+        super().hideEvent(event)
 
     def startDrag(self, supportedActions) -> None:  # noqa: N802
         paths = [
@@ -529,6 +676,7 @@ class ExplorerPane(QWidget):
     refresh_requested = Signal()
     sort_changed = Signal(str, bool, bool)  # (field, descending, folders_first)
     view_mode_changed = Signal(str)  # "list" | "grid"
+    quick_preview_requested = Signal(str)  # path str
     external_fs_changed = Signal(str)  # folder path changed in Windows Explorer
     status_message = Signal(str)
 
@@ -567,6 +715,12 @@ class ExplorerPane(QWidget):
         self._folders_first: bool = bool(folders_first)
         self._syncing_sort_combo: bool = False
         self._thumb_scale: float = 1.0
+        self._sel_anchor: int = -1
+        self._typeahead_buf: str = ""
+        self._typeahead_timer = QTimer(self)
+        self._typeahead_timer.setSingleShot(True)
+        self._typeahead_timer.setInterval(700)
+        self._typeahead_timer.timeout.connect(self.clear_typeahead)
         self._colors = dict(theme_colors("dark"))
         self._active_ws_name: str = "Workspace 1"
         self._drive_labels: dict[str, str] = self._load_drive_labels()
@@ -833,6 +987,8 @@ class ExplorerPane(QWidget):
         self.grid.itemDoubleClicked.connect(self._on_grid_double_clicked)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_grid_context_menu)
+        self.grid.set_marquee_accent(self._colors["browser_card_sel_border"])
+        self.grid.set_marquee_callback(lambda _rows: self._emit_current_selection())
         self.grid.viewport().installEventFilter(self)
         self.grid.installEventFilter(self)
         self._visible_thumb_timer = QTimer(self)
@@ -908,6 +1064,8 @@ class ExplorerPane(QWidget):
 
     def apply_theme(self, effective: Literal["light", "dark"]) -> None:
         self._colors = dict(theme_colors(effective))
+        if hasattr(self, "grid"):
+            self.grid.set_marquee_accent(self._colors["browser_card_sel_border"])
         self._update_nav_buttons()
         self._update_sort_btn_tooltip()
         self.grid.viewport().update()
@@ -940,6 +1098,286 @@ class ExplorerPane(QWidget):
                 st_item = self.table.item(self._row_by_path[p_str], 4)
                 if st_item is not None:
                     st_item.setToolTip(tip)
+
+    def shutdown(self) -> None:
+        """Stop all timers, marquee auto-scroll, and background search cleanly."""
+        if hasattr(self, "grid"):
+            self.grid.stop_marquee()
+        self._typeahead_timer.stop()
+        if hasattr(self, "_visible_thumb_timer"):
+            self._visible_thumb_timer.stop()
+        if hasattr(self, "_fs_debounce"):
+            self._fs_debounce.stop()
+        self._cancel_search()
+        if hasattr(self, "_search_pool"):
+            self._search_pool.clear()
+            self._search_pool.waitForDone(1500)
+
+    def visible_paths(self) -> list[Path]:
+        """Return ordered visible Paths (dirs + files) matching the active view."""
+        out: list[Path] = []
+        if self._view_mode == "list":
+            for r in range(self.table.rowCount()):
+                it = self.table.item(r, 0)
+                if it is not None:
+                    raw = it.data(Qt.ItemDataRole.UserRole)
+                    if raw:
+                        out.append(Path(str(raw)))
+        else:
+            for i in range(self.grid.count()):
+                it = self.grid.item(i)
+                if it is not None:
+                    raw = it.data(Qt.ItemDataRole.UserRole)
+                    if raw:
+                        out.append(Path(str(raw)))
+        return out
+
+    def clear_typeahead(self) -> bool:
+        had = bool(self._typeahead_buf)
+        self._typeahead_buf = ""
+        self._typeahead_timer.stop()
+        return had
+
+    def _emit_current_selection(self) -> None:
+        self.selection_changed.emit(self.selected_file_paths())
+
+    def _item_count(self) -> int:
+        return self.grid.count() if self._view_mode == "grid" else self.table.rowCount()
+
+    def _current_index_row(self) -> int:
+        return self.grid.currentRow() if self._view_mode == "grid" else self.table.currentRow()
+
+    def _path_at_row(self, row: int) -> Path | None:
+        if row < 0 or row >= self._item_count():
+            return None
+        it = self.grid.item(row) if self._view_mode == "grid" else self.table.item(row, 0)
+        if it is None:
+            return None
+        raw = it.data(Qt.ItemDataRole.UserRole)
+        return Path(str(raw)) if raw else None
+
+    def _name_at_row(self, row: int) -> str:
+        it = self.grid.item(row) if self._view_mode == "grid" else self.table.item(row, 0)
+        return (it.text() or "") if it is not None else ""
+
+    def _set_current_row(self, row: int) -> None:
+        count = self._item_count()
+        if count == 0:
+            return
+        r = max(0, min(count - 1, int(row)))
+        if self._view_mode == "grid":
+            it = self.grid.item(r)
+            if it is not None:
+                self.grid.setCurrentItem(it, self.grid.selectionModel().SelectionFlag.NoUpdate)
+                self.grid.scrollToItem(it)
+                self.grid.viewport().update()
+        else:
+            it = self.table.item(r, 0)
+            if it is not None:
+                self.table.setCurrentCell(r, 0, self.table.selectionModel().SelectionFlag.NoUpdate)
+                self.table.scrollToItem(it)
+                self.table.viewport().update()
+
+    def _selected_rows_set(self) -> set[int]:
+        if self._view_mode == "grid":
+            return {self.grid.row(it) for it in self.grid.selectedItems()}
+        return {it.row() for it in self.table.selectedItems()}
+
+    def _select_row_set(self, rows: set[int], *, current: int | None = None) -> None:
+        count = self._item_count()
+        valid = {r for r in rows if 0 <= r < count}
+        if self._view_mode == "grid":
+            self.grid.blockSignals(True)
+            for r in range(count):
+                it = self.grid.item(r)
+                if it is not None:
+                    it.setSelected(r in valid)
+            self.grid.blockSignals(False)
+            if current is not None and 0 <= current < count:
+                self._set_current_row(current)
+            self.grid.viewport().update()
+        else:
+            self.table.blockSignals(True)
+            for r in range(count):
+                for c in range(self.table.columnCount()):
+                    cell = self.table.item(r, c)
+                    if cell is not None:
+                        cell.setSelected(r in valid)
+            self.table.blockSignals(False)
+            if current is not None and 0 <= current < count:
+                self._set_current_row(current)
+            self.table.viewport().update()
+        self._emit_current_selection()
+
+    def grid_column_count(self) -> int:
+        """Compute exact laid-out column count from actual item geometry."""
+        count = self.grid.count()
+        if count <= 1:
+            return max(1, count)
+        model = self.grid.model()
+        r0 = self.grid.visualRect(model.index(0, 0))
+        if not r0.isEmpty():
+            top0 = r0.top()
+            cols = 1
+            for r in range(1, count):
+                rr = self.grid.visualRect(model.index(r, 0))
+                if rr.isEmpty():
+                    break
+                if abs(rr.top() - top0) <= 4:
+                    cols += 1
+                else:
+                    break
+            return max(1, cols)
+        gw = max(1, self.grid.gridSize().width())
+        vw = max(gw, self.grid.viewport().width() - 4)
+        return max(1, vw // gw)
+
+    def _visible_rows_per_page(self) -> int:
+        if self._view_mode == "grid":
+            ch = max(1, self.grid_delegate.card_metrics()["cell_h"])
+            return max(1, self.grid.viewport().height() // ch)
+        rh = max(1, self.table.verticalHeader().defaultSectionSize())
+        return max(1, self.table.viewport().height() // rh)
+
+    def select_all_visible(self) -> None:
+        count = self._item_count()
+        if count == 0:
+            return
+        cur = self._current_index_row()
+        if cur < 0:
+            cur = 0
+        self._sel_anchor = 0
+        self._select_row_set(set(range(count)), current=cur)
+
+    def _handle_browser_nav_key(self, key: int, mods: Qt.KeyboardModifiers) -> bool:
+        count = self._item_count()
+        if count == 0:
+            return False
+        cur = self._current_index_row()
+        if cur < 0:
+            cur = 0
+        is_grid = self._view_mode == "grid"
+        cols = self.grid_column_count() if is_grid else 1
+        page_rows = self._visible_rows_per_page()
+
+        if key == Qt.Key.Key_Left:
+            if not is_grid:
+                return True
+            target = max(0, cur - 1)
+        elif key == Qt.Key.Key_Right:
+            if not is_grid:
+                return True
+            target = min(count - 1, cur + 1)
+        elif key == Qt.Key.Key_Up:
+            target = max(0, cur - cols)
+        elif key == Qt.Key.Key_Down:
+            target = min(count - 1, cur + cols)
+        elif key == Qt.Key.Key_Home:
+            target = 0
+        elif key == Qt.Key.Key_End:
+            target = count - 1
+        elif key == Qt.Key.Key_PageUp:
+            target = max(0, cur - page_rows * cols)
+        elif key == Qt.Key.Key_PageDown:
+            target = min(count - 1, cur + page_rows * cols)
+        else:
+            return False
+
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        if has_ctrl and not has_shift:
+            self._set_current_row(target)
+        elif has_shift:
+            if self._sel_anchor < 0 or self._sel_anchor >= count:
+                self._sel_anchor = cur
+            lo, hi = min(self._sel_anchor, target), max(self._sel_anchor, target)
+            self._select_row_set(set(range(lo, hi + 1)), current=target)
+        else:
+            self._sel_anchor = target
+            self._select_row_set({target}, current=target)
+        return True
+
+    def _handle_typeahead_char(self, text: str) -> bool:
+        if not text:
+            return False
+        ch = text
+        is_space = ch == " "
+        allowed = (ch.isalnum() or ch in ("-", "_")) or (is_space and len(self._typeahead_buf) > 0)
+        if not allowed:
+            return False
+        count = self._item_count()
+        if count == 0:
+            return False
+        ch_low = ch.lower()
+        cur = self._current_index_row()
+
+        # Repeated single character cycles through matching items
+        if len(self._typeahead_buf) == 1 and self._typeahead_buf == ch_low:
+            matches = [r for r in range(count) if self._name_at_row(r).lower().startswith(ch_low)]
+            if not matches:
+                self._typeahead_timer.start()
+                return True
+            next_r = next((m for m in matches if m > cur), matches[0])
+            self._typeahead_timer.start()
+            self._sel_anchor = next_r
+            self._select_row_set({next_r}, current=next_r)
+            return True
+
+        self._typeahead_buf += ch_low
+        self._typeahead_timer.start()
+        prefix = self._typeahead_buf
+        match_r = next((r for r in range(count) if self._name_at_row(r).lower().startswith(prefix)), -1)
+        if match_r >= 0:
+            self._sel_anchor = match_r
+            self._select_row_set({match_r}, current=match_r)
+        return True
+
+    def _selected_all_paths(self) -> list[Path]:
+        out: list[Path] = []
+        for r in sorted(self._selected_rows_set()):
+            p = self._path_at_row(r)
+            if p is not None:
+                out.append(p)
+        return out
+
+    def _activate_current_or_selected(self) -> None:
+        paths = self._selected_all_paths()
+        if not paths:
+            cur = self._current_index_row()
+            p = self._path_at_row(cur)
+            if p is not None:
+                paths = [p]
+        if not paths:
+            return
+        if len(paths) == 1 and paths[0].is_dir():
+            self.navigate_to(paths[0])
+            return
+        files = [p for p in paths if p.is_file()]
+        if not files:
+            return
+        if len(files) > 5:
+            from app.ui.dialog_base import ask_confirm
+
+            ok = ask_confirm(
+                self,
+                "Open Multiple Files?",
+                f"Open {len(files)} selected files in their default apps?",
+                confirm_text="Open All",
+                cancel_text="Cancel",
+            )
+            if not ok:
+                return
+        for p in files:
+            self.file_activated.emit(str(p))
+
+    def _trigger_quick_preview(self) -> None:
+        cur = self._current_index_row()
+        p = self._path_at_row(cur)
+        if p is None:
+            sel = self._selected_all_paths()
+            p = sel[0] if sel else self._path_at_row(0)
+        if p is not None:
+            self.quick_preview_requested.emit(str(p))
 
     def active_view(self) -> QWidget:
         return self.grid if self._view_mode == "grid" else self.table
@@ -1123,6 +1561,10 @@ class ExplorerPane(QWidget):
             self._last_folder_scroll = 0
 
         self._current_folder = resolved
+        self._sel_anchor = -1
+        self.clear_typeahead()
+        if hasattr(self, "grid"):
+            self.grid.stop_marquee()
         if push_history:
             self._history = self._history[: self._history_idx + 1]
             self._history.append(resolved)
@@ -1840,6 +2282,9 @@ class ExplorerPane(QWidget):
     def visible_count(self) -> int:
         return self.table.rowCount() if self._view_mode == "list" else self.grid.count()
 
+    def selected_item_count(self) -> int:
+        return len(self._selected_rows_set())
+
     def selected_file_paths(self) -> list[Path]:
         if self._view_mode == "list":
             paths: list[Path] = []
@@ -1985,6 +2430,9 @@ class ExplorerPane(QWidget):
         menu.exec(self.sort_btn.mapToGlobal(self.sort_btn.rect().bottomLeft()))
 
     def clear_selection(self) -> None:
+        self._sel_anchor = -1
+        self.clear_typeahead()
+        self.grid.stop_marquee()
         self.table.clearSelection()
         self.table.clearFocus()
         self.grid.clearSelection()
@@ -2022,34 +2470,89 @@ class ExplorerPane(QWidget):
             if etype == QEvent.Type.ShortcutOverride:
                 key = event.key()
                 mods = event.modifiers()
-                if key in (Qt.Key.Key_Backspace, Qt.Key.Key_F5) and not (
-                    mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
-                ):
-                    event.accept()
-                    return True
-                if key == Qt.Key.Key_R and (mods & Qt.KeyboardModifier.ControlModifier) and not (
-                    mods & Qt.KeyboardModifier.AltModifier
-                ):
-                    event.accept()
-                    return True
+                has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+                has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                if not has_alt:
+                    if key in (
+                        Qt.Key.Key_Backspace,
+                        Qt.Key.Key_F5,
+                        Qt.Key.Key_Left,
+                        Qt.Key.Key_Right,
+                        Qt.Key.Key_Up,
+                        Qt.Key.Key_Down,
+                        Qt.Key.Key_Home,
+                        Qt.Key.Key_End,
+                        Qt.Key.Key_PageUp,
+                        Qt.Key.Key_PageDown,
+                        Qt.Key.Key_Return,
+                        Qt.Key.Key_Enter,
+                        Qt.Key.Key_Space,
+                    ):
+                        event.accept()
+                        return True
+                    if has_ctrl and key in (Qt.Key.Key_R, Qt.Key.Key_A):
+                        event.accept()
+                        return True
             if etype == QEvent.Type.KeyPress:
                 key = event.key()
                 mods = event.modifiers()
-                if key == Qt.Key.Key_Backspace and not (
-                    mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
-                ):
-                    self.go_up()
+                has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+                has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                if key == Qt.Key.Key_Escape and self.clear_typeahead():
                     return True
-                if key == Qt.Key.Key_F5 and not (
-                    mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
-                ):
-                    self.refresh()
-                    return True
-                if key == Qt.Key.Key_R and (mods & Qt.KeyboardModifier.ControlModifier) and not (
-                    mods & Qt.KeyboardModifier.AltModifier
-                ):
-                    self.refresh()
-                    return True
+                if not has_alt:
+                    if key == Qt.Key.Key_Backspace and not has_ctrl:
+                        self.go_up()
+                        return True
+                    if key == Qt.Key.Key_F5 and not has_ctrl:
+                        self.refresh()
+                        return True
+                    if key == Qt.Key.Key_R and has_ctrl:
+                        self.refresh()
+                        return True
+                    if key == Qt.Key.Key_A and has_ctrl:
+                        if has_shift:
+                            self.clear_selection()
+                        else:
+                            self.select_all_visible()
+                        return True
+                    if key in (
+                        Qt.Key.Key_Left,
+                        Qt.Key.Key_Right,
+                        Qt.Key.Key_Up,
+                        Qt.Key.Key_Down,
+                        Qt.Key.Key_Home,
+                        Qt.Key.Key_End,
+                        Qt.Key.Key_PageUp,
+                        Qt.Key.Key_PageDown,
+                    ):
+                        return self._handle_browser_nav_key(key, mods)
+                    if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not has_ctrl:
+                        self._activate_current_or_selected()
+                        return True
+                    if key == Qt.Key.Key_Space:
+                        if has_ctrl:
+                            cur = self._current_index_row()
+                            if cur >= 0:
+                                sel = self._selected_rows_set()
+                                if cur in sel:
+                                    sel.remove(cur)
+                                else:
+                                    sel.add(cur)
+                                self._sel_anchor = cur
+                                self._select_row_set(sel, current=cur)
+                            return True
+                        if not has_shift and not self._typeahead_buf:
+                            self._trigger_quick_preview()
+                            return True
+                        if self._typeahead_buf:
+                            return self._handle_typeahead_char(" ")
+                    if not has_ctrl:
+                        txt = event.text()
+                        if txt and self._handle_typeahead_char(txt):
+                            return True
         elif obj is getattr(self, "search_edit", None):
             if etype == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
                 if self.search_edit.text() or self._search_active:
