@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import threading
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -25,11 +27,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.db.store import JOB_STEP_ROLES, DataStore
+from app.db.store import JOB_STEP_LABEL_MAP, JOB_STEP_ROLES, DataStore
 from app.services.thumbnails import ThumbnailService
-from app.ui.icons import lucide_icon
+from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
+from app.ui.icons import lucide_icon, lucide_pixmap
 from app.ui.theme import theme_colors
 from app.ui.visuals import status_shape_icon
+from app.ui.widgets import FlowLayout
 
 
 class GroupsListPane(QWidget):
@@ -143,6 +147,80 @@ class GroupsListPane(QWidget):
             self.group_selected.emit(str(gid))
 
 
+class _JobProbeBridge(QObject):
+    finished = Signal(int, str, str, object)  # (gen, file_id, health_state, QImage | None)
+
+
+class _JobCardProbeTask(QRunnable):
+    """Off-UI-thread file health probe + QImage thumbnail decode (never touches QPixmap)."""
+
+    def __init__(
+        self,
+        *,
+        gen: int,
+        file_id: str,
+        path_str: str,
+        is_net: bool,
+        cancel_event: threading.Event,
+        bridge: _JobProbeBridge,
+        probe_fn,
+    ):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._gen = gen
+        self._file_id = file_id
+        self._path_str = path_str
+        self._is_net = is_net
+        self._cancel_event = cancel_event
+        self._bridge = bridge
+        self._probe_fn = probe_fn
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+        state = "missing"
+        qimg: QImage | None = None
+        try:
+            state, qimg = self._probe_fn(self._path_str, self._is_net, self._cancel_event)
+        except Exception:
+            state = "offline" if self._is_net else "missing"
+            qimg = None
+        if self._cancel_event.is_set():
+            return
+        try:
+            self._bridge.finished.emit(self._gen, self._file_id, state, qimg)
+        except RuntimeError:
+            pass
+
+
+def _default_probe_card_file(
+    path_str: str, is_net: bool, cancel_event: threading.Event
+) -> tuple[str, QImage | None]:
+    if not path_str:
+        return "missing", None
+    p = Path(path_str)
+    try:
+        if is_net:
+            anchor = p.anchor
+            if anchor and not Path(anchor).exists():
+                return "offline", None
+        if not p.is_file():
+            return "missing", None
+    except OSError:
+        return ("offline" if is_net else "missing"), None
+    if cancel_event.is_set():
+        return "ok", None
+    img = QImage(path_str)
+    if not img.isNull():
+        img = img.scaled(
+            QSize(196, 126),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        return "ok", img
+    return "ok", None
+
+
 class JobBoardPane(QWidget):
     """Center-pane view showing all files of a Job/Group with thumbnails, steps, and job note."""
 
@@ -168,6 +246,24 @@ class JobBoardPane(QWidget):
         self._dirty = False
         self._eff_theme = "dark"
         self._colors = theme_colors("dark")
+        self._load_gen = 0
+        self._cancel_event = threading.Event()
+        self._probe_fn = _default_probe_card_file
+        self._local_timeout_ms = 3000
+        self._net_timeout_ms = 6000
+        self._net_roots: set[str] | None = None
+        self._card_widgets: dict[str, dict] = {}
+        self._card_states: dict[str, dict] = {}
+        self._probe_timers: dict[str, QTimer] = {}
+        self._card_gens: dict[str, int] = {}
+
+        self._check_local_pool = QThreadPool(self)
+        self._check_local_pool.setMaxThreadCount(2)
+        self._check_net_pool = QThreadPool(self)
+        # Allow a manual Retry probe to run even while a previously timed-out SMB call unwinds
+        self._check_net_pool.setMaxThreadCount(2)
+        self._probe_bridge = _JobProbeBridge(self)
+        self._probe_bridge.finished.connect(self._on_probe_finished)
 
         self._autosave = QTimer(self)
         self._autosave.setSingleShot(True)
@@ -186,11 +282,16 @@ class JobBoardPane(QWidget):
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
 
-        # Header: title row + clean unclipped action buttons row
+        # Header: title row + unclipped wrapping step-progress summary pill directly underneath
         self.kind_badge = QLabel("Select a job or group")
         self.kind_badge.setObjectName("titleLabel")
-        self.kind_badge.setWordWrap(False)
+        self.kind_badge.setWordWrap(True)
         outer.addWidget(self.kind_badge)
+        self.progress_pill = QLabel("")
+        self.progress_pill.setWordWrap(True)
+        self.progress_pill.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.progress_pill.setVisible(False)
+        outer.addWidget(self.progress_pill)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(5)
@@ -227,13 +328,18 @@ class JobBoardPane(QWidget):
         hdr.addStretch()
         outer.addLayout(hdr)
 
-        # Editable metadata row
-        meta = QHBoxLayout()
+        # Responsive 2-row metadata grid so inputs never clip in narrow center panes
+        meta_grid = QGridLayout()
+        meta_grid.setContentsMargins(0, 0, 0, 0)
+        meta_grid.setHorizontalSpacing(6)
+        meta_grid.setVerticalSpacing(5)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("Job / group name")
+        self.name_edit.setMinimumWidth(120)
         self.name_edit.textChanged.connect(self._mark_dirty)
         self.brand_edit = QLineEdit()
         self.brand_edit.setPlaceholderText("Client / brand")
+        self.brand_edit.setMinimumWidth(100)
         self.brand_edit.textChanged.connect(self._mark_dirty)
         self.status_combo = QComboBox()
         self.status_combo.addItem(status_shape_icon("unlabeled", size=13), "Unlabeled", "unlabeled")
@@ -243,31 +349,31 @@ class JobBoardPane(QWidget):
         self.save_label = QLabel("")
         self.save_label.setObjectName("statusSaved")
 
-        meta.addWidget(QLabel("Name:"))
-        meta.addWidget(self.name_edit, 2)
-        meta.addWidget(QLabel("Brand:"))
-        meta.addWidget(self.brand_edit, 1)
-        meta.addWidget(QLabel("Status:"))
-        meta.addWidget(self.status_combo)
-        meta.addWidget(self.save_label)
-        outer.addLayout(meta)
+        meta_grid.addWidget(QLabel("Name:"), 0, 0)
+        meta_grid.addWidget(self.name_edit, 0, 1, 1, 3)
+        meta_grid.addWidget(QLabel("Brand:"), 1, 0)
+        meta_grid.addWidget(self.brand_edit, 1, 1)
+        meta_grid.addWidget(QLabel("Status:"), 1, 2)
+        meta_grid.addWidget(self.status_combo, 1, 3)
+        meta_grid.addWidget(self.save_label, 1, 4)
+        meta_grid.setColumnStretch(1, 1)
+        outer.addLayout(meta_grid)
 
         # Job-wide note
         outer.addWidget(QLabel("Job / Group Note (covers the whole set):"))
         self.note_edit = QPlainTextEdit()
         self.note_edit.setPlaceholderText("Note for the whole job (revisions, client decisions, production notes)...")
-        self.note_edit.setMaximumHeight(95)
+        self.note_edit.setMaximumHeight(76)
         self.note_edit.textChanged.connect(self._mark_dirty)
         outer.addWidget(self.note_edit)
 
-        # Thumbnails gallery
+        # Responsive FlowLayout thumbnails gallery
         outer.addWidget(QLabel("Files in this job / group:"))
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.cards_container = QWidget()
-        self.cards_grid = QGridLayout(self.cards_container)
-        self.cards_grid.setSpacing(10)
-        self.cards_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.cards_flow = FlowLayout(self.cards_container, margin=6, h_spacing=10, v_spacing=10)
         self.scroll.setWidget(self.cards_container)
         outer.addWidget(self.scroll, 1)
 
@@ -282,10 +388,16 @@ class JobBoardPane(QWidget):
         self.add_sel_btn.setIcon(lucide_icon("plus", color="#FFFFFF", size=13))
         self.browse_btn.setIcon(lucide_icon("folder-open", color=c["text"], size=14))
         self.delete_btn.setIcon(lucide_icon("trash", color=c["text"], size=14))
+        self.progress_pill.setStyleSheet(
+            f"background: {c['chip_bg']}; color: {c['chip_fg']}; border: 1px solid {c['chip_border']}; "
+            f"border-radius: 9px; padding: 1px 8px; font-size: 7.5pt; font-weight: 600;"
+        )
         for btn in self.cards_container.findChildren(QPushButton):
             ico = btn.property("jbIcon")
             if ico:
                 btn.setIcon(lucide_icon(str(ico), color=c["text"], size=13))
+        for fid, st in list(self._card_states.items()):
+            self._apply_card_health_visuals(fid, st.get("health", "checking"), st.get("pixmap"))
 
     def _set_enabled(self, enabled: bool) -> None:
         for w in (
@@ -306,24 +418,53 @@ class JobBoardPane(QWidget):
         self._group_id = group_id
         self.refresh()
 
+    def _stop_all_probes(self) -> None:
+        self._load_gen += 1
+        self._cancel_event.set()
+        for t in list(self._probe_timers.values()):
+            t.stop()
+            t.deleteLater()
+        self._probe_timers.clear()
+        self._card_gens.clear()
+        self._cancel_event = threading.Event()
+
+    def shutdown(self) -> None:
+        """Stop timers, cancel in-flight probes, and wait briefly on worker pools."""
+        self._autosave.stop()
+        self._load_gen += 1
+        self._cancel_event.set()
+        for t in list(self._probe_timers.values()):
+            t.stop()
+            t.deleteLater()
+        self._probe_timers.clear()
+        self._check_local_pool.clear()
+        self._check_net_pool.clear()
+        self._check_local_pool.waitForDone(400)
+        self._check_net_pool.waitForDone(400)
+
     def refresh(self) -> None:
+        self._stop_all_probes()
         self._clear_cards()
+        self._card_widgets.clear()
+        self._card_states.clear()
         # Empty-state helper message inside Job Board
         if not self._group_id:
             self.kind_badge.setText("Jobs & Groups")
+            self.progress_pill.setVisible(False)
             hint = QLabel(
                 "A Job groups all files from one project (design, Dai, Punch, Sheet, confirmed).\n"
                 "Click '+ Job' on the left to start one."
             )
             hint.setObjectName("mutedLabel")
             hint.setWordWrap(True)
-            self.cards_grid.addWidget(hint, 0, 0)
+            self.cards_flow.addWidget(hint)
             self._set_enabled(False)
             return
         g = self.store.get_group(self._group_id)
         if g is None:
             self._group_id = None
             self.kind_badge.setText("Job / group not found")
+            self.progress_pill.setVisible(False)
             self._set_enabled(False)
             return
 
@@ -343,41 +484,231 @@ class JobBoardPane(QWidget):
 
         items = self.store.get_group_items(self._group_id)
         if not items:
+            self.progress_pill.setVisible(False)
             empty = QLabel("No files yet — add selected files or browse.")
             empty.setObjectName("mutedLabel")
-            self.cards_grid.addWidget(empty, 0, 0)
+            self.cards_flow.addWidget(empty)
             return
 
-        cols = 3
-        for i, item in enumerate(items):
+        if self._net_roots is None:
+            try:
+                self._net_roots = get_network_drive_roots()
+            except Exception:
+                self._net_roots = set()
+
+        gen = self._load_gen
+        for item in items:
             card = self._build_card(item)
-            self.cards_grid.addWidget(card, i // cols, i % cols)
+            self.cards_flow.addWidget(card)
+            self._start_card_probe(gen, item["entity_id"], str(item.get("resolved_path") or ""))
+        self._update_progress_pill()
 
     def _clear_cards(self) -> None:
-        while self.cards_grid.count():
-            child = self.cards_grid.takeAt(0)
+        while self.cards_flow.count():
+            child = self.cards_flow.takeAt(0)
             w = child.widget()
             if w is not None:
                 w.deleteLater()
 
+    def _is_net_path(self, path_str: str) -> bool:
+        try:
+            import os
+
+            roots = {os.path.normcase(r) for r in (self._net_roots or ())}
+            return bool(path_str and is_network_or_unc_path(path_str, roots))
+        except Exception:
+            return False
+
+    def _start_card_probe(self, gen: int, file_id: str, path_str: str) -> None:
+        is_net = self._is_net_path(path_str)
+        old_t = self._probe_timers.pop(file_id, None)
+        if old_t is not None:
+            old_t.stop()
+            old_t.deleteLater()
+        self._card_gens[file_id] = gen
+        st = self._card_states.get(file_id)
+        if st is not None:
+            st["health"] = "checking"
+            st["path"] = path_str
+            st["is_net"] = is_net
+            st["pixmap"] = None
+        self._apply_card_health_visuals(file_id, "checking", None)
+
+        timeout_ms = self._net_timeout_ms if is_net else self._local_timeout_ms
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(timeout_ms)
+        timer.timeout.connect(lambda g=gen, f=file_id, n=is_net: self._on_probe_timeout(g, f, n))
+        self._probe_timers[file_id] = timer
+        timer.start()
+
+        task = _JobCardProbeTask(
+            gen=gen,
+            file_id=file_id,
+            path_str=path_str,
+            is_net=is_net,
+            cancel_event=self._cancel_event,
+            bridge=self._probe_bridge,
+            probe_fn=self._probe_fn,
+        )
+        pool = self._check_net_pool if is_net else self._check_local_pool
+        pool.start(task)
+
+    def _retry_card(self, file_id: str) -> None:
+        st = self._card_states.get(file_id)
+        if not st:
+            return
+        self._load_gen += 1
+        self._start_card_probe(self._load_gen, file_id, str(st.get("path") or ""))
+        self._update_progress_pill()
+
+    def _on_probe_timeout(self, gen: int, file_id: str, is_net: bool) -> None:
+        if self._card_gens.get(file_id) != gen:
+            return
+        self._card_gens.pop(file_id, None)
+        t = self._probe_timers.pop(file_id, None)
+        if t is not None:
+            t.deleteLater()
+        health = "offline" if is_net else "missing"
+        st = self._card_states.get(file_id)
+        if st is not None:
+            st["health"] = health
+            st["pixmap"] = None
+        self._apply_card_health_visuals(file_id, health, None)
+        self._update_progress_pill()
+
+    def _on_probe_finished(self, gen: int, file_id: str, state: str, qimg_obj: object) -> None:
+        if self._card_gens.get(file_id) != gen:
+            return
+        self._card_gens.pop(file_id, None)
+        t = self._probe_timers.pop(file_id, None)
+        if t is not None:
+            t.stop()
+            t.deleteLater()
+        pix: QPixmap | None = None
+        if state == "ok" and isinstance(qimg_obj, QImage) and not qimg_obj.isNull():
+            pix = QPixmap.fromImage(qimg_obj)
+        st = self._card_states.get(file_id)
+        if st is not None:
+            st["health"] = state
+            st["pixmap"] = pix
+        self._apply_card_health_visuals(file_id, state, pix)
+        self._update_progress_pill()
+
+    def _apply_card_health_visuals(self, file_id: str, health: str, pix: QPixmap | None) -> None:
+        refs = self._card_widgets.get(file_id)
+        if not refs:
+            return
+        c = self._colors
+        thumb: QLabel = refs["thumb"]
+        badge: QLabel = refs["badge"]
+        retry_btn: QPushButton = refs["retry_btn"]
+        path_str = str((self._card_states.get(file_id) or {}).get("path") or "")
+
+        thumb.setStyleSheet(
+            f"background: {c['browser_thumb_bg']}; border: 1px solid {c['border_soft']}; border-radius: 5px;"
+        )
+        if health == "ok":
+            badge.setVisible(False)
+            retry_btn.setVisible(False)
+            if pix is not None and not pix.isNull():
+                thumb.setText("")
+                thumb.setPixmap(pix)
+            else:
+                thumb.setText("")
+                thumb.setPixmap(lucide_pixmap("file", color=c["muted"], size=36))
+            thumb.setToolTip(path_str)
+        elif health == "offline":
+            thumb.setPixmap(lucide_pixmap("wifi-off", color=c["unsaved_fg"], size=30))
+            thumb.setToolTip(f"Offline or unreachable network location:\n{path_str}")
+            badge.setText("Offline / unreachable")
+            badge.setToolTip(f"Network path could not be reached:\n{path_str}")
+            badge.setStyleSheet(
+                f"background: {c['chip_bg']}; color: {c['unsaved_fg']}; border: 1px solid {c['border']}; "
+                f"border-radius: 4px; padding: 1px 6px; font-size: 7.2pt; font-weight: 600;"
+            )
+            badge.setVisible(True)
+            retry_btn.setVisible(True)
+        elif health == "missing":
+            thumb.setPixmap(lucide_pixmap("file", color=c["dlg_danger"], size=32))
+            thumb.setToolTip(f"File not found on disk:\n{path_str}")
+            badge.setText("Missing file")
+            badge.setToolTip(f"File missing on disk:\n{path_str}")
+            badge.setStyleSheet(
+                f"background: {c['dlg_danger_bg']}; color: {c['dlg_danger']}; border: 1px solid {c['dlg_danger_border']}; "
+                f"border-radius: 4px; padding: 1px 6px; font-size: 7.2pt; font-weight: 600;"
+            )
+            badge.setVisible(True)
+            retry_btn.setVisible(False)
+        else:  # "checking"
+            thumb.setPixmap(QPixmap())
+            thumb.setText("Checking…")
+            thumb.setToolTip(path_str)
+            badge.setVisible(False)
+            retry_btn.setVisible(False)
+
+    def _update_progress_pill(self) -> None:
+        if not self._card_states:
+            self.progress_pill.setVisible(False)
+            return
+        role_counts: dict[str, int] = {}
+        missing_n = 0
+        offline_n = 0
+        for st in self._card_states.values():
+            role = str(st.get("step_role") or "")
+            if role:
+                role_counts[role] = role_counts.get(role, 0) + 1
+            h = st.get("health")
+            if h == "missing":
+                missing_n += 1
+            elif h == "offline":
+                offline_n += 1
+        parts: list[str] = []
+        for role_val, role_lbl in JOB_STEP_ROLES:
+            if not role_val:
+                continue
+            cnt = role_counts.get(role_val, 0)
+            if cnt > 0:
+                short_lbl = role_lbl.split("(")[0].strip()
+                parts.append(f"{cnt} {short_lbl}")
+        if missing_n > 0:
+            parts.append(f"{missing_n} Missing")
+        if offline_n > 0:
+            parts.append(f"{offline_n} Offline")
+        if not parts:
+            parts.append(f"{len(self._card_states)} file(s)")
+        self.progress_pill.setText("  ·  ".join(parts))
+        self.progress_pill.setVisible(True)
+
     def _build_card(self, item: dict) -> QWidget:
+        fid = item["entity_id"]
+        path_str = str(item.get("resolved_path") or "")
         card = QFrame()
         card.setObjectName("cardWidget")
-        card.setFixedWidth(220)
+        card.setFixedWidth(218)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
 
-        thumb = QLabel()
+        thumb = QLabel("Checking…")
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        thumb.setFixedSize(202, 130)
-        resolved = Path(item["resolved_path"]) if item.get("resolved_path") else None
-        if resolved and resolved.is_file():
-            _, pix = self.thumbnails.load_preview_pixmap(resolved, QSize(196, 126))
-            thumb.setPixmap(pix)
-        else:
-            thumb.setText("Missing file")
+        thumb.setFixedSize(200, 126)
         lay.addWidget(thumb)
+
+        state_row = QHBoxLayout()
+        state_row.setContentsMargins(0, 0, 0, 0)
+        state_row.setSpacing(4)
+        badge = QLabel("")
+        badge.setVisible(False)
+        retry_btn = QPushButton("Retry")
+        retry_btn.setToolTip("Re-check whether this network file is reachable")
+        retry_btn.setFixedHeight(20)
+        retry_btn.setVisible(False)
+        retry_btn.clicked.connect(lambda _c=False, f=fid: self._retry_card(f))
+        state_row.addWidget(badge)
+        state_row.addStretch()
+        state_row.addWidget(retry_btn)
+        lay.addLayout(state_row)
 
         name_lbl = QLabel(item.get("name") or "(unknown)")
         name_lbl.setWordWrap(True)
@@ -394,7 +725,6 @@ class JobBoardPane(QWidget):
             step_combo.addItem(label, value)
         cur_idx = max(0, step_combo.findData(item.get("step_role") or ""))
         step_combo.setCurrentIndex(cur_idx)
-        fid = item["entity_id"]
         step_combo.currentIndexChanged.connect(
             lambda _i, f=fid, cb=step_combo: self._on_step_changed(f, str(cb.currentData() or ""))
         )
@@ -422,12 +752,30 @@ class JobBoardPane(QWidget):
         btn_row.addWidget(open_btn)
         btn_row.addWidget(rem_btn)
         lay.addLayout(btn_row)
+
+        self._card_widgets[fid] = {
+            "card": card,
+            "thumb": thumb,
+            "badge": badge,
+            "retry_btn": retry_btn,
+        }
+        self._card_states[fid] = {
+            "step_role": str(item.get("step_role") or ""),
+            "health": "checking",
+            "path": path_str,
+            "is_net": False,
+            "pixmap": None,
+        }
         return card
 
     def _on_step_changed(self, file_id: str, step_role: str) -> None:
         if not self._group_id:
             return
         self.store.set_group_item_step(self._group_id, file_id, step_role)
+        st = self._card_states.get(file_id)
+        if st is not None:
+            st["step_role"] = step_role
+        self._update_progress_pill()
         self.status_message.emit(f"Updated step to '{step_role or 'Unassigned'}'")
 
     def _remove_file(self, file_id: str) -> None:

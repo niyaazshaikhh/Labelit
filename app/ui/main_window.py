@@ -4020,6 +4020,8 @@ class MainWindow(QMainWindow):
             self.nav_pane.shutdown()
         if hasattr(self, "explorer"):
             self.explorer.shutdown()
+        if hasattr(self, "job_board"):
+            self.job_board.shutdown()
         if hasattr(self, "thumbnails"):
             self.thumbnails.shutdown()
         QThreadPool.globalInstance().waitForDone(500)
