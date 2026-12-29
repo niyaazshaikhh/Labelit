@@ -351,6 +351,9 @@ class _ZoomEventFilter(QObject):
             in_overlay = overlay is not None and overlay.isVisible()
             if not in_overlay and QApplication.activeModalWidget() is not None:
                 return False
+            focus = QApplication.focusWidget()
+            if not in_overlay and isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                return False
             if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
                 self.win.dispatch_zoom("in", use_pointer=False)
                 return True
@@ -666,6 +669,9 @@ class MainWindow(QMainWindow):
             view_mode=config.view_mode,
             detach_folder_tree=True,
             show_hidden_items=config.show_hidden_items,
+            sort_field=getattr(config, "explorer_sort_field", "name"),
+            sort_desc=bool(getattr(config, "explorer_sort_desc", False)),
+            folders_first=bool(getattr(config, "explorer_folders_first", True)),
         )
         self.workspace = WorkspacePane(
             self.store,
@@ -1001,6 +1007,8 @@ class MainWindow(QMainWindow):
         # Signal wiring
         self.explorer.selection_changed.connect(self._on_selection_changed)
         self.explorer.folder_changed.connect(self._on_folder_changed)
+        self.explorer.sort_changed.connect(self._on_explorer_sort_changed)
+        self.explorer.view_mode_changed.connect(self._on_explorer_view_mode_changed)
         self.explorer.file_activated.connect(self._on_file_activated)
         self.explorer.add_to_job_requested.connect(self._add_paths_to_job_dialog)
         self.explorer.link_files_requested.connect(self._link_selected_files_dialog)
@@ -1197,10 +1205,8 @@ class MainWindow(QMainWindow):
         self.act_view_thumbs.setCheckable(True)
         self.act_view_thumbs.triggered.connect(lambda: (self.return_to_files(), self.explorer.set_view_mode("grid")))
         self.menu_sort = self.menu_view.addMenu("Sort")
-        for idx in range(self.explorer.sort_combo.count()):
-            lbl = self.explorer.sort_combo.itemText(idx)
-            a = self.menu_sort.addAction(lbl)
-            a.triggered.connect(lambda _c=False, i=idx: self.explorer.sort_combo.setCurrentIndex(i))
+        self.explorer.populate_sort_menu(self.menu_sort)
+        self.menu_sort.aboutToShow.connect(lambda: self.explorer.populate_sort_menu(self.menu_sort))
         self.act_refresh = self.menu_view.addAction("Refresh")
         self.act_refresh.setShortcut(QKeySequence("F5"))
         self.act_refresh.triggered.connect(self.explorer.refresh)
@@ -1598,6 +1604,7 @@ class MainWindow(QMainWindow):
         # Shortcuts already on QMenu actions avoid Qt "ambiguous shortcut" conflicts;
         # keep only non-menu shortcuts here.
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
+        QShortcut(QKeySequence("Alt+D"), self, activated=self._on_alt_d_shortcut)
         self.apply_shortcuts()
 
     def _build_status_bar(self) -> None:
@@ -1748,7 +1755,7 @@ class MainWindow(QMainWindow):
             self.zoom_badge.setVisible(True)
             self._zoom_hide_timer.start()
 
-    def _zoom_target_at_pointer(self) -> str:
+    def _zoom_target_at_pointer(self, *, use_pointer: bool = True) -> str:
         """Return 'overlay', 'editor', 'files', 'workspace', or 'ui' based on active view & pointer."""
         overlay = getattr(self.inspector, "_large_overlay", None)
         if overlay is not None and overlay.isVisible():
@@ -1757,6 +1764,8 @@ class MainWindow(QMainWindow):
             return "editor"
         if self.is_workflow_active():
             return "workflow"
+        if not use_pointer and self.center_stack.currentIndex() == 0 and self.explorer.grid.hasFocus():
+            return "files"
         w = QApplication.widgetAt(QCursor.pos())
         if w is not None and self.center_stack.currentIndex() == 0:
             if w is self.explorer or self.explorer.isAncestorOf(w):
@@ -1766,8 +1775,8 @@ class MainWindow(QMainWindow):
         return "ui"
 
     def dispatch_zoom(self, action: str, *, use_pointer: bool = False) -> str:
-        """Context-aware zoom: overlay -> editor -> Files/Workspace thumbs (on hover) -> whole UI."""
-        target = self._zoom_target_at_pointer()
+        """Context-aware zoom: overlay -> editor -> focused grid / Files/Workspace hover -> whole UI."""
+        target = self._zoom_target_at_pointer(use_pointer=use_pointer)
         if target == "overlay":
             ov = self.inspector._large_overlay
             z = ov.zoom_in() if action == "in" else (ov.zoom_out() if action == "out" else ov.zoom_reset())
@@ -2538,6 +2547,23 @@ class MainWindow(QMainWindow):
         self.shot_editor.open_item("file", item_id, fpath, rec["name"])
         self._enter_fullscreen_editor()
 
+    def _on_alt_d_shortcut(self) -> None:
+        if self.is_editor_active() or self.is_workflow_active():
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        self._go_to_folder_prompt()
+
+    def _on_explorer_sort_changed(self, field: str, desc: bool, folders_first: bool) -> None:
+        self.config.explorer_sort_field = field
+        self.config.explorer_sort_desc = bool(desc)
+        self.config.explorer_folders_first = bool(folders_first)
+        self.config.save(self.data_paths["root"])
+
+    def _on_explorer_view_mode_changed(self, mode: str) -> None:
+        self.config.view_mode = mode
+        self.config.save(self.data_paths["root"])
+
     def _on_escape(self) -> None:
         if self.center_stack.currentIndex() == 4:
             if self.shot_editor.canvas._polygon_pts:
@@ -2562,7 +2588,7 @@ class MainWindow(QMainWindow):
             self.return_to_files()
             return
         if self.explorer.addr_stack.currentIndex() == 1:
-            self.explorer.addr_stack.setCurrentIndex(0)
+            self.explorer.cancel_path_edit()
             return
         if hasattr(self, "nav_pane") and self.nav_pane.is_renaming():
             self.nav_pane.cancel_inline_rename()
@@ -2635,6 +2661,9 @@ class MainWindow(QMainWindow):
             if self._history_entry_key(self._nav_history[self._nav_index]) == key:
                 return
         self._nav_history = self._nav_history[: self._nav_index + 1]
+        if 0 <= self._nav_index < len(self._nav_history):
+            if self._nav_history[self._nav_index].get("kind") == "folder":
+                self._nav_history[self._nav_index]["scroll"] = int(getattr(self.explorer, "_last_folder_scroll", 0))
         self._nav_history.append(dict(entry))
         self._nav_index = len(self._nav_history) - 1
         self.inspector.set_back_enabled(self._nav_index > 0)
@@ -2661,15 +2690,16 @@ class MainWindow(QMainWindow):
                 self.explorer.navigate_to(self._resolve_valid_folder(""), push_history=False)
             elif kind == "folder":
                 raw_path = str(entry.get("path", "") or "")
+                saved_scroll = entry.get("scroll", 0)
                 low = raw_path.strip().lower()
                 if low in ("home", "gallery") or low.startswith(("shell:::", "virtual:")):
-                    self.explorer.navigate_to(self._resolve_valid_folder(raw_path), push_history=False)
+                    self.explorer.navigate_to(self._resolve_valid_folder(raw_path), push_history=False, restore_scroll=saved_scroll)
                 else:
                     target = Path(raw_path)
                     if target.is_dir():
-                        self.explorer.navigate_to(target, push_history=False)
+                        self.explorer.navigate_to(target, push_history=False, restore_scroll=saved_scroll)
                     else:
-                        self.explorer.navigate_to(self._resolve_valid_folder(""), push_history=False)
+                        self.explorer.navigate_to(self._resolve_valid_folder(""), push_history=False, restore_scroll=0)
             elif kind == "file":
                 fid = entry.get("file_id", "")
                 rec = self.store.get_file_record(fid) if fid else None
@@ -2697,6 +2727,8 @@ class MainWindow(QMainWindow):
             self.return_to_files()
             return
         if self._nav_index > 0:
+            if 0 <= self._nav_index < len(self._nav_history) and self._nav_history[self._nav_index].get("kind") == "folder":
+                self._nav_history[self._nav_index]["scroll"] = self.explorer.current_scroll_value()
             self._nav_index -= 1
             self._apply_history_entry(self._nav_history[self._nav_index])
 
@@ -2704,6 +2736,8 @@ class MainWindow(QMainWindow):
         if self.is_editor_active():
             return
         if self.center_stack.currentIndex() == 0 and (self._nav_index + 1 < len(self._nav_history)):
+            if 0 <= self._nav_index < len(self._nav_history) and self._nav_history[self._nav_index].get("kind") == "folder":
+                self._nav_history[self._nav_index]["scroll"] = self.explorer.current_scroll_value()
             self._nav_index += 1
             self._apply_history_entry(self._nav_history[self._nav_index])
 

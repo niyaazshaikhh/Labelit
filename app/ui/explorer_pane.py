@@ -527,6 +527,8 @@ class ExplorerPane(QWidget):
     back_requested = Signal()
     forward_requested = Signal()
     refresh_requested = Signal()
+    sort_changed = Signal(str, bool, bool)  # (field, descending, folders_first)
+    view_mode_changed = Signal(str)  # "list" | "grid"
     external_fs_changed = Signal(str)  # folder path changed in Windows Explorer
     status_message = Signal(str)
 
@@ -538,6 +540,9 @@ class ExplorerPane(QWidget):
         view_mode: str = "list",
         detach_folder_tree: bool = False,
         show_hidden_items: bool = False,
+        sort_field: str = "name",
+        sort_desc: bool = False,
+        folders_first: bool = True,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -550,11 +555,17 @@ class ExplorerPane(QWidget):
 
         self._history: list[str] = []
         self._history_idx: int = -1
+        self._history_scroll: dict[int, int] = {}
+        self._last_folder_scroll: int = 0
         self._current_folder: str = ""
         self._entries: list[dict] = []  # current folder entries
         self._row_by_path: dict[str, int] = {}
         self._grid_by_path: dict[str, QListWidgetItem] = {}
         self._view_mode = view_mode if view_mode in ("list", "grid") else "list"
+        self._sort_field: str = sort_field if sort_field in ("name", "mtime", "ext", "size", "status") else "name"
+        self._sort_desc: bool = bool(sort_desc)
+        self._folders_first: bool = bool(folders_first)
+        self._syncing_sort_combo: bool = False
         self._thumb_scale: float = 1.0
         self._colors = dict(theme_colors("dark"))
         self._active_ws_name: str = "Workspace 1"
@@ -638,7 +649,7 @@ class ExplorerPane(QWidget):
         self.crumb_widget = QWidget()
         self.crumb_widget.setObjectName("crumbBar")
         self.crumb_widget.setCursor(Qt.CursorShape.IBeamCursor)
-        self.crumb_widget.setToolTip("Click empty space to type or paste a path (Ctrl+L)")
+        self.crumb_widget.setToolTip("Click empty space to type or paste a path (Ctrl+L / Alt+D)")
         self.crumb_widget.installEventFilter(self)
         crumb_outer = QHBoxLayout(self.crumb_widget)
         crumb_outer.setContentsMargins(6, 1, 6, 1)
@@ -657,7 +668,7 @@ class ExplorerPane(QWidget):
                 self.addr_pc_icon.setPixmap(lucide_icon("folder", size=13).pixmap(QSize(13, 13)))
         except Exception:
             self.addr_pc_icon.setPixmap(lucide_icon("folder", size=13).pixmap(QSize(13, 13)))
-        self.addr_pc_icon.setToolTip("Click empty space to edit path (Ctrl+L)")
+        self.addr_pc_icon.setToolTip("Click empty space to edit path (Ctrl+L / Alt+D)")
         crumb_outer.addWidget(self.addr_pc_icon)
 
         self.crumb_buttons_layout = QHBoxLayout()
@@ -698,8 +709,8 @@ class ExplorerPane(QWidget):
         self.sort_combo.addItem("Size ↓", ("size", True))
         self.sort_combo.addItem("Type ↑", ("ext", False))
         self.sort_combo.addItem("Status ↑", ("status", False))
-        self.sort_combo.currentIndexChanged.connect(self._apply_filter_and_sort)
-        self.sort_combo.currentIndexChanged.connect(self._update_sort_btn_tooltip)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_combo_changed)
+        self._sync_sort_combo_from_state()
 
         self.sort_btn = QPushButton()
         self.sort_btn.setObjectName("iconBtn")
@@ -712,14 +723,14 @@ class ExplorerPane(QWidget):
         self.list_view_btn = QPushButton()
         self.list_view_btn.setObjectName("iconBtn")
         self.list_view_btn.setIcon(lucide_icon("list", size=14))
-        self.list_view_btn.setToolTip("List view")
+        self.list_view_btn.setToolTip("List / Details view")
         self.list_view_btn.setFixedSize(26, 26)
         self.list_view_btn.setCheckable(True)
         self.list_view_btn.clicked.connect(lambda: self.set_view_mode("list"))
         self.grid_view_btn = QPushButton()
         self.grid_view_btn.setObjectName("iconBtn")
         self.grid_view_btn.setIcon(lucide_icon("layout-grid", size=14))
-        self.grid_view_btn.setToolTip("Thumbnails view")
+        self.grid_view_btn.setToolTip("Thumbnails grid view")
         self.grid_view_btn.setFixedSize(26, 26)
         self.grid_view_btn.setCheckable(True)
         self.grid_view_btn.clicked.connect(lambda: self.set_view_mode("grid"))
@@ -755,11 +766,23 @@ class ExplorerPane(QWidget):
         self.table.setDragEnabled(True)
         self.table.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.table.setHorizontalHeaderLabels(["Name", "Type", "Size", "Modified", ""])
-        status_hdr = self.table.horizontalHeaderItem(4)
-        if status_hdr is not None:
-            status_hdr.setIcon(lucide_icon("circle-check", size=13, color="#8B8B8B"))
-            status_hdr.setToolTip("Status: ○ Unlabeled · ◐ In Progress · ✓ Done")
-            status_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        for col_i, tip in (
+            (0, "File or folder name"),
+            (1, "File extension or Folder"),
+            (2, "File size"),
+            (3, "Date last modified"),
+            (4, "Status: ○ Unlabeled · ◐ In Progress · ✓ Done"),
+        ):
+            hdr_it = self.table.horizontalHeaderItem(col_i)
+            if hdr_it is not None:
+                hdr_it.setToolTip(tip)
+                if col_i == 2:
+                    hdr_it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                elif col_i == 4:
+                    hdr_it.setIcon(lucide_icon("circle-check", size=13, color="#8B8B8B"))
+                    hdr_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    hdr_it.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -781,6 +804,7 @@ class ExplorerPane(QWidget):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_list_context_menu)
         self.table.viewport().installEventFilter(self)
+        self.table.installEventFilter(self)
         self.view_stack.addWidget(self.table)
 
         # Thumbnail grid view — uniform cards, framed previews, guaranteed 2-line labels & bottom clearance
@@ -810,6 +834,7 @@ class ExplorerPane(QWidget):
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_grid_context_menu)
         self.grid.viewport().installEventFilter(self)
+        self.grid.installEventFilter(self)
         self._visible_thumb_timer = QTimer(self)
         self._visible_thumb_timer.setSingleShot(True)
         self._visible_thumb_timer.setInterval(45)
@@ -916,9 +941,75 @@ class ExplorerPane(QWidget):
                 if st_item is not None:
                     st_item.setToolTip(tip)
 
+    def active_view(self) -> QWidget:
+        return self.grid if self._view_mode == "grid" else self.table
+
+    def current_scroll_value(self) -> int:
+        return int(self.active_view().verticalScrollBar().value())
+
+    def set_scroll_value(self, value: int) -> None:
+        view = self.active_view()
+        if value > 0 and view is self.grid:
+            view.doItemsLayout()
+        sb = view.verticalScrollBar()
+        clamped = max(sb.minimum(), min(sb.maximum(), int(value)))
+        sb.setValue(clamped)
+
+    def sort_state(self) -> tuple[str, bool, bool]:
+        return (self._sort_field, self._sort_desc, self._folders_first)
+
+    def _sync_sort_combo_from_state(self) -> None:
+        self._syncing_sort_combo = True
+        try:
+            matched = -1
+            for i in range(self.sort_combo.count()):
+                d = self.sort_combo.itemData(i)
+                if d == (self._sort_field, self._sort_desc):
+                    matched = i
+                    break
+            if matched >= 0:
+                self.sort_combo.setCurrentIndex(matched)
+        finally:
+            self._syncing_sort_combo = False
+
+    def _on_sort_combo_changed(self, _idx: int) -> None:
+        if self._syncing_sort_combo:
+            return
+        data = self.sort_combo.currentData()
+        if isinstance(data, tuple) and len(data) == 2:
+            self._sort_field = str(data[0])
+            self._sort_desc = bool(data[1])
+        self._apply_filter_and_sort()
+        self._update_sort_btn_tooltip()
+        self.sort_changed.emit(self._sort_field, self._sort_desc, self._folders_first)
+
+    def set_sort(
+        self,
+        field: str | None = None,
+        *,
+        descending: bool | None = None,
+        folders_first: bool | None = None,
+    ) -> None:
+        changed = False
+        if field is not None and field in ("name", "mtime", "ext", "size", "status"):
+            if field != self._sort_field:
+                self._sort_field = field
+                changed = True
+        if descending is not None and bool(descending) != self._sort_desc:
+            self._sort_desc = bool(descending)
+            changed = True
+        if folders_first is not None and bool(folders_first) != self._folders_first:
+            self._folders_first = bool(folders_first)
+            changed = True
+        self._sync_sort_combo_from_state()
+        self._update_sort_btn_tooltip()
+        if changed:
+            self._apply_filter_and_sort()
+            self.sort_changed.emit(self._sort_field, self._sort_desc, self._folders_first)
+
     def set_thumb_scale(self, scale: float) -> float:
         """Resize thumbnails/rows in-place without rescanning the folder."""
-        s = max(0.6, min(2.0, round(float(scale), 2)))
+        s = max(0.65, min(1.9, round(float(scale), 2)))
         self._thumb_scale = s
         m = self.grid_delegate.card_metrics()
         grid_icon = max(64, int(round(120 * s)))
@@ -933,19 +1024,82 @@ class ExplorerPane(QWidget):
         self.table.viewport().update()
         return s
 
+    def _selected_all_keys(self) -> list[str]:
+        keys: list[str] = []
+        seen: set[str] = set()
+        if self._view_mode == "list":
+            rows = sorted({it.row() for it in self.table.selectedItems()})
+            for r in rows:
+                first = self.table.item(r, 0)
+                if first is not None:
+                    raw = str(first.data(Qt.ItemDataRole.UserRole) or "")
+                    if raw:
+                        k = _norm_key(raw)
+                        if k not in seen:
+                            seen.add(k)
+                            keys.append(k)
+        else:
+            for it in self.grid.selectedItems():
+                raw = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                if raw:
+                    k = _norm_key(raw)
+                    if k not in seen:
+                        seen.add(k)
+                        keys.append(k)
+        return keys
+
+    def _restore_selected_keys(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        key_set = set(keys)
+        if self._view_mode == "list":
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            for r in range(self.table.rowCount()):
+                it = self.table.item(r, 0)
+                if it is not None and _norm_key(str(it.data(Qt.ItemDataRole.UserRole) or "")) in key_set:
+                    for col in range(self.table.columnCount()):
+                        cell = self.table.item(r, col)
+                        if cell is not None:
+                            cell.setSelected(True)
+            self.table.blockSignals(False)
+        else:
+            self.grid.blockSignals(True)
+            self.grid.clearSelection()
+            for i in range(self.grid.count()):
+                it = self.grid.item(i)
+                if it is not None and _norm_key(str(it.data(Qt.ItemDataRole.UserRole) or "")) in key_set:
+                    it.setSelected(True)
+            self.grid.blockSignals(False)
+
     def set_view_mode(self, mode: str) -> None:
         new_mode = "grid" if mode == "grid" else "list"
         if new_mode == self._view_mode and (self.table.rowCount() > 0 or self.grid.count() > 0):
             self.list_view_btn.setChecked(self._view_mode == "list")
             self.grid_view_btn.setChecked(self._view_mode == "grid")
             return
+        sel_keys = self._selected_all_keys() if self._entries else []
+        old_sb = self.active_view().verticalScrollBar()
+        scroll_ratio = (old_sb.value() / old_sb.maximum()) if old_sb.maximum() > 0 else 0.0
         self._view_mode = new_mode
         self.list_view_btn.setChecked(self._view_mode == "list")
         self.grid_view_btn.setChecked(self._view_mode == "grid")
         self.view_stack.setCurrentIndex(1 if self._view_mode == "grid" else 0)
         self._populate_views()
+        if sel_keys:
+            self._restore_selected_keys(sel_keys)
+        new_sb = self.active_view().verticalScrollBar()
+        if scroll_ratio > 0.0 and new_sb.maximum() > 0:
+            new_sb.setValue(int(round(scroll_ratio * new_sb.maximum())))
+        self.view_mode_changed.emit(self._view_mode)
 
-    def navigate_to(self, folder: str | Path, *, push_history: bool = True) -> None:
+    def navigate_to(
+        self,
+        folder: str | Path,
+        *,
+        push_history: bool = True,
+        restore_scroll: int | None = None,
+    ) -> None:
         raw_target = Path(_strip_extended_prefix(str(folder)))
         if not raw_target.is_dir():
             # Fall back to nearest existing parent or home cleanly
@@ -959,11 +1113,23 @@ class ExplorerPane(QWidget):
             self._sync_tree_to(resolved)
             return
 
+        # Save outgoing scroll position before leaving the previous folder
+        if self._current_folder:
+            outgoing_scroll = self.current_scroll_value()
+            self._last_folder_scroll = outgoing_scroll
+            if push_history and self._history_idx >= 0:
+                self._history_scroll[self._history_idx] = outgoing_scroll
+        else:
+            self._last_folder_scroll = 0
+
         self._current_folder = resolved
         if push_history:
             self._history = self._history[: self._history_idx + 1]
             self._history.append(resolved)
             self._history_idx = len(self._history) - 1
+            for k in list(self._history_scroll.keys()):
+                if k >= self._history_idx:
+                    self._history_scroll.pop(k, None)
 
         # Cancel any running background search and clear stale filter from previous folder
         self._cancel_search()
@@ -979,7 +1145,12 @@ class ExplorerPane(QWidget):
         self._rebuild_breadcrumbs(resolved)
         self.addr_stack.setCurrentIndex(0)
         # Refresh file list FIRST so it never lags behind the address bar even on slow SMB drives
-        self.refresh()
+        self.refresh(preserve_scroll=False)
+        if restore_scroll is not None:
+            self.set_scroll_value(restore_scroll)
+        else:
+            self.grid.verticalScrollBar().setValue(0)
+            self.table.verticalScrollBar().setValue(0)
         self._watch_current_folder(resolved)
         self._sync_tree_to(resolved)
         self.selection_changed.emit([])
@@ -1056,13 +1227,17 @@ class ExplorerPane(QWidget):
 
     def go_back(self) -> None:
         if self._history_idx > 0:
+            self._history_scroll[self._history_idx] = self.current_scroll_value()
             self._history_idx -= 1
-            self.navigate_to(self._history[self._history_idx], push_history=False)
+            saved = self._history_scroll.get(self._history_idx, 0)
+            self.navigate_to(self._history[self._history_idx], push_history=False, restore_scroll=saved)
 
     def go_forward(self) -> None:
         if self._history_idx + 1 < len(self._history):
+            self._history_scroll[self._history_idx] = self.current_scroll_value()
             self._history_idx += 1
-            self.navigate_to(self._history[self._history_idx], push_history=False)
+            saved = self._history_scroll.get(self._history_idx, 0)
+            self.navigate_to(self._history[self._history_idx], push_history=False, restore_scroll=saved)
 
     def go_up(self) -> None:
         if not self._current_folder:
@@ -1149,6 +1324,10 @@ class ExplorerPane(QWidget):
         crumbs = self._crumb_parts
         if not crumbs:
             return
+        if self._current_folder:
+            self.crumb_widget.setToolTip(
+                f"{self._current_folder}\nClick empty space to type or paste a path (Ctrl+L / Alt+D)"
+            )
         avail = max(48, self.crumb_widget.width() - 34) if self.crumb_widget.width() > 40 else 900
         fm = self.fontMetrics()
         widths = [fm.horizontalAdvance(lbl) + 14 for lbl, _t in crumbs]
@@ -1184,12 +1363,14 @@ class ExplorerPane(QWidget):
             if idx > start_idx:
                 _add_sep()
             btn_text, target = crumbs[idx]
+            is_last = idx == len(crumbs) - 1
             rem_w = max(40, avail - (28 if start_idx > 0 else 0))
             disp_text = fm.elidedText(btn_text, Qt.TextElideMode.ElideRight, rem_w) if len(crumbs) - start_idx == 1 else btn_text
             btn = QPushButton(disp_text)
             btn.setObjectName("crumbBtn")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet("padding: 1px 4px; font-size: 8.5pt; background: transparent;")
+            weight_css = "font-weight: 600;" if is_last else ""
+            btn.setStyleSheet(f"padding: 1px 4px; font-size: 8.5pt; background: transparent; {weight_css}")
             btn.setToolTip(target)
             btn.clicked.connect(lambda checked=False, t=target: self.navigate_to(t))
             self.crumb_buttons_layout.addWidget(btn)
@@ -1208,12 +1389,27 @@ class ExplorerPane(QWidget):
         self.path_edit.setFocus()
         self.path_edit.selectAll()
 
+    def cancel_path_edit(self) -> None:
+        self.addr_stack.setCurrentIndex(0)
+        self.active_view().setFocus(Qt.FocusReason.ShortcutFocusReason)
+
     def _commit_path_edit(self) -> None:
-        raw = self.path_edit.text().strip().strip('"')
-        if raw and Path(raw).is_dir():
+        raw = self.path_edit.text().strip()
+        while len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+            raw = raw[1:-1].strip()
+        if not raw:
+            self.cancel_path_edit()
+            return
+        try:
+            valid = Path(raw).is_dir()
+        except OSError:
+            valid = False
+        if valid:
             self.navigate_to(raw)
+            self.active_view().setFocus(Qt.FocusReason.ShortcutFocusReason)
         else:
-            self.addr_stack.setCurrentIndex(0)
+            self.status_message.emit(f"Folder not found or unreachable: {raw}")
+            self.cancel_path_edit()
 
     def _search_generation(self) -> int:
         return self._search_gen
@@ -1324,9 +1520,10 @@ class ExplorerPane(QWidget):
                 git.setForeground(QBrush(QColor(_STATUS_COLOR.get(new_st, "#CCCCCC"))))
         self.grid.viewport().update()
 
-    def refresh(self) -> None:
+    def refresh(self, *, preserve_scroll: bool = True) -> None:
         if not self._current_folder:
             return
+        saved_scroll = self.current_scroll_value() if preserve_scroll else 0
         self.refresh_requested.emit()
         self.thumbnails.clear_pending()
         folder = Path(self._current_folder)
@@ -1385,6 +1582,8 @@ class ExplorerPane(QWidget):
 
         self._entries = raw_entries
         self._apply_filter_and_sort()
+        if preserve_scroll:
+            self.set_scroll_value(saved_scroll)
 
     def _filtered_sorted_entries(self) -> list[dict]:
         query = self.search_edit.text().strip().lower()
@@ -1392,7 +1591,7 @@ class ExplorerPane(QWidget):
             items = list(self._search_results)
         else:
             items = [e for e in self._entries if not query or query in e["name"].lower()]
-        sort_key, reverse = self.sort_combo.currentData() or ("name", False)
+        sort_key, reverse = self._sort_field, self._sort_desc
 
         def key_fn(e: dict):
             if sort_key == "size":
@@ -1405,9 +1604,15 @@ class ExplorerPane(QWidget):
                 return (e["status"], e["name"].lower())
             return e["name"].lower()
 
-        dirs = sorted([e for e in items if e["is_dir"]], key=lambda e: e["name"].lower())
-        files = sorted([e for e in items if not e["is_dir"]], key=key_fn, reverse=reverse)
-        return dirs + files
+        if self._folders_first:
+            dirs = sorted(
+                [e for e in items if e["is_dir"]],
+                key=(lambda e: (e["mtime"], e["name"].lower())) if sort_key == "mtime" else (lambda e: e["name"].lower()),
+                reverse=reverse if sort_key in ("name", "mtime") else False,
+            )
+            files = sorted([e for e in items if not e["is_dir"]], key=key_fn, reverse=reverse)
+            return dirs + files
+        return sorted(items, key=key_fn, reverse=reverse)
 
     def _apply_filter_and_sort(self) -> None:
         self._populate_views()
@@ -1465,7 +1670,9 @@ class ExplorerPane(QWidget):
                 self.table.setItem(row_idx, 1, QTableWidgetItem(type_text))
 
                 size_text = "" if e["is_dir"] else format_size(e["size"])
-                self.table.setItem(row_idx, 2, _NumericItem(size_text, e["size"]))
+                sz_it = _NumericItem(size_text, e["size"])
+                sz_it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(row_idx, 2, sz_it)
 
                 dt = _safe_format_mtime(e["mtime"]) if e["mtime"] else ""
                 self.table.setItem(row_idx, 3, _NumericItem(dt, e["mtime"]))
@@ -1701,11 +1908,23 @@ class ExplorerPane(QWidget):
         menu.exec(global_pos)
 
     def _update_sort_btn_tooltip(self) -> None:
-        data = self.sort_combo.currentData() or ("name", False)
-        sort_key, reverse = data
-        desc = _SORT_DISPLAY_LABELS.get((sort_key, bool(reverse)), f"Sort: {self.sort_combo.currentText()}")
+        sort_key, reverse = self._sort_field, self._sort_desc
+        base_labels = {
+            "name": "Name",
+            "mtime": "Date Modified",
+            "ext": "Type",
+            "size": "Size",
+            "status": "Workspace Status",
+        }
+        dir_label = "Descending" if reverse else "Ascending"
+        desc = _SORT_DISPLAY_LABELS.get(
+            (sort_key, bool(reverse)),
+            f"Sort: {base_labels.get(sort_key, sort_key.title())} ({dir_label})",
+        )
+        if not self._folders_first:
+            desc += " · Folders mixed"
         self.sort_btn.setToolTip(desc)
-        is_default = (sort_key, bool(reverse)) == ("name", False)
+        is_default = (sort_key, bool(reverse), self._folders_first) == ("name", False, True)
         base_color = self._colors["primary"] if not is_default else self._colors["text"]
         base_pm = lucide_pixmap("arrow-up-down", color=base_color, size=13, dpr=2.0)
         if not base_pm.isNull():
@@ -1729,16 +1948,40 @@ class ExplorerPane(QWidget):
             self.sort_btn.setIcon(lucide_icon("arrow-up-down", color=base_color, size=14))
         self.sort_btn.setProperty("sortDirection", "desc" if reverse else "asc")
         self.sort_btn.setProperty("sortField", str(sort_key))
+        self.sort_btn.setProperty("foldersFirst", bool(self._folders_first))
+
+    def populate_sort_menu(self, menu: QMenu) -> None:
+        menu.clear()
+        fields = (
+            ("name", "Name"),
+            ("mtime", "Date Modified"),
+            ("ext", "Type"),
+            ("size", "Size"),
+            ("status", "Workspace Status"),
+        )
+        for key, label in fields:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self._sort_field == key)
+            act.triggered.connect(lambda _c=False, k=key: self.set_sort(field=k))
+        menu.addSeparator()
+        act_asc = menu.addAction("Ascending")
+        act_asc.setCheckable(True)
+        act_asc.setChecked(not self._sort_desc)
+        act_asc.triggered.connect(lambda _c=False: self.set_sort(descending=False))
+        act_desc = menu.addAction("Descending")
+        act_desc.setCheckable(True)
+        act_desc.setChecked(self._sort_desc)
+        act_desc.triggered.connect(lambda _c=False: self.set_sort(descending=True))
+        menu.addSeparator()
+        act_ff = menu.addAction("Folders First")
+        act_ff.setCheckable(True)
+        act_ff.setChecked(self._folders_first)
+        act_ff.triggered.connect(lambda checked: self.set_sort(folders_first=bool(checked)))
 
     def _show_sort_menu(self) -> None:
         menu = QMenu(self)
-        cur_idx = self.sort_combo.currentIndex()
-        for idx in range(self.sort_combo.count()):
-            label = self.sort_combo.itemText(idx)
-            act = menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(idx == cur_idx)
-            act.triggered.connect(lambda _c=False, i=idx: self.sort_combo.setCurrentIndex(i))
+        self.populate_sort_menu(menu)
         menu.exec(self.sort_btn.mapToGlobal(self.sort_btn.rect().bottomLeft()))
 
     def clear_selection(self) -> None:
@@ -1771,10 +2014,42 @@ class ExplorerPane(QWidget):
                 event.accept()
                 return True
             if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
-                self.addr_stack.setCurrentIndex(0)
+                self.cancel_path_edit()
                 return True
             if etype == QEvent.Type.FocusOut:
                 self.addr_stack.setCurrentIndex(0)
+        elif obj in (getattr(self, "table", None), getattr(self, "grid", None)):
+            if etype == QEvent.Type.ShortcutOverride:
+                key = event.key()
+                mods = event.modifiers()
+                if key in (Qt.Key.Key_Backspace, Qt.Key.Key_F5) and not (
+                    mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+                ):
+                    event.accept()
+                    return True
+                if key == Qt.Key.Key_R and (mods & Qt.KeyboardModifier.ControlModifier) and not (
+                    mods & Qt.KeyboardModifier.AltModifier
+                ):
+                    event.accept()
+                    return True
+            if etype == QEvent.Type.KeyPress:
+                key = event.key()
+                mods = event.modifiers()
+                if key == Qt.Key.Key_Backspace and not (
+                    mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+                ):
+                    self.go_up()
+                    return True
+                if key == Qt.Key.Key_F5 and not (
+                    mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+                ):
+                    self.refresh()
+                    return True
+                if key == Qt.Key.Key_R and (mods & Qt.KeyboardModifier.ControlModifier) and not (
+                    mods & Qt.KeyboardModifier.AltModifier
+                ):
+                    self.refresh()
+                    return True
         elif obj is getattr(self, "search_edit", None):
             if etype == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
                 if self.search_edit.text() or self._search_active:

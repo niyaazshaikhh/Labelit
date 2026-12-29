@@ -39,6 +39,9 @@ class AppConfig:
     auto_backup_on_close: bool = True
     last_folder: str = ""
     view_mode: str = "list"  # "list" or "grid"
+    explorer_sort_field: str = "name"  # "name" | "mtime" | "ext" | "size" | "status"
+    explorer_sort_desc: bool = False
+    explorer_folders_first: bool = True
     thumbnail_size: int = 128
     theme: str = "dark_modern"  # "dark_modern" (default), "system", "light", "dark"
     trackpad_swipe_nav: bool = True
