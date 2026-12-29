@@ -126,6 +126,26 @@ _LIGHT = {
     "browser_disabled_fg": "#94A3B8",
     "browser_in_ws_dot": "#B45309",
     "browser_done_dot": "#15803D",
+    "ws_rail_bg": "#F3F3F3",
+    "ws_rail_item_hover": "#E8EEF5",
+    "ws_rail_item_active": "#CCE5FF",
+    "ws_rail_item_active_border": "#0078D4",
+    "ws_toggle_bg": "transparent",
+    "ws_toggle_hover": "#E8EEF5",
+    "ws_toggle_active_bg": "#E2E8F0",
+    "ws_toggle_border": "#CBD5E1",
+    "ws_card_bg": "#FFFFFF",
+    "ws_card_hover": "#F1F5F9",
+    "ws_card_sel": "#CCE5FF",
+    "ws_card_sel_border": "#0078D4",
+    "ws_card_focus_ring": "#0078D4",
+    "ws_thumb_bg": "#EEF2F6",
+    "ws_thumb_border": "#CBD5E1",
+    "ws_remove_bg": "rgba(255, 255, 255, 0.85)",
+    "ws_remove_hover_bg": "rgba(220, 38, 38, 0.88)",
+    "ws_remove_fg": "#334155",
+    "ws_empty_hint_fg": "#64748B",
+    "ws_drop_border": "#B6D4F2",
 }
 
 # Exact VS Code "Dark Modern" palette
@@ -202,6 +222,26 @@ _DARK = {
     "browser_disabled_fg": "#555555",
     "browser_in_ws_dot": "#CCA700",
     "browser_done_dot": "#73C991",
+    "ws_rail_bg": "#181818",
+    "ws_rail_item_hover": "#2A2D2E",
+    "ws_rail_item_active": "#04395E",
+    "ws_rail_item_active_border": "#0078D4",
+    "ws_toggle_bg": "transparent",
+    "ws_toggle_hover": "#2A2D2E",
+    "ws_toggle_active_bg": "#2D2D30",
+    "ws_toggle_border": "#3E3E42",
+    "ws_card_bg": "#1F1F1F",
+    "ws_card_hover": "#26282A",
+    "ws_card_sel": "#04395E",
+    "ws_card_sel_border": "#0078D4",
+    "ws_card_focus_ring": "#0078D4",
+    "ws_thumb_bg": "#141414",
+    "ws_thumb_border": "#2D2D2D",
+    "ws_remove_bg": "rgba(24, 24, 24, 0.72)",
+    "ws_remove_hover_bg": "rgba(200, 62, 55, 0.88)",
+    "ws_remove_fg": "#CCCCCC",
+    "ws_empty_hint_fg": "#8B8B8B",
+    "ws_drop_border": "#3A3D41",
 }
 
 
@@ -303,7 +343,7 @@ QPushButton#iconBtn:disabled, QToolButton#iconBtn:disabled {{
     color: {c["muted"]};
 }}
 QPushButton#cardRemoveBtn {{
-    background-color: rgba(24, 24, 24, 0.78);
+    background-color: {c["ws_remove_bg"]};
     border: 1px solid transparent;
     border-radius: 4px;
     padding: 0px;
@@ -311,8 +351,27 @@ QPushButton#cardRemoveBtn {{
     min-height: 18px;
 }}
 QPushButton#cardRemoveBtn:hover {{
-    background-color: rgba(200, 62, 55, 0.85);
+    background-color: {c["ws_remove_hover_bg"]};
     border-color: transparent;
+}}
+QToolButton#wsToggleBtn {{
+    background-color: {c["ws_toggle_bg"]};
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 2px;
+    min-width: 24px;
+    min-height: 24px;
+}}
+QToolButton#wsToggleBtn:hover {{
+    background-color: {c["ws_toggle_hover"]};
+    border-color: {c["ws_toggle_border"]};
+}}
+QToolButton#wsToggleBtn:checked {{
+    background-color: {c["ws_toggle_active_bg"]};
+    border: 1px solid {c["ws_toggle_border"]};
+}}
+QToolButton#wsToggleBtn:checked:hover {{
+    background-color: {c["ws_toggle_hover"]};
 }}
 QToolButton:hover, QPushButton:hover {{
     background-color: {c["hover_bg"]};
@@ -543,22 +602,26 @@ QWidget#crumbBar:hover {{
     border-color: {c["border"]};
 }}
 QFrame#wsCard {{
-    background-color: {c["bg"]};
+    background-color: {c["ws_card_bg"]};
     border: 1px solid {c["border"]};
     border-radius: 6px;
 }}
+QFrame#wsCard:hover {{
+    background-color: {c["ws_card_hover"]};
+    border-color: {c["ws_toggle_border"]};
+}}
 QFrame#wsCardSelected {{
-    background-color: {c["sel_bg"]};
-    border: 1px solid {c["primary"]};
+    background-color: {c["ws_card_sel"]};
+    border: 1px solid {c["ws_card_sel_border"]};
     border-radius: 6px;
 }}
 QFrame#dropSlot {{
-    background-color: {c["bg"]};
-    border: 1px dashed {c["chip_border"]};
+    background-color: {c["ws_card_bg"]};
+    border: 1px dashed {c["ws_drop_border"]};
     border-radius: 6px;
 }}
 QWidget#wsSidebar {{
-    background-color: {c["side"]};
+    background-color: {c["ws_rail_bg"]};
     border-right: 1px solid {c["border"]};
 }}
 QFrame#wsUndoBanner {{
@@ -578,7 +641,7 @@ QLabel#wsTempBadge {{
 QListWidget#wsList {{
     background-color: transparent;
     border: none;
-    padding: 0px;
+    padding: 0px 0px 6px 0px;
     outline: 0;
 }}
 QListWidget#wsList::item {{
@@ -606,12 +669,12 @@ QListWidget#marksList::item:hover:!selected {{
     background-color: {c["hover_bg"]};
 }}
 QListWidget#wsList::item:selected, QListWidget#wsList::item:selected:!active {{
-    background-color: {c["sel_bg"]};
+    background-color: {c["ws_rail_item_active"]};
     color: {c["sel_text"]};
-    border: 1px solid {c["primary"]};
+    border: 1px solid {c["ws_rail_item_active_border"]};
 }}
 QListWidget#wsList::item:hover:!selected {{
-    background-color: {c["hover_bg"]};
+    background-color: {c["ws_rail_item_hover"]};
 }}
 QFrame#wsInitTile {{
     background-color: {c["input_bg"]};

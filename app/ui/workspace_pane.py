@@ -18,11 +18,14 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from typing import Literal
+
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -43,6 +46,7 @@ from app.db.store import DataStore
 from app.services.thumbnails import ThumbnailService
 from app.ui.animations import anim_duration, animate_opacity, animate_splitter_sizes, cancel_animation
 from app.ui.icons import lucide_icon, lucide_pixmap
+from app.ui.theme import theme_colors
 from app.ui.visuals import (
     ICON_HAS_NOTE,
     ICON_PATH_ONLY,
@@ -244,7 +248,9 @@ class _WorkspaceCard(QFrame):
         item_id: str,
         title: str,
         subtitle: str = "",
+        source_tooltip: str = "",
         pixmap: QPixmap | None,
+        has_real_preview: bool = False,
         fallback_text: str = "",
         selected: bool = False,
         note_preview: str = "",
@@ -252,74 +258,91 @@ class _WorkspaceCard(QFrame):
         mark_count: int = 0,
         step_label: str = "",
         scale: float = 1.0,
+        colors: dict[str, str] | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.workspace_id = workspace_id
         self.item_type = item_type
         self.item_id = item_id
+        self._colors = dict(colors or theme_colors("dark"))
+        self._has_real_preview = bool(has_real_preview)
         self._drag_start_pos: QPoint | None = None
         self._drag_paths_provider = None
         s = max(0.6, min(1.8, float(scale)))
         card_w = max(100, int(round(148 * s)))
-        card_h = max(80, int(round(108 * s)))
+        card_h = max(96, int(round(124 * s)))
         tile_w = card_w - 12
-        tile_h = max(40, int(round(62 * s)))
-        self._pix_box = QSize(max(32, tile_w - 8), max(28, tile_h - 6))
+        tile_h = max(44, int(round(66 * s)))
+        self._pix_box = QSize(max(32, tile_w - 10), max(28, tile_h - 8))
         self.setObjectName("wsCardSelected" if selected else "wsCard")
         self.setFixedSize(card_w, card_h)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(5, 5, 5, 4)
+        lay.setContentsMargins(5, 5, 5, 5)
         lay.setSpacing(3)
 
         self.thumb = QLabel()
         self.thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb.setFixedSize(tile_w, tile_h)
-        self.thumb.setStyleSheet("background-color: #181818; border-radius: 4px;")
-        self.set_preview_pixmap(pixmap, fallback_text)
+        self.thumb.setStyleSheet(
+            f"background-color: {self._colors['ws_thumb_bg']}; "
+            f"border: 1px solid {self._colors['ws_thumb_border']}; border-radius: 5px;"
+        )
+        self.set_preview_pixmap(pixmap, fallback_text, has_real_preview=has_real_preview)
         lay.addWidget(self.thumb)
 
         # Top-left status shape dot overlaid on preview tile (files & screenshots; never colour alone)
-        st_dot = QLabel(self.thumb)
-        st_dot.setPixmap(status_shape_pixmap(status, size=12))
-        st_dot.setFixedSize(18, 18)
-        st_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        st_dot.move(3, 3)
-        st_dot.setStyleSheet("background: rgba(24,24,24,0.78); border-radius: 9px;")
-        st_dot.setToolTip(f"Status: {status_tooltip(status)}")
+        self.st_dot = QLabel(self.thumb)
+        self.st_dot.setPixmap(status_shape_pixmap(status, size=12))
+        self.st_dot.setFixedSize(18, 18)
+        self.st_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.st_dot.move(3, 3)
+        self.st_dot.setStyleSheet("background: rgba(24,24,24,0.78); border-radius: 9px; border: none;")
+        self.st_dot.setToolTip(f"Status: {status_tooltip(status)}")
 
-        # Top-right compact X remove icon overlaid on preview tile
-        rem_btn = QPushButton(self.thumb)
-        rem_btn.setObjectName("cardRemoveBtn")
-        rem_btn.setIcon(lucide_icon("x", size=11, color="#CCCCCC"))
-        rem_btn.setFixedSize(18, 18)
-        rem_btn.move(max(22, tile_w - 21), 3)
-        rem_btn.setToolTip("Remove from workspace (undoable; original file untouched)")
-        rem_btn.clicked.connect(lambda: self.remove_clicked.emit(self.workspace_id))
+        # Top-right softened X remove icon overlaid on preview tile (0.30 rest -> 0.85 card hover -> 1.0 btn hover)
+        self.rem_btn = QPushButton(self.thumb)
+        self.rem_btn.setObjectName("cardRemoveBtn")
+        self.rem_btn.setIcon(lucide_icon("x", size=11, color=self._colors["ws_remove_fg"]))
+        self.rem_btn.setFixedSize(18, 18)
+        self.rem_btn.move(max(22, tile_w - 21), 3)
+        self.rem_btn.setToolTip("Remove reference from workspace (original file stays on disk)")
+        self._rem_opacity = QGraphicsOpacityEffect(self.rem_btn)
+        self._rem_opacity.setOpacity(0.30)
+        self.rem_btn.setGraphicsEffect(self._rem_opacity)
+        self.rem_btn.installEventFilter(self)
+        self.rem_btn.clicked.connect(lambda: self.remove_clicked.emit(self.workspace_id))
 
-        name_lbl = QLabel(title)
-        name_lbl.setStyleSheet("font-weight: 600; font-size: 8.5pt;")
-        name_lbl.setMaximumHeight(15)
-        name_lbl.setToolTip(f"{title}  ·  {subtitle}" if subtitle else title)
-        lay.addWidget(name_lbl)
+        # Uniform 2-line elided filename box across every card
+        self.name_lbl = QLabel(title)
+        self.name_lbl.setWordWrap(True)
+        self.name_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.name_lbl.setStyleSheet(f"font-weight: 600; font-size: 8.2pt; color: {self._colors['text']}; border: none; background: transparent;")
+        self.name_lbl.setFixedHeight(28)
+        self.name_lbl.setToolTip(f"{title}\n{subtitle}" if subtitle else title)
+        lay.addWidget(self.name_lbl)
 
         bottom = QHBoxLayout()
         bottom.setContentsMargins(0, 0, 0, 0)
         bottom.setSpacing(4)
 
-        # Compact visual badges only — zero dead space
-        kind_icon = QLabel()
+        # Compact visual badges with explicit source tooltips (W5)
+        self.kind_icon = QLabel()
         if item_type == "file":
-            kind_icon.setPixmap(lucide_pixmap(ICON_PATH_ONLY, color="#8B8B8B", size=12))
-            kind_icon.setToolTip("Path only — original file is not copied")
+            self.kind_icon.setPixmap(lucide_pixmap(ICON_PATH_ONLY, color="#8B8B8B", size=12))
+            self.kind_icon.setToolTip(source_tooltip or "Path only — original file stays on disk")
+            self.kind_icon.setStyleSheet(
+                "QLabel { background: transparent; border-radius: 3px; }"
+                "QLabel:hover { background: rgba(255, 255, 255, 0.10); }"
+            )
         else:
-            kind_icon.setPixmap(lucide_pixmap(ICON_SCREENSHOT, color="#4FC1FF", size=12))
-            kind_icon.setToolTip("Pasted screenshot (double-click to annotate)")
-        kind_icon.setFixedSize(14, 14)
-        kind_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        bottom.addWidget(kind_icon)
+            self.kind_icon.setPixmap(lucide_pixmap(ICON_SCREENSHOT, color="#4FC1FF", size=12))
+            self.kind_icon.setToolTip(source_tooltip or "Workspace capture — unlinked (not on disk)")
+        self.kind_icon.setFixedSize(16, 15)
+        self.kind_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bottom.addWidget(self.kind_icon)
 
         step_info = step_badge_info(step_label)
         if step_info is not None:
@@ -350,11 +373,24 @@ class _WorkspaceCard(QFrame):
 
         lay.addLayout(bottom)
 
-    def set_preview_pixmap(self, pixmap: QPixmap | None, fallback_text: str = "") -> None:
+    def set_preview_pixmap(
+        self,
+        pixmap: QPixmap | None,
+        fallback_text: str = "",
+        *,
+        has_real_preview: bool | None = None,
+    ) -> None:
+        if has_real_preview is not None:
+            self._has_real_preview = bool(has_real_preview)
         if pixmap is not None and not pixmap.isNull():
+            if self._has_real_preview:
+                target = self._pix_box
+            else:
+                cap = max(28, min(48, min(self._pix_box.width(), self._pix_box.height())))
+                target = QSize(cap, cap)
             self.thumb.setPixmap(
                 pixmap.scaled(
-                    self._pix_box,
+                    target,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
@@ -364,6 +400,24 @@ class _WorkspaceCard(QFrame):
             self.thumb.clear()
             self.thumb.setText(fallback_text or "Missing")
             self.thumb.setObjectName("mutedLabel")
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        if obj is getattr(self, "rem_btn", None):
+            if event.type() == QEvent.Type.Enter:
+                self._rem_opacity.setOpacity(1.0)
+            elif event.type() == QEvent.Type.Leave:
+                self._rem_opacity.setOpacity(0.85 if self.underMouse() else 0.30)
+        return super().eventFilter(obj, event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "_rem_opacity"):
+            self._rem_opacity.setOpacity(0.85)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "_rem_opacity"):
+            self._rem_opacity.setOpacity(0.30)
+        super().leaveEvent(event)
 
     def set_selected(self, selected: bool) -> None:
         target = "wsCardSelected" if selected else "wsCard"
@@ -456,6 +510,7 @@ class WorkspacePane(QWidget):
         self._shot_pix_cache: dict[tuple[str, int, int], QPixmap] = {}
         self._pending_fade_in_ids: set[str] = set()
         self._thumb_scale: float = 1.0
+        self._colors: dict[str, str] = dict(theme_colors("dark"))
         self.get_selected_explorer_paths = get_selected_explorer_paths
         self._selected_row_ids: set[str] = set()
         self._selection_order: list[str] = []
@@ -528,6 +583,10 @@ class WorkspacePane(QWidget):
             if self.undo_banner.isVisible():
                 self._banner_timer.start(3500)
         return super().eventFilter(obj, event)
+
+    def apply_theme(self, effective: Literal["light", "dark"]) -> None:
+        self._colors = dict(theme_colors(effective))
+        self.refresh()
 
     def set_store(self, store: DataStore) -> None:
         self.store = store
@@ -611,9 +670,9 @@ class WorkspacePane(QWidget):
                 self.ws_splitter.setSizes([48, max(280, total - 48)])
         self.toggle_list_btn.setChecked(self._sidebar_expanded)
         self.toggle_list_btn.setToolTip(
-            "Collapse workspace list to initials strip"
+            "Collapse Workspaces rail"
             if self._sidebar_expanded
-            else "Expand workspace list"
+            else "Expand Workspaces rail"
         )
         self.sidebar_state_changed.emit(self._sidebar_expanded, self._saved_sidebar_width)
 
@@ -702,11 +761,11 @@ class WorkspacePane(QWidget):
         self.strip_scroll = QScrollArea()
         self.strip_scroll.setWidgetResizable(True)
         self.strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.strip_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.strip_holder = QWidget()
         self.strip_layout = QVBoxLayout(self.strip_holder)
-        self.strip_layout.setContentsMargins(0, 0, 0, 0)
+        self.strip_layout.setContentsMargins(0, 0, 0, 6)
         self.strip_layout.setSpacing(4)
         self.strip_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         self.strip_scroll.setWidget(self.strip_holder)
@@ -715,26 +774,34 @@ class WorkspacePane(QWidget):
         self.strip_new_btn = QToolButton()
         self.strip_new_btn.setObjectName("iconBtn")
         self.strip_new_btn.setIcon(lucide_icon("plus", size=14))
-        self.strip_new_btn.setFixedSize(36, 28)
+        self.strip_new_btn.setFixedSize(36, 26)
         self.strip_new_btn.setToolTip("New Workspace")
         self.strip_new_btn.clicked.connect(lambda: self.create_workspace_dialog(is_temp=False))
         col_lay.addWidget(self.strip_new_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.strip_more_btn = QToolButton()
+        self.strip_more_btn.setObjectName("iconBtn")
+        self.strip_more_btn.setIcon(lucide_icon("ellipsis", size=14))
+        self.strip_more_btn.setFixedSize(36, 24)
+        self.strip_more_btn.setToolTip("Workspace options (Temporary, Rename, Duplicate, Delete)")
+        self.strip_more_btn.clicked.connect(self._show_more_menu)
+        col_lay.addWidget(self.strip_more_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         self.ws_stack.addWidget(col_page)
 
         # ---- Right side: active workspace wrapping cards (vertical scroll only) ----
         self.ws_content = QWidget()
         outer = QVBoxLayout(self.ws_content)
-        outer.setContentsMargins(7, 5, 7, 5)
+        outer.setContentsMargins(7, 5, 7, 8)
         outer.setSpacing(4)
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
         self.toggle_list_btn = QToolButton()
-        self.toggle_list_btn.setObjectName("iconBtn")
+        self.toggle_list_btn.setObjectName("wsToggleBtn")
         self.toggle_list_btn.setIcon(lucide_icon("panel-left", size=14))
         self.toggle_list_btn.setCheckable(True)
         self.toggle_list_btn.setChecked(self._sidebar_expanded)
-        self.toggle_list_btn.setToolTip("Expand workspace list" if not self._sidebar_expanded else "Collapse workspace list to initials strip")
+        self.toggle_list_btn.setToolTip("Collapse Workspaces rail" if self._sidebar_expanded else "Expand Workspaces rail")
         self.toggle_list_btn.clicked.connect(self.set_sidebar_visible)
         hdr.addWidget(self.toggle_list_btn)
 
@@ -806,7 +873,8 @@ class WorkspacePane(QWidget):
         self.cards_holder = QWidget()
         self.cards_holder.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.cards_holder.customContextMenuRequested.connect(self._show_content_context_menu)
-        self.cards_layout = FlowLayout(self.cards_holder, margin=1, h_spacing=6, v_spacing=6)
+        self.cards_holder.setContentsMargins(0, 0, 0, 10)
+        self.cards_layout = FlowLayout(self.cards_holder, margin=2, h_spacing=6, v_spacing=6)
         self.cards_scroll.setWidget(self.cards_holder)
         outer.addWidget(self.cards_scroll, 1)
 
@@ -899,7 +967,7 @@ class WorkspacePane(QWidget):
                 ws_id = str(ws["id"])
                 count = int(ws.get("item_count", 0))
                 is_temp = bool(ws.get("is_temp", 0))
-                tip = f"{ws['name']} ({count})" + (" — Temporary" if is_temp else "")
+                tip = f"{ws['name']} · {count} item{'s' if count != 1 else ''}" + (" (Temporary workspace)" if is_temp else "")
                 tile = _WsInitialsTile(
                     ws_id=ws_id,
                     initials=initials_map.get(ws_id, "W"),
@@ -962,17 +1030,22 @@ class WorkspacePane(QWidget):
             rec = item["record"]
             st_key = "unlabeled"
             marks_cnt = 0
+            has_real_prev = False
+            source_tip = ""
             if itype == "file":
                 path = Path(rec["resolved_path"])
-                pix = self.thumbnails.cached_or_win_icon_pixmap(path, QSize(128, 56))
+                pix = self.thumbnails.cached_or_win_icon_pixmap(path, QSize(128, 62))
+                has_real_prev = self.thumbnails.has_cached_preview(path)
                 fallback = "Missing file"
-                subtitle = "Path only"
+                subtitle = str(path.parent)
+                source_tip = f"Folder: {path.parent}"
                 title = rec["name"]
                 st_key = str(rec.get("status") or "unlabeled")
             else:
                 img_path = self.media_dir / Path(*rec["image_relpath"].split("/"))
                 pix = None
                 if img_path.is_file():
+                    has_real_prev = True
                     try:
                         st = img_path.stat()
                         pkey = (str(rec["image_relpath"]), st.st_mtime_ns, int(round(self._thumb_scale * 100)))
@@ -996,7 +1069,8 @@ class WorkspacePane(QWidget):
                                         self._shot_pix_cache.pop(old_k, None)
                                 self._shot_pix_cache[pkey] = pix
                 fallback = "Image missing"
-                subtitle = "Pasted image"
+                subtitle = "Workspace capture — unlinked (not on disk)"
+                source_tip = "Workspace capture — unlinked (not on disk)"
                 title = rec.get("title") or "Screenshot"
                 st_key = str(rec.get("status") or "in_progress")
                 try:
@@ -1016,13 +1090,16 @@ class WorkspacePane(QWidget):
                 item_id=iid,
                 title=title,
                 subtitle=subtitle,
+                source_tooltip=source_tip,
                 pixmap=pix,
+                has_real_preview=has_real_prev,
                 fallback_text=fallback,
                 selected=(wid in self._selected_row_ids),
                 note_preview=note_preview,
                 status=st_key,
                 mark_count=marks_cnt,
                 scale=self._thumb_scale,
+                colors=self._colors,
             )
             if itype == "file":
                 self._cards_by_path[str(Path(rec["resolved_path"]))] = card
@@ -1040,18 +1117,20 @@ class WorkspacePane(QWidget):
 
         self.drop_slot = QFrame()
         self.drop_slot.setObjectName("dropSlot")
-        self.drop_slot.setFixedSize(148, 108)
+        self.drop_slot.setMinimumSize(360, 108)
+        self.drop_slot.setMaximumWidth(560)
         dl = QVBoxLayout(self.drop_slot)
-        dl.setContentsMargins(4, 4, 4, 4)
-        dl.setSpacing(3)
+        dl.setContentsMargins(16, 12, 16, 12)
+        dl.setSpacing(6)
         dl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         d_ico = QLabel()
         d_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        d_ico.setPixmap(lucide_pixmap("image-plus", color="#8B8B8B", size=20))
+        d_ico.setPixmap(lucide_pixmap("image-plus", color=self._colors["ws_empty_hint_fg"], size=22))
         dl.addWidget(d_ico)
-        d_lbl = QLabel("Drop or paste")
+        d_lbl = QLabel("Drop files here to collect references — originals are never moved or deleted")
+        d_lbl.setWordWrap(True)
         d_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        d_lbl.setObjectName("mutedLabel")
+        d_lbl.setStyleSheet(f"color: {self._colors['ws_empty_hint_fg']}; font-size: 8.5pt; border: none; background: transparent;")
         self.drop_slot.setToolTip("Drag files from Explorer or press Ctrl+V to add files or screenshots")
         dl.addWidget(d_lbl)
         self.drop_slot.setAcceptDrops(True)
@@ -1083,7 +1162,8 @@ class WorkspacePane(QWidget):
         card = self._cards_by_path.get(path_str)
         if card is not None:
             try:
-                card.set_preview_pixmap(icon.pixmap(QSize(128, 56)))
+                is_real = self.thumbnails.has_cached_preview(Path(path_str))
+                card.set_preview_pixmap(icon.pixmap(QSize(128, 62)), has_real_preview=is_real)
             except RuntimeError:
                 self._cards_by_path.pop(path_str, None)
 

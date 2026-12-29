@@ -1752,6 +1752,8 @@ class MainWindow(QMainWindow):
                 self.nav_pane.apply_theme(eff)
             if hasattr(self, "explorer"):
                 self.explorer.apply_theme(eff)
+            if hasattr(self, "workspace"):
+                self.workspace.apply_theme(eff)
             if hasattr(self, "explorer_header"):
                 self.explorer_header.apply_icons(colors["muted"], colors["text"])
             if hasattr(self, "home_layout_action"):
