@@ -341,3 +341,18 @@ CREATE TABLE IF NOT EXISTS workflow_edges (
 CREATE INDEX IF NOT EXISTS idx_workflow_edges_wf ON workflow_edges(workflow_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_edges_unique
     ON workflow_edges(workflow_id, source_node_id, source_port, target_node_id, target_port);
+
+CREATE TABLE IF NOT EXISTS workflow_groups (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    title TEXT NOT NULL DEFAULT 'Group',
+    color TEXT NOT NULL DEFAULT '#0078D4',
+    x REAL NOT NULL DEFAULT 0,
+    y REAL NOT NULL DEFAULT 0,
+    width REAL NOT NULL DEFAULT 320,
+    height REAL NOT NULL DEFAULT 180,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_groups_wf ON workflow_groups(workflow_id);

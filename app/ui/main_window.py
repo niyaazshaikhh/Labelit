@@ -1158,25 +1158,27 @@ class MainWindow(QMainWindow):
         focus = QApplication.focusWidget()
         in_text = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
         has_mark = editing_img and bool(self.shot_editor.canvas._selected_id)
-        has_wf_sel = self.is_workflow_active() and self._workflow_canvas.has_selection()
-        has_wf_undo = self.is_workflow_active() and self._workflow_canvas.can_undo()
+        wf_active = self.is_workflow_active()
+        has_wf_sel = wf_active and self._workflow_canvas.has_selection()
+        has_wf_undo = wf_active and self._workflow_canvas.can_undo()
+        has_wf_redo = wf_active and self._workflow_canvas.can_redo()
         has_files = bool(self.explorer.selected_file_paths()) or (self.workspace.selected_file_path() is not None)
         self.act_undo.setEnabled(
             (editing_img and bool(self.shot_editor._undo_stack))
             or has_wf_undo
             or (
                 not editing_img
-                and not self.is_workflow_active()
+                and not wf_active
                 and (in_text or bool(self.inspector._undo_stack) or self.workspace.can_undo_delete())
             )
         )
-        self.act_redo.setEnabled(editing_img and bool(self.shot_editor._redo_stack))
-        self.act_cut.setEnabled(in_text or (not editing_img and has_files))
-        self.act_copy.setEnabled(in_text or has_mark or (not editing_img and has_files))
+        self.act_redo.setEnabled((editing_img and bool(self.shot_editor._redo_stack)) or has_wf_redo)
+        self.act_cut.setEnabled(in_text or (not editing_img and not wf_active and has_files))
+        self.act_copy.setEnabled(in_text or has_mark or has_wf_sel or (not editing_img and not wf_active and has_files))
         self.act_paste.setEnabled(in_text or (editing_img and self.shot_editor._clipboard_mark is not None) or True)
-        self.act_duplicate.setEnabled(has_mark)
+        self.act_duplicate.setEnabled(has_mark or has_wf_sel)
         self.act_delete.setEnabled(has_mark or has_wf_sel)
-        self.act_select_all.setEnabled(in_text or (self.center_stack.currentIndex() == 0))
+        self.act_select_all.setEnabled(in_text or wf_active or (self.center_stack.currentIndex() == 0))
 
     def _update_view_menu_state(self) -> None:
         self.act_view_list.setChecked(self.explorer.view_mode == "list")
@@ -1272,6 +1274,14 @@ class MainWindow(QMainWindow):
     def _redo_last_edit(self) -> None:
         if self.is_editor_active():
             self.shot_editor.redo()
+            return
+        if self.is_workflow_active():
+            focus = QApplication.focusWidget()
+            if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                if not focus.isReadOnly():
+                    focus.redo()
+                return
+            self._workflow_canvas.redo()
 
     def _focus_in_workspace(self, focus: QWidget | None) -> bool:
         return focus is not None and (focus is self.workspace or self.workspace.isAncestorOf(focus))
@@ -1294,6 +1304,12 @@ class MainWindow(QMainWindow):
     def _on_duplicate_action(self) -> None:
         if self.is_editor_active():
             self.shot_editor.duplicate_selected_mark()
+            return
+        if self.is_workflow_active():
+            focus = QApplication.focusWidget()
+            if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                return
+            self._workflow_canvas.duplicate_selected()
 
     def _on_delete_action(self) -> None:
         if self.is_editor_active():
@@ -1309,6 +1325,9 @@ class MainWindow(QMainWindow):
         focus = QApplication.focusWidget()
         if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
             focus.selectAll()
+            return
+        if self.is_workflow_active():
+            self._workflow_canvas.select_all()
             return
         if self.center_stack.currentIndex() == 0:
             if self.explorer.view_mode == "list":
@@ -2889,6 +2908,9 @@ class MainWindow(QMainWindow):
             return
         if self.is_editor_active():
             self.shot_editor.copy_selected_mark()
+            return
+        if self.is_workflow_active():
+            self._workflow_canvas.copy_selected()
             return
         if self._focus_in_workspace(focus) and self.workspace.copy_selected_file_to_clipboard(is_cut=False):
             return

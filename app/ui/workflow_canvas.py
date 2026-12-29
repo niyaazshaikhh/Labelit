@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
 from app.ui.dialog_base import ask_text, pick_color
 from app.ui.widgets import FlowLayout
 from app.ui.workflow_nodes import (
+    GroupFrameItem,
     STEP_H,
     STEP_ORDER,
     STEP_SPECS,
@@ -81,7 +82,8 @@ NODE_W = 216.0
 NODE_H = 74.0
 PORT_HIT_RADIUS = 14.0
 PORT_SNAP_RADIUS = 28.0
-MAX_UNDO = 50
+GRID_SIZE = 24.0
+MAX_UNDO = 60
 COMMON_EDGE_LABELS = (
     "approved",
     "changes needed",
@@ -276,6 +278,9 @@ class _FileNodeItem(QGraphicsObject):
     def set_pixmap(self, pixmap: QPixmap | None) -> None:
         self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
         self.update()
+
+    def card_size(self) -> tuple[float, float]:
+        return NODE_W, NODE_H
 
     def boundingRect(self) -> QRectF:  # noqa: N802
         return QRectF(-16.0, -8.0, NODE_W + 32.0, NODE_H + 16.0)
@@ -942,6 +947,8 @@ class _WorkflowGraphicsView(QGraphicsView):
     connection_dropped = Signal(str, str, str, str, str)  # (fixed_node, fixed_port, target_node, target_port, reconnect_edge_id)
     connection_dropped_on_empty = Signal(str, str, object, object)  # (fixed_node_id, fixed_port, scene_pos, global_pos)
     canvas_context_menu_requested = Signal(object, object)  # (scene_pos, global_pos)
+    move_drag_started = Signal()
+    move_drag_finished = Signal()
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None):
         super().__init__(scene, parent)
@@ -1007,7 +1014,8 @@ class _WorkflowGraphicsView(QGraphicsView):
             if not self._mid_panning:
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
         else:
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+            self.setRubberBandSelectionMode(Qt.ItemSelectionMode.IntersectsItemShape)
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def _emit_viewport_changed(self, *_args: Any) -> None:
@@ -1308,6 +1316,7 @@ class _WorkflowGraphicsView(QGraphicsView):
                 self.viewport().update()
                 event.accept()
                 return
+            self.move_drag_started.emit()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -1378,6 +1387,8 @@ class _WorkflowGraphicsView(QGraphicsView):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.move_drag_finished.emit()
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         scene_pos = self.mapToScene(event.pos())
@@ -1427,11 +1438,18 @@ class WorkflowCanvasPane(QWidget):
         self._workflow_name: str = "Main Workflow"
         self._viewport_dirty = False
         self._pending_positions: dict[str, tuple[float, float]] = {}
-        self._nodes_by_id: dict[str, _FileNodeItem] = {}
+        self._nodes_by_id: dict[str, Any] = {}
         self._nodes_by_path: dict[str, list[_FileNodeItem]] = {}
+        self._groups_by_id: dict[str, GroupFrameItem] = {}
         self._edges_by_id: dict[str, _WorkflowEdgeItem] = {}
         self._edges_by_node: dict[str, list[_WorkflowEdgeItem]] = {}
         self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+        self._canvas_clipboard: dict[str, Any] | None = None
+        self._drag_before_positions: dict[str, tuple[str, float, float]] | None = None
+        self._moving_group_members = False
+        self._snap_enabled = False
+        self._pending_group_positions: dict[str, tuple[float, float]] = {}
         self._sources_open = True
         self._sources_mode = "workspace"
         self._drawer_items_by_path: dict[str, list[QListWidgetItem]] = {}
@@ -1470,6 +1488,12 @@ class WorkflowCanvasPane(QWidget):
 
     def can_undo(self) -> bool:
         return bool(self._undo_stack)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    def group_count(self) -> int:
+        return len(self._groups_by_id)
 
     def has_selection(self) -> bool:
         return bool(self.scene.selectedItems())
@@ -1530,6 +1554,20 @@ class WorkflowCanvasPane(QWidget):
         self.add_btn.setToolTip("Add a production step (Design, Approval, Dai, Punch, Sheet, Custom) or Sticky Note")
         self.add_btn.clicked.connect(self._show_top_add_menu)
         tb.addWidget(self.add_btn)
+
+        self.arrange_btn = QPushButton("Arrange")
+        self.arrange_btn.setObjectName("iconBtn")
+        self.arrange_btn.setFixedHeight(28)
+        self.arrange_btn.setToolTip("Align, space evenly, or group selected items (Ctrl+G)")
+        self.arrange_btn.clicked.connect(self._show_arrange_menu)
+        tb.addWidget(self.arrange_btn)
+
+        self.snap_btn = QPushButton("Snap")
+        self.snap_btn.setCheckable(True)
+        self.snap_btn.setFixedHeight(28)
+        self.snap_btn.setToolTip("Snap moved items to the 24 px grid")
+        self.snap_btn.toggled.connect(self._on_snap_toggled)
+        tb.addWidget(self.snap_btn)
 
         tb.addStretch(1)
 
@@ -1619,6 +1657,8 @@ class WorkflowCanvasPane(QWidget):
         self.view.connection_dropped.connect(self._on_connection_dropped)
         self.view.connection_dropped_on_empty.connect(self._on_connection_dropped_on_empty)
         self.view.canvas_context_menu_requested.connect(self._show_canvas_context_menu)
+        self.view.move_drag_started.connect(self._on_move_drag_started)
+        self.view.move_drag_finished.connect(self._on_move_drag_finished)
         host_lay.addWidget(self.view, 1)
 
         # Inline floating popup for double-clicking an arrow
@@ -1861,6 +1901,7 @@ class WorkflowCanvasPane(QWidget):
         )
         self.select_btn.setStyleSheet(tool_btn_qss)
         self.pan_btn.setStyleSheet(tool_btn_qss)
+        self.snap_btn.setStyleSheet(tool_btn_qss)
         self.tab_ws_btn.setStyleSheet(tool_btn_qss)
         self.tab_files_btn.setStyleSheet(tool_btn_qss)
 
@@ -1880,6 +1921,7 @@ class WorkflowCanvasPane(QWidget):
         self.select_btn.setIcon(lucide_icon("mouse-pointer-2", color=text, size=14))
         self.pan_btn.setIcon(lucide_icon("hand", color=text, size=14))
         self.add_btn.setIcon(lucide_icon("plus", color=accent, size=14))
+        self.arrange_btn.setIcon(lucide_icon("layout-grid", color=text, size=14))
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
         self.done_btn.setIcon(lucide_icon("arrow-left", color="#FFFFFF", size=14))
 
@@ -1916,6 +1958,8 @@ class WorkflowCanvasPane(QWidget):
         self.label_popup.apply_theme(eff, c)
         for item in self._nodes_by_id.values():
             item.apply_theme(eff, c)
+        for grp in self._groups_by_id.values():
+            grp.apply_theme(eff, c)
         for edge in self._edges_by_id.values():
             edge.apply_theme(eff, c)
         self._layout_edge_labels()
@@ -1968,15 +2012,509 @@ class WorkflowCanvasPane(QWidget):
 
     def _push_undo(self, action: dict[str, Any]) -> None:
         self._undo_stack.append(action)
+        self._redo_stack.clear()
         if len(self._undo_stack) > MAX_UNDO:
             del self._undo_stack[:-MAX_UNDO]
 
     def _clear_scene_items(self) -> None:
         self._nodes_by_id.clear()
         self._nodes_by_path.clear()
+        self._groups_by_id.clear()
         self._edges_by_id.clear()
         self._edges_by_node.clear()
         self.scene.clear()
+
+    def _register_group_item(self, grp: GroupFrameItem) -> None:
+        self._groups_by_id[grp.group_id] = grp
+        grp.moved_delta.connect(self._on_group_moved_delta)
+        grp.position_changed.connect(self._on_group_position_changed)
+        grp.context_menu_requested.connect(self._show_group_context_menu)
+        grp.rename_requested.connect(self.rename_group_dialog)
+        self.scene.addItem(grp)
+
+    def _on_group_moved_delta(self, group_id: str, dx: float, dy: float) -> None:
+        if self._moving_group_members:
+            return
+        grp = self._groups_by_id.get(group_id)
+        if grp is None:
+            return
+        self._moving_group_members = True
+        try:
+            for mid in grp.member_ids():
+                m = self._nodes_by_id.get(mid)
+                if m is not None and not m.isSelected():
+                    m.setPos(m.pos() + QPointF(dx, dy))
+        finally:
+            self._moving_group_members = False
+
+    def _on_group_position_changed(self, group_id: str, x: float, y: float) -> None:
+        self._pending_group_positions[group_id] = (x, y)
+        self._save_timer.start()
+
+    def _on_snap_toggled(self, checked: bool) -> None:
+        self._snap_enabled = bool(checked)
+        self._emit_status_hint(extra="Snap to grid ON (24 px)" if checked else "Snap to grid OFF")
+
+    def _snap_val(self, v: float) -> float:
+        return round(v / GRID_SIZE) * GRID_SIZE
+
+    def _all_positions_snapshot(self) -> dict[str, tuple[str, float, float]]:
+        snap: dict[str, tuple[str, float, float]] = {}
+        for nid, it in self._nodes_by_id.items():
+            snap[nid] = ("node", float(it.pos().x()), float(it.pos().y()))
+        for gid, grp in self._groups_by_id.items():
+            snap[gid] = ("group", float(grp.pos().x()), float(grp.pos().y()))
+        return snap
+
+    def _on_move_drag_started(self) -> None:
+        self._drag_before_positions = self._all_positions_snapshot()
+
+    def _on_move_drag_finished(self) -> None:
+        before = self._drag_before_positions
+        self._drag_before_positions = None
+        if before is None:
+            return
+        if self._snap_enabled:
+            self._moving_group_members = True
+            try:
+                for nid, it in self._nodes_by_id.items():
+                    if nid in before and (abs(it.pos().x() - before[nid][1]) > 0.5 or abs(it.pos().y() - before[nid][2]) > 0.5):
+                        it.setPos(self._snap_val(it.pos().x()), self._snap_val(it.pos().y()))
+                for gid, grp in self._groups_by_id.items():
+                    if gid in before and (abs(grp.pos().x() - before[gid][1]) > 0.5 or abs(grp.pos().y() - before[gid][2]) > 0.5):
+                        grp.set_pos_silent(QPointF(self._snap_val(grp.pos().x()), self._snap_val(grp.pos().y())))
+                        self._pending_group_positions[gid] = (grp.pos().x(), grp.pos().y())
+            finally:
+                self._moving_group_members = False
+        after = self._all_positions_snapshot()
+        old_m: dict[str, tuple[str, float, float]] = {}
+        new_m: dict[str, tuple[str, float, float]] = {}
+        for k, aval in after.items():
+            bval = before.get(k)
+            if bval is not None and (abs(aval[1] - bval[1]) > 0.5 or abs(aval[2] - bval[2]) > 0.5):
+                old_m[k] = bval
+                new_m[k] = aval
+        if old_m:
+            self._push_undo({"kind": "move_items", "old": old_m, "new": new_m})
+            self._save_timer.start()
+
+    def select_all(self) -> int:
+        for it in self._nodes_by_id.values():
+            it.setSelected(True)
+        for grp in self._groups_by_id.values():
+            grp.setSelected(True)
+        n = len(self._nodes_by_id) + len(self._groups_by_id)
+        self._emit_status_hint(extra=f"Selected {n} item(s)")
+        return n
+
+    def _selected_movable_nodes(self) -> list[Any]:
+        return [
+            it for it in self.scene.selectedItems()
+            if isinstance(it, (_FileNodeItem, StepNodeItem, StickyNodeItem))
+        ]
+
+    def _show_arrange_menu(self) -> None:
+        menu = QMenu(self)
+        nodes = self._selected_movable_nodes()
+        can_align = len(nodes) >= 2
+        can_dist = len(nodes) >= 3
+        can_grp = len(nodes) >= 1
+        has_grp_sel = any(isinstance(it, GroupFrameItem) for it in self.scene.selectedItems())
+        for label, key in (
+            ("Align Left", "left"),
+            ("Align Center", "hcenter"),
+            ("Align Right", "right"),
+            ("Align Top", "top"),
+            ("Align Middle", "vcenter"),
+            ("Align Bottom", "bottom"),
+        ):
+            a = menu.addAction(label)
+            a.setEnabled(can_align)
+            a.triggered.connect(lambda _c=False, k=key: self.align_selected(k))
+        menu.addSeparator()
+        a_dh = menu.addAction("Space Horizontally")
+        a_dh.setEnabled(can_dist)
+        a_dh.triggered.connect(lambda: self.distribute_selected("horizontal"))
+        a_dv = menu.addAction("Space Vertically")
+        a_dv.setEnabled(can_dist)
+        a_dv.triggered.connect(lambda: self.distribute_selected("vertical"))
+        menu.addSeparator()
+        a_grp = menu.addAction(lucide_icon("layers", size=14), "Group Selection… (Ctrl+G)")
+        a_grp.setEnabled(can_grp)
+        a_grp.triggered.connect(self.group_selected_dialog)
+        a_ungrp = menu.addAction("Ungroup")
+        a_ungrp.setEnabled(has_grp_sel)
+        a_ungrp.triggered.connect(self.ungroup_selected)
+        menu.exec(self.arrange_btn.mapToGlobal(QPoint(0, self.arrange_btn.height())))
+
+    def align_selected(self, mode: str) -> bool:
+        nodes = self._selected_movable_nodes()
+        if len(nodes) < 2:
+            return False
+        old_m = {n.node_id: ("node", float(n.pos().x()), float(n.pos().y())) for n in nodes}
+        if mode == "left":
+            target = min(n.pos().x() for n in nodes)
+            for n in nodes:
+                n.setPos(target, n.pos().y())
+        elif mode == "right":
+            target = max(n.pos().x() + n.card_size()[0] for n in nodes)
+            for n in nodes:
+                n.setPos(target - n.card_size()[0], n.pos().y())
+        elif mode == "hcenter":
+            target = sum(n.pos().x() + n.card_size()[0] / 2.0 for n in nodes) / len(nodes)
+            for n in nodes:
+                n.setPos(target - n.card_size()[0] / 2.0, n.pos().y())
+        elif mode == "top":
+            target = min(n.pos().y() for n in nodes)
+            for n in nodes:
+                n.setPos(n.pos().x(), target)
+        elif mode == "bottom":
+            target = max(n.pos().y() + n.card_size()[1] for n in nodes)
+            for n in nodes:
+                n.setPos(n.pos().x(), target - n.card_size()[1])
+        elif mode == "vcenter":
+            target = sum(n.pos().y() + n.card_size()[1] / 2.0 for n in nodes) / len(nodes)
+            for n in nodes:
+                n.setPos(n.pos().x(), target - n.card_size()[1] / 2.0)
+        new_m = {n.node_id: ("node", float(n.pos().x()), float(n.pos().y())) for n in nodes}
+        self._push_undo({"kind": "move_items", "old": old_m, "new": new_m})
+        self._save_timer.start()
+        self._emit_status_hint(extra=f"Aligned {len(nodes)} item(s)")
+        return True
+
+    def distribute_selected(self, axis: str) -> bool:
+        nodes = self._selected_movable_nodes()
+        if len(nodes) < 3:
+            return False
+        old_m = {n.node_id: ("node", float(n.pos().x()), float(n.pos().y())) for n in nodes}
+        if axis == "horizontal":
+            ordered = sorted(nodes, key=lambda n: n.pos().x())
+            first_x = ordered[0].pos().x()
+            last_end = ordered[-1].pos().x() + ordered[-1].card_size()[0]
+            total_w = sum(n.card_size()[0] for n in ordered)
+            gap = (last_end - first_x - total_w) / (len(ordered) - 1)
+            cur_x = first_x
+            for n in ordered:
+                n.setPos(cur_x, n.pos().y())
+                cur_x += n.card_size()[0] + gap
+        else:
+            ordered = sorted(nodes, key=lambda n: n.pos().y())
+            first_y = ordered[0].pos().y()
+            last_end = ordered[-1].pos().y() + ordered[-1].card_size()[1]
+            total_h = sum(n.card_size()[1] for n in ordered)
+            gap = (last_end - first_y - total_h) / (len(ordered) - 1)
+            cur_y = first_y
+            for n in ordered:
+                n.setPos(n.pos().x(), cur_y)
+                cur_y += n.card_size()[1] + gap
+        new_m = {n.node_id: ("node", float(n.pos().x()), float(n.pos().y())) for n in nodes}
+        self._push_undo({"kind": "move_items", "old": old_m, "new": new_m})
+        self._save_timer.start()
+        self._emit_status_hint(extra=f"Spaced {len(nodes)} item(s) evenly")
+        return True
+
+    def group_selected_dialog(self) -> GroupFrameItem | None:
+        nodes = self._selected_movable_nodes()
+        if not nodes:
+            return None
+        name, ok = ask_text(self, "Group Selection", "Group name", text="Approval stage", icon_name="layers", confirm_text="Group")
+        if not ok or not name.strip():
+            return None
+        return self.create_group_from_nodes(nodes, name.strip())
+
+    def create_group_from_nodes(self, nodes: list[Any], title: str, *, color: str = "#0078D4") -> GroupFrameItem | None:
+        if not self._workflow_id or not nodes:
+            return None
+        min_x = min(n.pos().x() for n in nodes) - 28.0
+        min_y = min(n.pos().y() for n in nodes) - 42.0
+        max_x = max(n.pos().x() + n.card_size()[0] for n in nodes) + 28.0
+        max_y = max(n.pos().y() + n.card_size()[1] for n in nodes) + 24.0
+        member_ids = [n.node_id for n in nodes]
+        gd = self.store.add_workflow_group(
+            self._workflow_id,
+            title=title,
+            color=color,
+            x=min_x,
+            y=min_y,
+            width=max_x - min_x,
+            height=max_y - min_y,
+            meta={"node_ids": member_ids},
+        )
+        eff, c = _current_palette_colors()
+        grp = GroupFrameItem(gd, theme_eff=eff, colors=c)
+        self._register_group_item(grp)
+        self.scene.clearSelection()
+        grp.setSelected(True)
+        self._push_undo({"kind": "add_group", "group": dict(gd)})
+        self._emit_status_hint(extra=f"Grouped {len(nodes)} item(s) as '{title}'")
+        return grp
+
+    def rename_group_dialog(self, group_id: str) -> None:
+        grp = self._groups_by_id.get(group_id)
+        if grp is None:
+            return
+        name, ok = ask_text(self, "Rename Group", "Group name", text=grp.title(), icon_name="pencil", confirm_text="Save")
+        if not ok or not name.strip() or name.strip() == grp.title():
+            return
+        old_t, new_t = grp.title(), name.strip()
+        grp.set_group_meta(title=new_t)
+        self.store.update_workflow_group(group_id, title=new_t)
+        self._push_undo({"kind": "group_meta", "group_id": group_id, "old": (old_t, grp.color()), "new": (new_t, grp.color())})
+
+    def _show_group_context_menu(self, group_id: str, global_pos) -> None:
+        grp = self._groups_by_id.get(group_id)
+        if grp is None:
+            return
+        if not grp.isSelected():
+            self.scene.clearSelection()
+            grp.setSelected(True)
+        menu = QMenu(self)
+        a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename Group…")
+        a_col = menu.addAction(lucide_icon("palette", size=14), "Change Colour…")
+        menu.addSeparator()
+        a_ung = menu.addAction("Ungroup (Keep Items)")
+        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Group & Items")
+        chosen = menu.exec(global_pos)
+        if chosen is a_ren:
+            self.rename_group_dialog(group_id)
+        elif chosen is a_col:
+            col = pick_color(self, QColor(grp.color()), "Group Colour")
+            if col is not None and col.isValid():
+                old_c = grp.color()
+                grp.set_group_meta(color=col.name())
+                self.store.update_workflow_group(group_id, color=col.name())
+                self._push_undo({"kind": "group_meta", "group_id": group_id, "old": (grp.title(), old_c), "new": (grp.title(), col.name())})
+        elif chosen is a_ung:
+            self.ungroup_selected()
+        elif chosen is a_del:
+            for mid in grp.member_ids():
+                m = self._nodes_by_id.get(mid)
+                if m is not None:
+                    m.setSelected(True)
+            grp.setSelected(True)
+            self.delete_selected_nodes()
+
+    def ungroup_selected(self) -> int:
+        grps = [it for it in self.scene.selectedItems() if isinstance(it, GroupFrameItem)]
+        if not grps:
+            return 0
+        snaps = []
+        for grp in grps:
+            snaps.append(
+                {
+                    "id": grp.group_id,
+                    "workflow_id": self._workflow_id,
+                    "title": grp.title(),
+                    "color": grp.color(),
+                    "x": float(grp.pos().x()),
+                    "y": float(grp.pos().y()),
+                    "width": grp.size()[0],
+                    "height": grp.size()[1],
+                    "meta": grp.meta(),
+                }
+            )
+            self.store.delete_workflow_group(grp.group_id)
+            self._groups_by_id.pop(grp.group_id, None)
+            self._pending_group_positions.pop(grp.group_id, None)
+            self.scene.removeItem(grp)
+        self._push_undo({"kind": "delete_groups", "groups": snaps})
+        self._emit_status_hint(extra=f"Ungrouped {len(snaps)} group(s)")
+        return len(snaps)
+
+    def _snapshot_node_full(self, item: Any) -> dict[str, Any]:
+        base = {
+            "id": item.node_id,
+            "workflow_id": self._workflow_id,
+            "x": float(item.pos().x()),
+            "y": float(item.pos().y()),
+            "title": item.title(),
+        }
+        if isinstance(item, _FileNodeItem):
+            base.update({"node_kind": "file", "file_path": item.file_path(), "ref_id": item.ref_id})
+        else:
+            base.update(
+                {
+                    "node_kind": item.node_kind,
+                    "step_kind": item.step_kind,
+                    "color": item.color(),
+                    "note": item.note(),
+                    "width": item.card_size()[0],
+                    "height": item.card_size()[1],
+                    "meta": item.meta(),
+                }
+            )
+        return base
+
+    def copy_selected(self) -> int:
+        """Copy selected nodes, internal connections (labels+notes), and groups (never touches real files)."""
+        nodes = self._selected_movable_nodes()
+        if not nodes:
+            return 0
+        node_ids = {n.node_id for n in nodes}
+        node_snaps = [self._snapshot_node_full(n) for n in nodes]
+        edge_snaps = [
+            {
+                "id": e.edge_id,
+                "source_node_id": e.source_node_id,
+                "source_port": e.source_port,
+                "target_node_id": e.target_node_id,
+                "target_port": e.target_port,
+                "label": e.label,
+                "note": e.note,
+            }
+            for e in self._edges_by_id.values()
+            if e.source_node_id in node_ids and e.target_node_id in node_ids
+        ]
+        sel_groups = [it for it in self.scene.selectedItems() if isinstance(it, GroupFrameItem)]
+        grp_snaps = [
+            {
+                "title": g.title(),
+                "color": g.color(),
+                "x": float(g.pos().x()),
+                "y": float(g.pos().y()),
+                "width": g.size()[0],
+                "height": g.size()[1],
+                "node_ids": [mid for mid in g.member_ids() if mid in node_ids],
+            }
+            for g in sel_groups
+            if any(mid in node_ids for mid in g.member_ids())
+        ]
+        self._canvas_clipboard = {"nodes": node_snaps, "edges": edge_snaps, "groups": grp_snaps}
+        self._emit_status_hint(extra=f"Copied {len(node_snaps)} item(s), {len(edge_snaps)} connection(s)")
+        return len(node_snaps)
+
+    def _spawn_cloned_subgraph(self, data: dict[str, Any], *, dx: float = 48.0, dy: float = 48.0) -> tuple[list[str], list[str], list[str]]:
+        import uuid
+
+        eff, c = _current_palette_colors()
+        id_map: dict[str, str] = {}
+        new_node_ids: list[str] = []
+        new_edge_ids: list[str] = []
+        new_group_ids: list[str] = []
+        self.scene.clearSelection()
+
+        for ns in data.get("nodes", []):
+            new_id = str(uuid.uuid4())
+            id_map[str(ns["id"])] = new_id
+            nx, ny = float(ns["x"]) + dx, float(ns["y"]) + dy
+            if ns["node_kind"] == "file" and ns.get("file_path"):
+                nd, _ok = self.store.add_workflow_file_node(
+                    self._workflow_id,
+                    ns["file_path"],
+                    x=nx,
+                    y=ny,
+                    allow_duplicate=True,
+                    node_id=new_id,
+                )
+            else:
+                nd = self.store.add_workflow_node(
+                    self._workflow_id,
+                    node_kind=ns["node_kind"],
+                    title=ns["title"],
+                    step_kind=ns.get("step_kind", ""),
+                    color=ns.get("color", ""),
+                    note=ns.get("note", ""),
+                    x=nx,
+                    y=ny,
+                    width=float(ns.get("width", STEP_W)),
+                    height=float(ns.get("height", STEP_H)),
+                    meta=ns.get("meta") or {},
+                    node_id=new_id,
+                )
+            item = self._create_graphics_node(nd, eff, c)
+            self._register_node_item(item)
+            item.setSelected(True)
+            new_node_ids.append(new_id)
+
+        for es in data.get("edges", []):
+            nsrc = id_map.get(str(es["source_node_id"]))
+            ntgt = id_map.get(str(es["target_node_id"]))
+            if not nsrc or not ntgt:
+                continue
+            ed, ok = self.store.add_workflow_edge(
+                self._workflow_id,
+                nsrc,
+                ntgt,
+                source_port=str(es.get("source_port") or "out"),
+                target_port=str(es.get("target_port") or "in"),
+                label=str(es.get("label") or ""),
+                note=str(es.get("note") or ""),
+            )
+            if ok and ed is not None:
+                eitem = _WorkflowEdgeItem(ed, self._nodes_by_id[nsrc], self._nodes_by_id[ntgt], theme_eff=eff, colors=c)
+                self._register_edge_item(eitem)
+                new_edge_ids.append(str(ed["id"]))
+
+        for gs in data.get("groups", []):
+            mapped = [id_map[m] for m in gs.get("node_ids", []) if m in id_map]
+            if not mapped:
+                continue
+            gd = self.store.add_workflow_group(
+                self._workflow_id,
+                title=gs["title"],
+                color=gs.get("color", "#0078D4"),
+                x=float(gs["x"]) + dx,
+                y=float(gs["y"]) + dy,
+                width=float(gs["width"]),
+                height=float(gs["height"]),
+                meta={"node_ids": mapped},
+            )
+            grp = GroupFrameItem(gd, theme_eff=eff, colors=c)
+            self._register_group_item(grp)
+            grp.setSelected(True)
+            new_group_ids.append(str(gd["id"]))
+
+        self._relayout_rework_edges()
+        self._layout_edge_labels()
+        self._sync_empty_visibility()
+        return new_node_ids, new_edge_ids, new_group_ids
+
+    def paste_canvas_clipboard(self) -> int:
+        if not self._canvas_clipboard or not self._workflow_id:
+            return 0
+        nids, eids, gids = self._spawn_cloned_subgraph(self._canvas_clipboard, dx=48.0, dy=48.0)
+        if nids:
+            self._push_undo(
+                {
+                    "kind": "batch_add",
+                    "node_ids": nids,
+                    "edge_ids": eids,
+                    "group_ids": gids,
+                    "nodes": [self._snapshot_node_full(self._nodes_by_id[i]) for i in nids],
+                    "edges": [
+                        {
+                            "id": e.edge_id,
+                            "source_node_id": e.source_node_id,
+                            "source_port": e.source_port,
+                            "target_node_id": e.target_node_id,
+                            "target_port": e.target_port,
+                            "label": e.label,
+                            "note": e.note,
+                        }
+                        for e in (self._edges_by_id[i] for i in eids if i in self._edges_by_id)
+                    ],
+                    "groups": [
+                        {
+                            "id": g.group_id,
+                            "title": g.title(),
+                            "color": g.color(),
+                            "x": float(g.pos().x()),
+                            "y": float(g.pos().y()),
+                            "width": g.size()[0],
+                            "height": g.size()[1],
+                            "meta": g.meta(),
+                        }
+                        for g in (self._groups_by_id[i] for i in gids if i in self._groups_by_id)
+                    ],
+                }
+            )
+            self._emit_status_hint(extra=f"Pasted {len(nids)} item(s), {len(eids)} connection(s)")
+        return len(nids)
+
+    def duplicate_selected(self) -> int:
+        if self.copy_selected() == 0:
+            return 0
+        return self.paste_canvas_clipboard()
 
     def _register_node_item(self, item: Any) -> None:
         self._nodes_by_id[item.node_id] = item
@@ -2647,6 +3185,8 @@ class WorkflowCanvasPane(QWidget):
         for nd in self.store.list_workflow_nodes(self._workflow_id):
             item = self._create_graphics_node(nd, eff, c)
             self._register_node_item(item)
+        for gd in self.store.list_workflow_groups(self._workflow_id):
+            self._register_group_item(GroupFrameItem(gd, theme_eff=eff, colors=c))
         for ed in self.store.list_workflow_edges(self._workflow_id):
             src = self._nodes_by_id.get(str(ed["source_node_id"]))
             tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
@@ -2656,8 +3196,10 @@ class WorkflowCanvasPane(QWidget):
         self.view.set_viewport_state(wf.get("viewport") or {})
         self._viewport_dirty = False
         self._pending_positions.clear()
+        self._pending_group_positions.clear()
         self._pending_edge_meta.clear()
         self._pending_node_meta.clear()
+        self._redo_stack.clear()
         self.edge_panel.setVisible(False)
         self.node_panel.setVisible(False)
         self.label_popup.setVisible(False)
@@ -2809,6 +3351,17 @@ class WorkflowCanvasPane(QWidget):
                 it.setSelected(True)
             self._set_tool("select")
             self._sync_empty_visibility()
+            self._push_undo(
+                {
+                    "kind": "batch_add",
+                    "node_ids": [it.node_id for it in created_items],
+                    "edge_ids": [],
+                    "group_ids": [],
+                    "nodes": [self._snapshot_node_full(it) for it in created_items],
+                    "edges": [],
+                    "groups": [],
+                }
+            )
         self._emit_status_hint(
             extra=(
                 f"Added {added} node(s)"
@@ -2904,196 +3457,163 @@ class WorkflowCanvasPane(QWidget):
         self._edges_by_node.setdefault(new_tgt_id, []).append(edge)
 
     def paste_from_clipboard(self) -> int:
-        """Paste file paths (even after Ctrl+X) as canvas nodes without moving or altering originals."""
+        """Paste canvas selection if copied, else OS file paths (never moves or alters originals)."""
         cb = QApplication.clipboard()
         mime = cb.mimeData() if cb is not None else None
-        if mime is None:
-            return 0
-        paths = [p for p in extract_drop_paths(mime) if p.is_file()]
-        if not paths:
-            self._emit_status_hint(extra="Clipboard has no files to add")
-            return 0
-        center = self.view.mapToScene(self.view.viewport().rect().center())
-        added, _skipped = self.add_files(paths, scene_pos=center)
-        return added
+        paths = [p for p in extract_drop_paths(mime) if p.is_file()] if mime is not None else []
+        if self._canvas_clipboard and not paths:
+            return self.paste_canvas_clipboard()
+        if paths:
+            center = self.view.mapToScene(self.view.viewport().rect().center())
+            added, _skipped = self.add_files(paths, scene_pos=center)
+            return added
+        if self._canvas_clipboard:
+            return self.paste_canvas_clipboard()
+        self._emit_status_hint(extra="Clipboard has no files or canvas items to paste")
+        return 0
 
     def delete_selected_nodes(self) -> int:
-        """Delete selected connection(s) and/or node(s) from canvas only (never touches real files)."""
-        sel_edges = [it for it in self.scene.selectedItems() if isinstance(it, _WorkflowEdgeItem)]
+        """Delete selected connection(s), node(s), and/or group(s) from canvas only (never touches real files)."""
+        sel = self.scene.selectedItems()
+        sel_edges = [it for it in sel if isinstance(it, _WorkflowEdgeItem)]
         sel_nodes = [
-            it for it in self.scene.selectedItems()
+            it for it in sel
             if isinstance(it, (_FileNodeItem, StepNodeItem, StickyNodeItem))
         ]
-        if not sel_edges and not sel_nodes:
+        sel_groups = [it for it in sel if isinstance(it, GroupFrameItem)]
+        if not sel_edges and not sel_nodes and not sel_groups:
             return 0
 
-        removed_count = 0
-        if sel_edges and not sel_nodes:
-            deleted_snaps: list[dict[str, Any]] = []
+        def _snap_edge(e: _WorkflowEdgeItem) -> dict[str, Any]:
+            return {
+                "id": e.edge_id,
+                "workflow_id": self._workflow_id,
+                "source_node_id": e.source_node_id,
+                "source_port": e.source_port,
+                "target_node_id": e.target_node_id,
+                "target_port": e.target_port,
+                "label": e.label,
+                "note": e.note,
+            }
+
+        def _snap_group(g: GroupFrameItem) -> dict[str, Any]:
+            return {
+                "id": g.group_id,
+                "workflow_id": self._workflow_id,
+                "title": g.title(),
+                "color": g.color(),
+                "x": float(g.pos().x()),
+                "y": float(g.pos().y()),
+                "width": g.size()[0],
+                "height": g.size()[1],
+                "meta": g.meta(),
+            }
+
+        # Pure group removal (keep member nodes inside)
+        if sel_groups and not sel_nodes and not sel_edges:
+            return self.ungroup_selected()
+
+        # Pure edge removal
+        if sel_edges and not sel_nodes and not sel_groups:
+            deleted_snaps = [_snap_edge(edge) for edge in sel_edges]
             for edge in sel_edges:
-                deleted_snaps.append(
-                    {
-                        "id": edge.edge_id,
-                        "workflow_id": self._workflow_id,
-                        "source_node_id": edge.source_node_id,
-                        "source_port": edge.source_port,
-                        "target_node_id": edge.target_node_id,
-                        "target_port": edge.target_port,
-                        "label": edge.label,
-                        "note": edge.note,
-                    }
-                )
                 self.store.delete_workflow_edge(edge.edge_id)
                 self._unregister_edge_item(edge)
-                removed_count += 1
-            if deleted_snaps:
-                self._push_undo({"kind": "delete_edges", "edges": deleted_snaps})
-                self._relayout_rework_edges()
-                self._layout_edge_labels()
-                self._emit_status_hint(
-                    extra=f"Removed {len(deleted_snaps)} connection(s) (Ctrl+Z to undo)"
-                )
-                return removed_count
-
-        if sel_nodes:
-            for item in sel_nodes:
-                node_snap = None
-                if isinstance(item, (StepNodeItem, StickyNodeItem)):
-                    node_snap = {
-                        "id": item.node_id,
-                        "workflow_id": self._workflow_id,
-                        "node_kind": item.node_kind,
-                        "title": item.title(),
-                        "step_kind": item.step_kind,
-                        "color": item.color(),
-                        "note": item.note(),
-                        "x": float(item.pos().x()),
-                        "y": float(item.pos().y()),
-                        "width": item.card_size()[0],
-                        "height": item.card_size()[1],
-                        "meta": item.meta(),
-                    }
-                edge_snaps: list[dict[str, Any]] = []
-                for edge in list(self._edges_by_node.get(item.node_id, [])):
-                    edge_snaps.append(
-                        {
-                            "id": edge.edge_id,
-                            "workflow_id": self._workflow_id,
-                            "source_node_id": edge.source_node_id,
-                            "source_port": edge.source_port,
-                            "target_node_id": edge.target_node_id,
-                            "target_port": edge.target_port,
-                            "label": edge.label,
-                            "note": edge.note,
-                        }
-                    )
-                    self._unregister_edge_item(edge)
-                self.store.delete_workflow_node(item.node_id)
-                self._nodes_by_id.pop(item.node_id, None)
-                self._pending_positions.pop(item.node_id, None)
-                self._pending_node_meta.pop(item.node_id, None)
-                if isinstance(item, _FileNodeItem):
-                    p_str = item.file_path()
-                    if p_str:
-                        norm = os.path.normcase(os.path.normpath(p_str))
-                        lst = self._nodes_by_path.get(norm)
-                        if lst and item in lst:
-                            lst.remove(item)
-                self.scene.removeItem(item)
-                if node_snap is not None:
-                    self._push_undo({"kind": "delete_node", "node": node_snap, "edges": edge_snaps})
-                removed_count += 1
+            self._push_undo({"kind": "delete_edges", "edges": deleted_snaps})
             self._relayout_rework_edges()
             self._layout_edge_labels()
-            self._sync_empty_visibility()
-            self._emit_status_hint(extra=f"Removed {len(sel_nodes)} node(s) from canvas")
+            self._emit_status_hint(
+                extra=f"Removed {len(deleted_snaps)} connection(s) (Ctrl+Z to undo)"
+            )
+            return len(deleted_snaps)
+
+        # Combined atomic deletion of nodes (file/step/sticky), incident+selected edges, and groups
+        node_snaps = [self._snapshot_node_full(item) for item in sel_nodes]
+        edge_map: dict[str, _WorkflowEdgeItem] = {e.edge_id: e for e in sel_edges}
+        for item in sel_nodes:
+            for e in self._edges_by_node.get(item.node_id, []):
+                edge_map[e.edge_id] = e
+        edge_snaps = [_snap_edge(e) for e in edge_map.values()]
+        group_snaps = [_snap_group(g) for g in sel_groups]
+
+        for grp in sel_groups:
+            self.store.delete_workflow_group(grp.group_id)
+            self._groups_by_id.pop(grp.group_id, None)
+            self._pending_group_positions.pop(grp.group_id, None)
+            self.scene.removeItem(grp)
+
+        for edge in edge_map.values():
+            self.store.delete_workflow_edge(edge.edge_id)
+            self._unregister_edge_item(edge)
+
+        for item in sel_nodes:
+            self.store.delete_workflow_node(item.node_id)
+            self._nodes_by_id.pop(item.node_id, None)
+            self._pending_positions.pop(item.node_id, None)
+            self._pending_node_meta.pop(item.node_id, None)
+            if isinstance(item, _FileNodeItem):
+                p_str = item.file_path()
+                if p_str:
+                    norm = os.path.normcase(os.path.normpath(p_str))
+                    lst = self._nodes_by_path.get(norm)
+                    if lst and item in lst:
+                        lst.remove(item)
+            self.scene.removeItem(item)
+
+        self._push_undo(
+            {
+                "kind": "delete_items",
+                "nodes": node_snaps,
+                "edges": edge_snaps,
+                "groups": group_snaps,
+            }
+        )
+        self._relayout_rework_edges()
+        self._layout_edge_labels()
+        self._sync_empty_visibility()
+        removed_count = len(node_snaps) + len(group_snaps) + (len(sel_edges) if not sel_nodes else 0)
+        parts = []
+        if node_snaps:
+            parts.append(f"{len(node_snaps)} node(s)")
+        if group_snaps:
+            parts.append(f"{len(group_snaps)} group(s)")
+        self._emit_status_hint(extra=f"Removed {', '.join(parts) or 'items'} from canvas (Ctrl+Z to undo)")
         return removed_count
 
-    def undo(self) -> bool:
-        """Undo the last connection action (add, delete, or reconnect)."""
-        if not self._undo_stack:
-            self._emit_status_hint(extra="Nothing to undo")
-            return False
-        act = self._undo_stack.pop()
-        kind = act.get("kind")
-        if kind == "add_edge":
-            ed = act["edge"]
-            eid = str(ed["id"])
-            self.store.delete_workflow_edge(eid)
-            edge = self._edges_by_id.get(eid)
-            if edge is not None:
-                self._unregister_edge_item(edge)
-            self._emit_status_hint(extra="Undid connection")
-            return True
-        if kind == "delete_edges":
-            eff, c = _current_palette_colors()
-            restored = 0
-            for ed in act.get("edges", []):
-                src = self._nodes_by_id.get(str(ed["source_node_id"]))
-                tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
-                if src is None or tgt is None:
-                    continue
-                saved, ok = self.store.add_workflow_edge(
-                    self._workflow_id,
-                    src.node_id,
-                    tgt.node_id,
-                    source_port=str(ed.get("source_port") or "out"),
-                    target_port=str(ed.get("target_port") or "in"),
-                    edge_id=str(ed["id"]),
-                    label=str(ed.get("label") or ""),
-                    note=str(ed.get("note") or ""),
-                )
-                if ok and saved is not None:
-                    self._register_edge_item(_WorkflowEdgeItem(saved, src, tgt, theme_eff=eff, colors=c))
-                    restored += 1
-            self._layout_edge_labels()
-            self._emit_status_hint(extra=f"Restored {restored} connection(s)")
-            return restored > 0
-        if kind == "reconnect_edge":
-            eid = str(act["edge_id"])
-            old_src, old_sp, old_tgt, old_tp = act["old"]
-            updated, ok = self.store.update_workflow_edge_endpoints(
-                eid, old_src, old_tgt, source_port=old_sp, target_port=old_tp
+    def _apply_positions_map(self, pos_map: dict[str, tuple[str, float, float]]) -> None:
+        self._moving_group_members = True
+        try:
+            node_batch: dict[str, tuple[float, float]] = {}
+            for item_id, (kind, x, y) in pos_map.items():
+                if kind == "group":
+                    grp = self._groups_by_id.get(item_id)
+                    if grp is not None:
+                        grp.set_pos_silent(QPointF(x, y))
+                        self.store.update_workflow_group(item_id, x=x, y=y)
+                else:
+                    it = self._nodes_by_id.get(item_id)
+                    if it is not None:
+                        it.setPos(x, y)
+                        node_batch[item_id] = (x, y)
+            if node_batch:
+                self.store.update_workflow_node_positions(node_batch)
+        finally:
+            self._moving_group_members = False
+        self._relayout_rework_edges()
+        self._layout_edge_labels()
+
+    def _restore_snapshot_node(self, ns: dict[str, Any]) -> Any:
+        eff, c = _current_palette_colors()
+        if ns["node_kind"] == "file" and ns.get("file_path"):
+            saved_n, _ok = self.store.add_workflow_file_node(
+                self._workflow_id,
+                ns["file_path"],
+                x=float(ns["x"]),
+                y=float(ns["y"]),
+                allow_duplicate=True,
+                node_id=ns["id"],
             )
-            edge = self._edges_by_id.get(eid)
-            if ok and updated is not None and edge is not None:
-                self._apply_edge_endpoints_in_scene(edge, old_src, old_tgt)
-                self._layout_edge_labels()
-                self._emit_status_hint(extra="Undid reconnect")
-                return True
-        if kind == "edge_meta":
-            eid = str(act["edge_id"])
-            old_l, old_n = act["old"]
-            edge = self._edges_by_id.get(eid)
-            if edge is None:
-                return False
-            self.store.update_workflow_edge_meta(eid, label=old_l, note=old_n)
-            edge.set_meta(old_l, old_n)
-            self._layout_edge_labels()
-            if self._editing_edge_id == eid:
-                self._loading_edge_panel = True
-                try:
-                    self.ep_label_edit.setText(old_l)
-                    self.ep_note_edit.setPlainText(old_n)
-                    self.ep_saved_lbl.setText("✓ Saved")
-                finally:
-                    self._loading_edge_panel = False
-            self._emit_status_hint(extra="Undid label / note change")
-            return True
-        if kind == "add_node":
-            nid = str(act["node_id"])
-            item = self._nodes_by_id.pop(nid, None)
-            if item is not None:
-                for edge in list(self._edges_by_node.get(nid, [])):
-                    self._unregister_edge_item(edge)
-                self.scene.removeItem(item)
-            self.store.delete_workflow_node(nid)
-            self._sync_empty_visibility()
-            self._emit_status_hint(extra="Undid node add")
-            return True
-        if kind == "delete_node":
-            ns = act["node"]
-            eff, c = _current_palette_colors()
+        else:
             saved_n = self.store.add_workflow_node(
                 self._workflow_id,
                 node_kind=ns["node_kind"],
@@ -3108,55 +3628,304 @@ class WorkflowCanvasPane(QWidget):
                 meta=ns.get("meta") or {},
                 node_id=ns["id"],
             )
-            item = self._create_graphics_node(saved_n, eff, c)
-            self._register_node_item(item)
-            for ed in act.get("edges", []):
+        item = self._create_graphics_node(saved_n, eff, c)
+        self._register_node_item(item)
+        return item
+
+    def _delete_node_id_in_scene(self, nid: str) -> None:
+        item = self._nodes_by_id.pop(nid, None)
+        if item is not None:
+            for edge in list(self._edges_by_node.get(nid, [])):
+                self._unregister_edge_item(edge)
+            if isinstance(item, _FileNodeItem) and item.file_path():
+                norm = os.path.normcase(os.path.normpath(item.file_path()))
+                lst = self._nodes_by_path.get(norm)
+                if lst and item in lst:
+                    lst.remove(item)
+            self.scene.removeItem(item)
+        self.store.delete_workflow_node(nid)
+
+    def _apply_undo_or_redo(self, act: dict[str, Any], *, is_redo: bool) -> bool:
+        eff, c = _current_palette_colors()
+        kind = act.get("kind")
+        if kind == "move_items":
+            target = act["new"] if is_redo else act["old"]
+            self._apply_positions_map(target)
+            self._emit_status_hint(extra="Redid move" if is_redo else "Undid move")
+            return True
+        if kind == "batch_add":
+            if not is_redo:
+                for gid in act.get("group_ids", []):
+                    g = self._groups_by_id.pop(gid, None)
+                    if g is not None:
+                        self.scene.removeItem(g)
+                    self.store.delete_workflow_group(gid)
+                for eid in act.get("edge_ids", []):
+                    e = self._edges_by_id.get(eid)
+                    if e is not None:
+                        self._unregister_edge_item(e)
+                    self.store.delete_workflow_edge(eid)
+                for nid in act.get("node_ids", []):
+                    self._delete_node_id_in_scene(nid)
+                self._sync_empty_visibility()
+                self._emit_status_hint(extra="Undid paste / duplicate")
+            else:
+                for ns in act.get("nodes", []):
+                    self._restore_snapshot_node(ns)
+                for es in act.get("edges", []):
+                    src = self._nodes_by_id.get(str(es["source_node_id"]))
+                    tgt = self._nodes_by_id.get(str(es["target_node_id"]))
+                    if src and tgt:
+                        se, ok = self.store.add_workflow_edge(
+                            self._workflow_id, src.node_id, tgt.node_id,
+                            source_port=str(es.get("source_port") or "out"),
+                            target_port=str(es.get("target_port") or "in"),
+                            edge_id=str(es["id"]),
+                            label=str(es.get("label") or ""),
+                            note=str(es.get("note") or ""),
+                        )
+                        if ok and se:
+                            self._register_edge_item(_WorkflowEdgeItem(se, src, tgt, theme_eff=eff, colors=c))
+                for gs in act.get("groups", []):
+                    gd = self.store.add_workflow_group(
+                        self._workflow_id, title=gs["title"], color=gs.get("color", "#0078D4"),
+                        x=float(gs["x"]), y=float(gs["y"]), width=float(gs["width"]), height=float(gs["height"]),
+                        meta=gs.get("meta") or {}, group_id=gs["id"],
+                    )
+                    self._register_group_item(GroupFrameItem(gd, theme_eff=eff, colors=c))
+                self._relayout_rework_edges()
+                self._layout_edge_labels()
+                self._sync_empty_visibility()
+                self._emit_status_hint(extra="Redid paste / duplicate")
+            return True
+        if kind == "add_group":
+            gd = act["group"]
+            if not is_redo:
+                g = self._groups_by_id.pop(gd["id"], None)
+                if g is not None:
+                    self.scene.removeItem(g)
+                self.store.delete_workflow_group(gd["id"])
+            else:
+                saved = self.store.add_workflow_group(
+                    self._workflow_id, title=gd["title"], color=gd.get("color", "#0078D4"),
+                    x=float(gd["x"]), y=float(gd["y"]), width=float(gd["width"]), height=float(gd["height"]),
+                    meta=parse_meta(gd.get("meta_json")), group_id=gd["id"],
+                )
+                self._register_group_item(GroupFrameItem(saved, theme_eff=eff, colors=c))
+            return True
+        if kind == "delete_groups":
+            if not is_redo:
+                for gs in act.get("groups", []):
+                    saved = self.store.add_workflow_group(
+                        self._workflow_id, title=gs["title"], color=gs.get("color", "#0078D4"),
+                        x=float(gs["x"]), y=float(gs["y"]), width=float(gs["width"]), height=float(gs["height"]),
+                        meta=gs.get("meta") or {}, group_id=gs["id"],
+                    )
+                    self._register_group_item(GroupFrameItem(saved, theme_eff=eff, colors=c))
+            else:
+                for gs in act.get("groups", []):
+                    g = self._groups_by_id.pop(gs["id"], None)
+                    if g is not None:
+                        self.scene.removeItem(g)
+                    self.store.delete_workflow_group(gs["id"])
+            return True
+        if kind == "group_meta":
+            gid = act["group_id"]
+            t, col = act["new"] if is_redo else act["old"]
+            g = self._groups_by_id.get(gid)
+            if g is not None:
+                g.set_group_meta(title=t, color=col)
+            self.store.update_workflow_group(gid, title=t, color=col)
+            return True
+        if kind == "add_edge":
+            ed = act["edge"]
+            eid = str(ed["id"])
+            if not is_redo:
+                self.store.delete_workflow_edge(eid)
+                edge = self._edges_by_id.get(eid)
+                if edge is not None:
+                    self._unregister_edge_item(edge)
+            else:
                 src = self._nodes_by_id.get(str(ed["source_node_id"]))
                 tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
-                if src is not None and tgt is not None:
+                if src and tgt:
                     se, ok = self.store.add_workflow_edge(
-                        self._workflow_id,
-                        src.node_id,
-                        tgt.node_id,
+                        self._workflow_id, src.node_id, tgt.node_id,
                         source_port=str(ed.get("source_port") or "out"),
                         target_port=str(ed.get("target_port") or "in"),
-                        edge_id=str(ed["id"]),
-                        label=str(ed.get("label") or ""),
-                        note=str(ed.get("note") or ""),
+                        edge_id=eid, label=str(ed.get("label") or ""), note=str(ed.get("note") or ""),
                     )
-                    if ok and se is not None:
+                    if ok and se:
                         self._register_edge_item(_WorkflowEdgeItem(se, src, tgt, theme_eff=eff, colors=c))
             self._relayout_rework_edges()
             self._layout_edge_labels()
+            return True
+        if kind == "delete_edges":
+            if not is_redo:
+                for ed in act.get("edges", []):
+                    src = self._nodes_by_id.get(str(ed["source_node_id"]))
+                    tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
+                    if src and tgt:
+                        saved, ok = self.store.add_workflow_edge(
+                            self._workflow_id, src.node_id, tgt.node_id,
+                            source_port=str(ed.get("source_port") or "out"),
+                            target_port=str(ed.get("target_port") or "in"),
+                            edge_id=str(ed["id"]), label=str(ed.get("label") or ""), note=str(ed.get("note") or ""),
+                        )
+                        if ok and saved:
+                            self._register_edge_item(_WorkflowEdgeItem(saved, src, tgt, theme_eff=eff, colors=c))
+            else:
+                for ed in act.get("edges", []):
+                    eid = str(ed["id"])
+                    self.store.delete_workflow_edge(eid)
+                    edge = self._edges_by_id.get(eid)
+                    if edge is not None:
+                        self._unregister_edge_item(edge)
+            self._relayout_rework_edges()
+            self._layout_edge_labels()
+            return True
+        if kind == "reconnect_edge":
+            eid = str(act["edge_id"])
+            src_id, sp, tgt_id, tp = act["new"] if is_redo else act["old"]
+            updated, ok = self.store.update_workflow_edge_endpoints(eid, src_id, tgt_id, source_port=sp, target_port=tp)
+            edge = self._edges_by_id.get(eid)
+            if ok and updated and edge:
+                self._apply_edge_endpoints_in_scene(edge, src_id, tgt_id)
+                self._relayout_rework_edges()
+                self._layout_edge_labels()
+                return True
+            return False
+        if kind == "edge_meta":
+            eid = str(act["edge_id"])
+            nl, nn = act["new"] if is_redo else act["old"]
+            edge = self._edges_by_id.get(eid)
+            if edge is None:
+                return False
+            self.store.update_workflow_edge_meta(eid, label=nl, note=nn)
+            edge.set_meta(nl, nn)
+            self._layout_edge_labels()
+            if self._editing_edge_id == eid:
+                self._loading_edge_panel = True
+                try:
+                    self.ep_label_edit.setText(nl)
+                    self.ep_note_edit.setPlainText(nn)
+                    self.ep_saved_lbl.setText("✓ Saved")
+                finally:
+                    self._loading_edge_panel = False
+            return True
+        if kind == "add_node":
+            nid = str(act["node_id"])
+            if not is_redo:
+                if nid in self._nodes_by_id:
+                    act.setdefault("snapshot", self._snapshot_node_full(self._nodes_by_id[nid]))
+                self._delete_node_id_in_scene(nid)
+            elif "snapshot" in act:
+                self._restore_snapshot_node(act["snapshot"])
             self._sync_empty_visibility()
-            self._emit_status_hint(extra=f"Restored '{item.title()}'")
+            return True
+        if kind == "delete_items":
+            if not is_redo:
+                for ns in act.get("nodes", []):
+                    self._restore_snapshot_node(ns)
+                for es in act.get("edges", []):
+                    src = self._nodes_by_id.get(str(es["source_node_id"]))
+                    tgt = self._nodes_by_id.get(str(es["target_node_id"]))
+                    if src and tgt:
+                        se, ok = self.store.add_workflow_edge(
+                            self._workflow_id, src.node_id, tgt.node_id,
+                            source_port=str(es.get("source_port") or "out"),
+                            target_port=str(es.get("target_port") or "in"),
+                            edge_id=str(es["id"]),
+                            label=str(es.get("label") or ""),
+                            note=str(es.get("note") or ""),
+                        )
+                        if ok and se:
+                            self._register_edge_item(_WorkflowEdgeItem(se, src, tgt, theme_eff=eff, colors=c))
+                for gs in act.get("groups", []):
+                    gd = self.store.add_workflow_group(
+                        self._workflow_id, title=gs["title"], color=gs.get("color", "#0078D4"),
+                        x=float(gs["x"]), y=float(gs["y"]), width=float(gs["width"]), height=float(gs["height"]),
+                        meta=gs.get("meta") or {}, group_id=gs["id"],
+                    )
+                    self._register_group_item(GroupFrameItem(gd, theme_eff=eff, colors=c))
+                self._emit_status_hint(extra="Undid delete")
+            else:
+                for gs in act.get("groups", []):
+                    g = self._groups_by_id.pop(gs["id"], None)
+                    if g is not None:
+                        self.scene.removeItem(g)
+                    self.store.delete_workflow_group(gs["id"])
+                for es in act.get("edges", []):
+                    eid = str(es["id"])
+                    e = self._edges_by_id.get(eid)
+                    if e is not None:
+                        self._unregister_edge_item(e)
+                    self.store.delete_workflow_edge(eid)
+                for ns in act.get("nodes", []):
+                    self._delete_node_id_in_scene(ns["id"])
+                self._emit_status_hint(extra="Redid delete")
+            self._relayout_rework_edges()
+            self._layout_edge_labels()
+            self._sync_empty_visibility()
+            return True
+        if kind == "delete_node":
+            ns = act["node"]
+            if not is_redo:
+                self._restore_snapshot_node(ns)
+                for ed in act.get("edges", []):
+                    src = self._nodes_by_id.get(str(ed["source_node_id"]))
+                    tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
+                    if src and tgt:
+                        se, ok = self.store.add_workflow_edge(
+                            self._workflow_id, src.node_id, tgt.node_id,
+                            source_port=str(ed.get("source_port") or "out"),
+                            target_port=str(ed.get("target_port") or "in"),
+                            edge_id=str(ed["id"]), label=str(ed.get("label") or ""), note=str(ed.get("note") or ""),
+                        )
+                        if ok and se:
+                            self._register_edge_item(_WorkflowEdgeItem(se, src, tgt, theme_eff=eff, colors=c))
+            else:
+                self._delete_node_id_in_scene(ns["id"])
+            self._relayout_rework_edges()
+            self._layout_edge_labels()
+            self._sync_empty_visibility()
             return True
         if kind == "node_meta":
             nid = str(act["node_id"])
-            old = act["old"]
+            st = act["new"] if is_redo else act["old"]
             item = self._nodes_by_id.get(nid)
             if not isinstance(item, (StepNodeItem, StickyNodeItem)):
                 return False
             self.store.update_workflow_node_meta(
-                nid,
-                title=old["title"],
-                note=old["note"],
-                color=old["color"],
-                step_kind=old["step_kind"],
-                meta=old["meta"],
+                nid, title=st["title"], note=st["note"], color=st["color"], step_kind=st["step_kind"], meta=st["meta"]
             )
-            item.set_meta(
-                title=old["title"],
-                note=old["note"],
-                color=old["color"],
-                step_kind=old["step_kind"],
-                meta=old["meta"],
-            )
+            item.set_meta(title=st["title"], note=st["note"], color=st["color"], step_kind=st["step_kind"], meta=st["meta"])
             if self._editing_node_id == nid:
                 self._load_node_panel(item)
-            self._emit_status_hint(extra="Undid step / note edit")
             return True
         return False
+
+    def undo(self) -> bool:
+        """Undo the last canvas action and push it onto redo stack (Ctrl+Z)."""
+        if not self._undo_stack:
+            self._emit_status_hint(extra="Nothing to undo")
+            return False
+        act = self._undo_stack.pop()
+        ok = self._apply_undo_or_redo(act, is_redo=False)
+        if ok:
+            self._redo_stack.append(act)
+        return ok
+
+    def redo(self) -> bool:
+        """Redo the last undone canvas action (Ctrl+Y / Ctrl+Shift+Z)."""
+        if not self._redo_stack:
+            self._emit_status_hint(extra="Nothing to redo")
+            return False
+        act = self._redo_stack.pop()
+        ok = self._apply_undo_or_redo(act, is_redo=True)
+        if ok:
+            self._undo_stack.append(act)
+        return ok
 
     def _show_node_context_menu(self, node_id: str, global_pos) -> None:
         item = self._nodes_by_id.get(node_id)
@@ -3313,22 +4082,24 @@ class WorkflowCanvasPane(QWidget):
                 self.store.update_workflow_node_positions(batch)
             except Exception:
                 pass
+        if self._pending_group_positions:
+            gbatch = dict(self._pending_group_positions)
+            self._pending_group_positions.clear()
+            for gid, (gx, gy) in gbatch.items():
+                try:
+                    self.store.update_workflow_group(gid, x=gx, y=gy)
+                except Exception:
+                    pass
 
     def close_canvas(self) -> None:
         self.flush_save()
         self.closed.emit()
 
-    def contextMenuEvent(self, event) -> None:  # noqa: N802
-        scene_pos = self.mapToScene(event.pos())
-        if self.scene().itemAt(scene_pos, self.transform()) is None:
-            self.canvas_context_menu_requested.emit(scene_pos, event.globalPos())
-            event.accept()
-            return
-        super().contextMenuEvent(event)
-
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
         mods = event.modifiers()
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         if key == Qt.Key.Key_Escape:
             if self.label_popup.isVisible():
                 self.label_popup.cancel()
@@ -3345,11 +4116,35 @@ class WorkflowCanvasPane(QWidget):
             if self.delete_selected_nodes() > 0:
                 event.accept()
                 return
-        if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_Z:
+        if has_ctrl and has_shift and key == Qt.Key.Key_Z:
+            self.redo()
+            event.accept()
+            return
+        if has_ctrl and key == Qt.Key.Key_Z:
             self.undo()
             event.accept()
             return
-        if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_V:
+        if has_ctrl and key == Qt.Key.Key_Y:
+            self.redo()
+            event.accept()
+            return
+        if has_ctrl and key == Qt.Key.Key_A:
+            self.select_all()
+            event.accept()
+            return
+        if has_ctrl and key == Qt.Key.Key_C:
+            self.copy_selected()
+            event.accept()
+            return
+        if has_ctrl and key == Qt.Key.Key_D:
+            self.duplicate_selected()
+            event.accept()
+            return
+        if has_ctrl and key == Qt.Key.Key_G:
+            self.group_selected_dialog()
+            event.accept()
+            return
+        if has_ctrl and key == Qt.Key.Key_V:
             self.paste_from_clipboard()
             event.accept()
             return

@@ -491,3 +491,170 @@ class StickyNodeItem(QGraphicsObject):
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         self.context_menu_requested.emit(self.node_id, event.screenPos())
         event.accept()
+
+
+class GroupFrameItem(QGraphicsObject):
+    """Named dashed container frame that moves all member nodes together (matches approved layout)."""
+
+    moved_delta = Signal(str, float, float)  # (group_id, dx, dy)
+    position_changed = Signal(str, float, float)
+    context_menu_requested = Signal(str, object)
+    rename_requested = Signal(str)
+
+    def __init__(
+        self,
+        group_data: dict[str, Any],
+        *,
+        theme_eff: str = "dark",
+        colors: dict[str, str] | None = None,
+        parent: QGraphicsItem | None = None,
+    ):
+        super().__init__(parent)
+        self.group_id = str(group_data["id"])
+        self._title = str(group_data.get("title") or "Group")
+        self._color = str(group_data.get("color") or "#0078D4")
+        self._width = max(140.0, float(group_data.get("width", 320.0) or 320.0))
+        self._height = max(110.0, float(group_data.get("height", 180.0) or 180.0))
+        self._meta = parse_meta(group_data.get("meta_json"))
+        self._theme_eff = theme_eff
+        self._colors = colors or theme_colors("dark")
+        self._hovered = False
+        self._suppress_pos_signal = True
+        self._last_pos = QPointF(float(group_data.get("x", 0.0) or 0.0), float(group_data.get("y", 0.0) or 0.0))
+
+        self.setFlags(
+            QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+            | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+            | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
+        )
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setZValue(-1.0)
+        self.setPos(self._last_pos)
+        self.setToolTip(f"Group: {self._title} · Drag to move all grouped items together")
+        self._suppress_pos_signal = False
+
+    def title(self) -> str:
+        return self._title
+
+    def color(self) -> str:
+        return self._color
+
+    def size(self) -> tuple[float, float]:
+        return self._width, self._height
+
+    def meta(self) -> dict[str, Any]:
+        return dict(self._meta)
+
+    def member_ids(self) -> list[str]:
+        raw = self._meta.get("node_ids")
+        if not isinstance(raw, list):
+            return []
+        return [str(x) for x in raw if x]
+
+    def set_group_meta(
+        self,
+        *,
+        title: str | None = None,
+        color: str | None = None,
+        width: float | None = None,
+        height: float | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        self.prepareGeometryChange()
+        if title is not None:
+            self._title = str(title)
+        if color is not None and color.strip():
+            self._color = color.strip()
+        if width is not None:
+            self._width = max(140.0, float(width))
+        if height is not None:
+            self._height = max(110.0, float(height))
+        if meta is not None:
+            self._meta = dict(meta)
+        self.setToolTip(f"Group: {self._title} · Drag to move all grouped items together")
+        self.update()
+
+    def set_pos_silent(self, pos: QPointF) -> None:
+        self._suppress_pos_signal = True
+        try:
+            self._last_pos = QPointF(pos)
+            self.setPos(pos)
+        finally:
+            self._suppress_pos_signal = False
+
+    def apply_theme(self, theme_eff: str, colors: dict[str, str]) -> None:
+        self._theme_eff = theme_eff
+        self._colors = colors
+        self.update()
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return QRectF(-6.0, -6.0, self._width + 12.0, self._height + 12.0)
+
+    def paint(self, painter: QPainter, _option, _widget=None) -> None:  # noqa: N802
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        accent = QColor(self._color)
+        is_dark = self._theme_eff == "dark"
+        selected = self.isSelected()
+        rect = QRectF(0.0, 0.0, self._width, self._height)
+
+        fill = QColor(accent.red(), accent.green(), accent.blue(), 26 if is_dark else 20)
+        pen = QPen(
+            QColor("#4FC1FF" if selected else accent.name()),
+            2.2 if selected else (1.6 if self._hovered else 1.3),
+            Qt.PenStyle.DashLine,
+        )
+        pen.setDashPattern([6.0, 4.0])
+        painter.setBrush(fill)
+        painter.setPen(pen)
+        painter.drawRoundedRect(rect, 12.0, 12.0)
+
+        # Header label inside top-left
+        hf = QFont("Segoe UI", 8)
+        hf.setBold(True)
+        painter.setFont(hf)
+        painter.setPen(accent if is_dark else accent.darker(135))
+        hdr_txt = f"GROUP: {self._title}"
+        elided = QFontMetrics(hf).elidedText(hdr_txt, Qt.TextElideMode.ElideRight, int(max(60, self._width - 28)))
+        painter.drawText(
+            QRectF(14.0, 8.0, self._width - 28.0, 20.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
+        painter.restore()
+
+    def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:  # noqa: N802
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            new_pos = QPointF(value)
+            if not self._suppress_pos_signal:
+                dx = new_pos.x() - self._last_pos.x()
+                dy = new_pos.y() - self._last_pos.y()
+                self._last_pos = new_pos
+                if abs(dx) > 1e-4 or abs(dy) > 1e-4:
+                    self.moved_delta.emit(self.group_id, dx, dy)
+                    self.position_changed.emit(self.group_id, float(new_pos.x()), float(new_pos.y()))
+            else:
+                self._last_pos = new_pos
+        return super().itemChange(change, value)
+
+    def hoverEnterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.rename_requested.emit(self.group_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self.context_menu_requested.emit(self.group_id, event.screenPos())
+        event.accept()

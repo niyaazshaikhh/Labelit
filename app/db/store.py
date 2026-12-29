@@ -1461,6 +1461,15 @@ class DataStore:
                     (workspace_id,),
                 ).fetchall()
             ],
+            "workflow_groups": [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT wg.* FROM workflow_groups wg "
+                    "JOIN workflows w ON w.id = wg.workflow_id "
+                    "WHERE w.workspace_id = ?",
+                    (workspace_id,),
+                ).fetchall()
+            ],
             "was_active": prev_active == workspace_id,
             "prev_active_id": prev_active,
         }
@@ -1572,6 +1581,24 @@ class DataStore:
                     we.get("updated_at") or utc_now_iso(),
                 ),
             )
+        for wg in snapshot.get("workflow_groups", []):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO workflow_groups("
+                "id, workflow_id, title, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wg["id"],
+                    wg["workflow_id"],
+                    wg.get("title", "Group"),
+                    wg.get("color", "#0078D4"),
+                    float(wg.get("x", 0.0)),
+                    float(wg.get("y", 0.0)),
+                    float(wg.get("width", 320.0)),
+                    float(wg.get("height", 180.0)),
+                    wg.get("meta_json", "{}"),
+                    wg.get("updated_at") or utc_now_iso(),
+                ),
+            )
         self.conn.commit()
         if snapshot.get("was_active", True):
             self.set_meta("active_workspace_id", ws_id)
@@ -1644,6 +1671,22 @@ class DataStore:
         self.conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_edges_unique "
             "ON workflow_edges(workflow_id, source_node_id, source_port, target_node_id, target_port)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS workflow_groups ("
+            "id TEXT PRIMARY KEY, "
+            "workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE, "
+            "title TEXT NOT NULL DEFAULT 'Group', "
+            "color TEXT NOT NULL DEFAULT '#0078D4', "
+            "x REAL NOT NULL DEFAULT 0, "
+            "y REAL NOT NULL DEFAULT 0, "
+            "width REAL NOT NULL DEFAULT 320, "
+            "height REAL NOT NULL DEFAULT 180, "
+            "meta_json TEXT NOT NULL DEFAULT '{}', "
+            "updated_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_groups_wf ON workflow_groups(workflow_id)"
         )
 
     @staticmethod
@@ -1752,17 +1795,20 @@ class DataStore:
         *,
         x: float = 0.0,
         y: float = 0.0,
+        allow_duplicate: bool = False,
+        node_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Register file path (read-only!) and add a file node if not already on this workflow.
+        """Register file path (read-only!) and add a file node.
 
         Returns `(node_dict, created_bool)`. Never modifies or copies the original file.
         """
         rec = self.get_or_register_file(file_path, compute_hash=False)
-        existing = self.find_workflow_node_by_ref(workflow_id, "file", str(rec["id"]))
-        if existing is not None:
-            existing["file_record"] = rec
-            return existing, False
-        nid = str(uuid.uuid4())
+        if not allow_duplicate:
+            existing = self.find_workflow_node_by_ref(workflow_id, "file", str(rec["id"]))
+            if existing is not None:
+                existing["file_record"] = rec
+                return existing, False
+        nid = node_id or str(uuid.uuid4())
         now = utc_now_iso()
         self.conn.execute(
             "INSERT INTO workflow_nodes("
@@ -1983,6 +2029,88 @@ class DataStore:
             (int(limit),),
         ).fetchall()
         return [str(r["label"]).strip() for r in rows if str(r["label"]).strip()]
+
+    def list_workflow_groups(self, workflow_id: str) -> list[dict[str, Any]]:
+        if not workflow_id:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM workflow_groups WHERE workflow_id = ? ORDER BY updated_at ASC, id ASC",
+            (workflow_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_workflow_group(
+        self,
+        workflow_id: str,
+        *,
+        title: str = "Group",
+        color: str = "#0078D4",
+        x: float = 0.0,
+        y: float = 0.0,
+        width: float = 320.0,
+        height: float = 180.0,
+        meta: dict[str, Any] | None = None,
+        group_id: str | None = None,
+    ) -> dict[str, Any]:
+        gid = group_id or str(uuid.uuid4())
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO workflow_groups("
+            "id, workflow_id, title, color, x, y, width, height, meta_json, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                gid,
+                workflow_id,
+                str(title or "Group"),
+                str(color or "#0078D4"),
+                float(x),
+                float(y),
+                float(width),
+                float(height),
+                json.dumps(meta or {}, ensure_ascii=False),
+                now,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_groups WHERE id = ?", (gid,)).fetchone()
+        return dict(row)
+
+    def update_workflow_group(
+        self,
+        group_id: str,
+        *,
+        title: str | None = None,
+        color: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        width: float | None = None,
+        height: float | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        cur = self.conn.execute("SELECT * FROM workflow_groups WHERE id = ?", (group_id,)).fetchone()
+        if cur is None:
+            return None
+        self.conn.execute(
+            "UPDATE workflow_groups SET title=?, color=?, x=?, y=?, width=?, height=?, meta_json=?, updated_at=? WHERE id=?",
+            (
+                str(cur["title"]) if title is None else str(title),
+                str(cur["color"]) if color is None else str(color),
+                float(cur["x"]) if x is None else float(x),
+                float(cur["y"]) if y is None else float(y),
+                float(cur["width"]) if width is None else float(width),
+                float(cur["height"]) if height is None else float(height),
+                str(cur["meta_json"] or "{}") if meta is None else json.dumps(meta, ensure_ascii=False),
+                utc_now_iso(),
+                group_id,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_groups WHERE id = ?", (group_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def delete_workflow_group(self, group_id: str) -> None:
+        self.conn.execute("DELETE FROM workflow_groups WHERE id = ?", (group_id,))
+        self.conn.commit()
 
     def add_workspace_file(self, file_path: str | Path, *, workspace_id: str | None = None) -> dict[str, Any]:
         target_ws = workspace_id or self.get_active_workspace_id()
