@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from app.db.store import JOB_STEP_ROLES, DataStore
 from app.services.thumbnails import ThumbnailService
 from app.ui.icons import lucide_icon
+from app.ui.theme import theme_colors
 from app.ui.visuals import status_shape_icon
 
 
@@ -40,7 +41,10 @@ class GroupsListPane(QWidget):
     def __init__(self, store: DataStore, parent: QWidget | None = None):
         super().__init__(parent)
         self.store = store
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
         self._build_ui()
+        self.apply_theme("dark")
         self.refresh()
 
     def set_store(self, store: DataStore) -> None:
@@ -53,23 +57,37 @@ class GroupsListPane(QWidget):
         layout.setSpacing(6)
 
         btn_row = QHBoxLayout()
-        new_job_btn = QPushButton("Job")
-        new_job_btn.setObjectName("primaryBtn")
-        new_job_btn.setIcon(lucide_icon("briefcase", color="#FFFFFF", size=13))
-        new_job_btn.setToolTip("Create a multi-file job (design, Dai, Punch, Sheet, confirmed)")
-        new_job_btn.clicked.connect(lambda: self._create("job"))
-        new_grp_btn = QPushButton("Group")
-        new_grp_btn.setIcon(lucide_icon("layers", size=13))
-        new_grp_btn.setToolTip("Create a named group of files")
-        new_grp_btn.clicked.connect(lambda: self._create("group"))
-        btn_row.addWidget(new_job_btn)
-        btn_row.addWidget(new_grp_btn)
+        self.new_job_btn = QPushButton("Job")
+        self.new_job_btn.setObjectName("primaryBtn")
+        self.new_job_btn.setIcon(lucide_icon("briefcase", color="#FFFFFF", size=13))
+        self.new_job_btn.setToolTip("Create a multi-file job (design, Dai, Punch, Sheet, confirmed)")
+        self.new_job_btn.clicked.connect(lambda: self._create("job"))
+        self.new_grp_btn = QPushButton("Group")
+        self.new_grp_btn.setToolTip("Create a named group of files")
+        self.new_grp_btn.clicked.connect(lambda: self._create("group"))
+        btn_row.addWidget(self.new_job_btn)
+        btn_row.addWidget(self.new_grp_btn)
         layout.addLayout(btn_row)
 
         self.list_widget = QListWidget()
         self.list_widget.itemClicked.connect(self._on_clicked)
         self.list_widget.itemDoubleClicked.connect(self._on_clicked)
         layout.addWidget(self.list_widget, 1)
+
+    def apply_theme(self, eff: str) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        c = theme_colors(self._eff_theme)
+        self._colors = c
+        self.new_job_btn.setIcon(lucide_icon("briefcase", color="#FFFFFF", size=13))
+        self.new_grp_btn.setIcon(lucide_icon("layers", color=c["text"], size=13))
+        for i in range(self.list_widget.count()):
+            it = self.list_widget.item(i)
+            if it is None or not it.data(Qt.ItemDataRole.UserRole):
+                continue
+            is_job = bool(it.data(Qt.ItemDataRole.UserRole + 1))
+            it.setIcon(
+                lucide_icon("briefcase" if is_job else "layers", color=c["link_fg"] if is_job else c["muted"], size=13)
+            )
 
     def refresh(self) -> None:
         current_id = self.selected_group_id()
@@ -80,11 +98,13 @@ class GroupsListPane(QWidget):
             tip.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_widget.addItem(tip)
             return
+        c = self._colors
         for g in g_rows:
             is_job = g["kind"] == "job"
-            ic = lucide_icon("briefcase" if is_job else "layers", color="#4DAAFC" if is_job else "#8B8B8B", size=13)
+            ic = lucide_icon("briefcase" if is_job else "layers", color=c["link_fg"] if is_job else c["muted"], size=13)
             item = QListWidgetItem(ic, f"{g['name']}  ({g['member_count']})")
             item.setData(Qt.ItemDataRole.UserRole, g["id"])
+            item.setData(Qt.ItemDataRole.UserRole + 1, is_job)
             kind_lbl = "Job" if is_job else "Group"
             tip_lines = [f"{kind_lbl} · {g['member_count']} file(s)"]
             if g["client_brand"]:
@@ -146,6 +166,8 @@ class JobBoardPane(QWidget):
         self._group_id: str | None = None
         self._loading = False
         self._dirty = False
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
 
         self._autosave = QTimer(self)
         self._autosave.setSingleShot(True)
@@ -153,6 +175,7 @@ class JobBoardPane(QWidget):
         self._autosave.timeout.connect(self.flush_save)
 
         self._build_ui()
+        self.apply_theme("dark")
 
     def set_store(self, store: DataStore) -> None:
         self.store = store
@@ -250,6 +273,20 @@ class JobBoardPane(QWidget):
 
         self._set_enabled(False)
 
+    def apply_theme(self, eff: str) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        c = theme_colors(self._eff_theme)
+        self._colors = c
+        self.open_ws_btn.setIcon(lucide_icon("external-link", color=c["text"], size=13))
+        self.open_wf_btn.setIcon(lucide_icon("workflow", color=c["text"], size=13))
+        self.add_sel_btn.setIcon(lucide_icon("plus", color="#FFFFFF", size=13))
+        self.browse_btn.setIcon(lucide_icon("folder-open", color=c["text"], size=14))
+        self.delete_btn.setIcon(lucide_icon("trash", color=c["text"], size=14))
+        for btn in self.cards_container.findChildren(QPushButton):
+            ico = btn.property("jbIcon")
+            if ico:
+                btn.setIcon(lucide_icon(str(ico), color=c["text"], size=13))
+
     def _set_enabled(self, enabled: bool) -> None:
         for w in (
             self.name_edit,
@@ -304,8 +341,6 @@ class JobBoardPane(QWidget):
         finally:
             self._loading = False
 
-        if g["member_count"] == 0:
-            pass
         items = self.store.get_group_items(self._group_id)
         if not items:
             empty = QLabel("No files yet — add selected files or browse.")
@@ -372,13 +407,15 @@ class JobBoardPane(QWidget):
         btn_row.addStretch()
         open_btn = QPushButton()
         open_btn.setObjectName("iconBtn")
-        open_btn.setIcon(lucide_icon("external-link", size=13))
+        open_btn.setProperty("jbIcon", "external-link")
+        open_btn.setIcon(lucide_icon("external-link", color=self._colors["text"], size=13))
         open_btn.setFixedSize(26, 24)
         open_btn.setToolTip("Open file")
         open_btn.clicked.connect(lambda _c=False, f=fid: self.open_file_requested.emit(f))
         rem_btn = QPushButton()
         rem_btn.setObjectName("iconBtn")
-        rem_btn.setIcon(lucide_icon("x", size=13))
+        rem_btn.setProperty("jbIcon", "x")
+        rem_btn.setIcon(lucide_icon("x", color=self._colors["text"], size=13))
         rem_btn.setFixedSize(26, 24)
         rem_btn.setToolTip("Remove from job / group (original file untouched)")
         rem_btn.clicked.connect(lambda _c=False, f=fid: self._remove_file(f))

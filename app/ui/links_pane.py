@@ -34,6 +34,7 @@ from app.ui.dialog_base import (
     show_warning,
 )
 from app.ui.icons import lucide_icon
+from app.ui.theme import theme_colors
 
 
 class AddLinkDialog(StyledDialog):
@@ -129,7 +130,10 @@ class LinksPane(QWidget):
         super().__init__(parent)
         self.store = store
         self._file_id: str | None = None
+        self._eff_theme = "dark"
+        self._colors = theme_colors("dark")
         self._build_ui()
+        self.apply_theme("dark")
 
     def set_store(self, store: DataStore) -> None:
         self.store = store
@@ -148,7 +152,7 @@ class LinksPane(QWidget):
         lay.setSpacing(10)
 
         # Jobs / Groups box
-        jg_box = QGroupBox("Jobs & Groups")
+        jg_box = QGroupBox("Jobs && Groups")
         jg_lay = QVBoxLayout(jg_box)
         self.groups_list = QListWidget()
         self.groups_list.setMaximumHeight(130)
@@ -221,6 +225,24 @@ class LinksPane(QWidget):
 
         self.set_file(None)
 
+    def apply_theme(self, eff: str) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        c = theme_colors(self._eff_theme)
+        self._colors = c
+        self.add_to_grp_btn.setIcon(lucide_icon("briefcase", color=c["text"], size=13))
+        self.add_link_btn.setIcon(lucide_icon("link", color="#FFFFFF", size=13))
+        self.del_link_btn.setIcon(lucide_icon("trash", color=c["text"], size=13))
+        self.open_mention_btn.setIcon(lucide_icon("external-link", color=c["text"], size=13))
+        self.copy_mention_note_btn.setIcon(lucide_icon("copy", color=c["text"], size=13))
+        for i in range(self.groups_list.count()):
+            it = self.groups_list.item(i)
+            if it is None or not it.data(Qt.ItemDataRole.UserRole):
+                continue
+            is_job = bool(it.data(Qt.ItemDataRole.UserRole + 1))
+            it.setIcon(
+                lucide_icon("briefcase" if is_job else "layers", color=c["link_fg"] if is_job else c["muted"], size=13)
+            )
+
     def set_file(self, file_id: str | None) -> None:
         self._file_id = file_id
         enabled = file_id is not None
@@ -250,13 +272,15 @@ class LinksPane(QWidget):
             tip = QListWidgetItem("Not in any job or group yet.")
             tip.setFlags(Qt.ItemFlag.NoItemFlags)
             self.groups_list.addItem(tip)
+        c = self._colors
         for g in groups:
             is_job = g["kind"] == "job"
             step = JOB_STEP_LABEL_MAP.get(g.get("step_role") or "", "")
             step_txt = f"  ·  {step}" if step and step != "Unassigned" else ""
-            ic = lucide_icon("briefcase" if is_job else "layers", color="#4DAAFC" if is_job else "#8B8B8B", size=13)
+            ic = lucide_icon("briefcase" if is_job else "layers", color=c["link_fg"] if is_job else c["muted"], size=13)
             item = QListWidgetItem(ic, f"{g['name']}{step_txt}")
             item.setData(Qt.ItemDataRole.UserRole, g["id"])
+            item.setData(Qt.ItemDataRole.UserRole + 1, is_job)
             item.setToolTip(f"{'Job' if is_job else 'Group'}{step_txt}")
             self.groups_list.addItem(item)
 

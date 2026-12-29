@@ -1805,6 +1805,14 @@ class MainWindow(QMainWindow):
                 self.workspace.apply_theme(eff)
             if hasattr(self, "explorer_header"):
                 self.explorer_header.apply_icons(colors["muted"], colors["text"])
+            if hasattr(self, "search_pane"):
+                self.search_pane.apply_theme(eff)
+            if hasattr(self, "groups_list"):
+                self.groups_list.apply_theme(eff)
+            if hasattr(self, "job_board"):
+                self.job_board.apply_theme(eff)
+            if hasattr(self, "links_pane"):
+                self.links_pane.apply_theme(eff)
             if hasattr(self, "home_layout_action"):
                 ic_sz = max(12, int(round(14 * ui_scale)))
                 self.home_layout_action.setIcon(lucide_icon("house", size=ic_sz))
