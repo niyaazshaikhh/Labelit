@@ -1466,6 +1466,7 @@ class WorkflowCanvasPane(QWidget):
     workflow_changed = Signal(str)  # workflow_id
     minimap_toggled = Signal(bool)
     file_data_changed = Signal(str)  # file_id — keeps Explorer/Workspace synced when edited or relinked
+    open_job_requested = Signal(str)  # job_id — jumps straight to linked Job in Job Board
 
     def __init__(
         self,
@@ -1501,6 +1502,9 @@ class WorkflowCanvasPane(QWidget):
         self._moving_group_members = False
         self._snap_enabled = False
         self._pending_group_positions: dict[str, tuple[float, float]] = {}
+        self._deleted_workflow_stack: list[dict[str, Any]] = []
+        self._loading_wf_combo = False
+        self._linked_job_id: str = ""
         self._sources_open = True
         self._sources_mode = "workspace"
         self._drawer_items_by_path: dict[str, list[QListWidgetItem]] = {}
@@ -1586,9 +1590,33 @@ class WorkflowCanvasPane(QWidget):
         self.wf_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tb.addWidget(self.wf_icon_lbl)
 
+        self.wf_combo = QComboBox()
+        self.wf_combo.setMinimumWidth(155)
+        self.wf_combo.setMaximumWidth(260)
+        self.wf_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.wf_combo.setFixedHeight(28)
+        self.wf_combo.setToolTip("Switch between workflows in this workspace")
+        self.wf_combo.currentIndexChanged.connect(self._on_wf_combo_changed)
+        tb.addWidget(self.wf_combo)
+
+        self.wf_menu_btn = QPushButton()
+        self.wf_menu_btn.setObjectName("iconBtn")
+        self.wf_menu_btn.setFixedSize(26, 26)
+        self.wf_menu_btn.setToolTip("Workflow actions: New, Template, Rename, Duplicate, Link Job, Delete")
+        self.wf_menu_btn.clicked.connect(self._show_workflow_actions_menu)
+        tb.addWidget(self.wf_menu_btn)
+
+        self.job_pill_btn = QPushButton()
+        self.job_pill_btn.setObjectName("iconBtn")
+        self.job_pill_btn.setFixedHeight(24)
+        self.job_pill_btn.setVisible(False)
+        self.job_pill_btn.setToolTip("Open linked Job")
+        self.job_pill_btn.clicked.connect(self._on_job_pill_clicked)
+        tb.addWidget(self.job_pill_btn)
+
+        # Compatibility label kept hidden so existing references never fail
         self.wf_title_lbl = QLabel("Main Workflow")
-        self.wf_title_lbl.setStyleSheet("font-size: 9.5pt; font-weight: 600;")
-        tb.addWidget(self.wf_title_lbl)
+        self.wf_title_lbl.setVisible(False)
 
         sep1 = QFrame()
         sep1.setFrameShape(QFrame.Shape.VLine)
@@ -2166,6 +2194,8 @@ class WorkflowCanvasPane(QWidget):
         accent = "#4FC1FF" if eff == "dark" else "#0066CC"
         self.drawer_toggle_btn.setIcon(lucide_icon("panel-left", color=text, size=15))
         self.wf_icon_lbl.setPixmap(lucide_pixmap("workflow", color=accent, size=18))
+        self.wf_menu_btn.setIcon(lucide_icon("ellipsis", color=text, size=15))
+        self.job_pill_btn.setIcon(lucide_icon("briefcase", color=accent, size=13))
         self.select_btn.setIcon(lucide_icon("mouse-pointer-2", color=text, size=14))
         self.pan_btn.setIcon(lucide_icon("hand", color=text, size=14))
         self.add_btn.setIcon(lucide_icon("plus", color=accent, size=14))
@@ -4084,15 +4114,29 @@ class WorkflowCanvasPane(QWidget):
                 pass
 
     def open_for_workspace(self, workspace_id: str, workspace_name: str | None = None) -> dict[str, Any]:
-        """Load (or create) the default workflow for a workspace, its viewport, nodes, and edges."""
+        """Load (or create) the default workflow for a workspace, keeping existing workflows first."""
         self.flush_save()
         wf = self.store.get_or_create_default_workflow(workspace_id, name=workspace_name)
-        self._workspace_id = workspace_id
+        return self._load_workflow_record(wf, fallback_name=workspace_name)
+
+    def open_workflow_by_id(self, workflow_id: str) -> dict[str, Any] | None:
+        """Open a specific named workflow directly by ID (flushing any pending edits first)."""
+        self.flush_save()
+        wf = self.store.get_workflow(workflow_id)
+        if wf is None:
+            return None
+        return self._load_workflow_record(wf)
+
+    def _load_workflow_record(self, wf: dict[str, Any], *, fallback_name: str | None = None) -> dict[str, Any]:
+        self._workspace_id = str(wf["workspace_id"])
         self._workflow_id = str(wf["id"])
+        self._linked_job_id = str(wf.get("job_id") or "")
         self._undo_stack.clear()
-        display_name = (workspace_name or str(wf.get("name") or "") or "Main Workflow").strip()
+        display_name = (str(wf.get("name") or "") or fallback_name or "Main Workflow").strip()
         self._workflow_name = display_name
         self.wf_title_lbl.setText(display_name)
+        self.refresh_workflow_switcher()
+        self._refresh_job_pill()
 
         eff, c = _current_palette_colors()
         self._clear_scene_items()
@@ -4128,6 +4172,256 @@ class WorkflowCanvasPane(QWidget):
         self._emit_status_hint()
         self.workflow_changed.emit(self._workflow_id)
         return wf
+
+    def refresh_workflow_switcher(self) -> None:
+        self._loading_wf_combo = True
+        try:
+            self.wf_combo.clear()
+            if self._workspace_id:
+                for wf in self.store.list_workflows(self._workspace_id):
+                    self.wf_combo.addItem(str(wf["name"]), str(wf["id"]))
+                idx = self.wf_combo.findData(self._workflow_id)
+                if idx >= 0:
+                    self.wf_combo.setCurrentIndex(idx)
+        finally:
+            self._loading_wf_combo = False
+
+    def _on_wf_combo_changed(self, idx: int) -> None:
+        if self._loading_wf_combo or idx < 0:
+            return
+        wf_id = str(self.wf_combo.itemData(idx) or "")
+        if wf_id and wf_id != self._workflow_id:
+            self.open_workflow_by_id(wf_id)
+
+    def _refresh_job_pill(self) -> None:
+        if not self._linked_job_id:
+            self.job_pill_btn.setVisible(False)
+            return
+        job = self.store.get_group(self._linked_job_id)
+        if job is None:
+            self.job_pill_btn.setVisible(False)
+            return
+        self.job_pill_btn.setText(str(job["name"]))
+        self.job_pill_btn.setToolTip(f"Open linked Job: {job['name']}")
+        self.job_pill_btn.setVisible(True)
+
+    def _on_job_pill_clicked(self) -> None:
+        if self._linked_job_id:
+            self.flush_save()
+            self.open_job_requested.emit(self._linked_job_id)
+
+    def can_undo_delete_workflow(self) -> bool:
+        return bool(self._deleted_workflow_stack)
+
+    def new_workflow_dialog(self) -> dict[str, Any] | None:
+        if not self._workspace_id:
+            return None
+        name, ok = ask_text(
+            self, "New Workflow", "Workflow name", text="Production Flow", icon_name="workflow", confirm_text="Create"
+        )
+        if not ok or not name.strip():
+            return None
+        wf = self.store.create_workflow(self._workspace_id, name.strip())
+        self.open_workflow_by_id(wf["id"])
+        self._emit_status_hint(extra=f"Created workflow '{wf['name']}'")
+        return wf
+
+    def rename_current_workflow_dialog(self) -> bool:
+        if not self._workflow_id:
+            return False
+        name, ok = ask_text(
+            self, "Rename Workflow", "Workflow name", text=self._workflow_name, icon_name="pencil", confirm_text="Save"
+        )
+        if not ok or not name.strip() or name.strip() == self._workflow_name:
+            return False
+        updated = self.store.rename_workflow(self._workflow_id, name.strip())
+        if updated is None:
+            return False
+        self._workflow_name = str(updated["name"])
+        self.wf_title_lbl.setText(self._workflow_name)
+        self.refresh_workflow_switcher()
+        self.workflow_changed.emit(self._workflow_id)
+        self._emit_status_hint(extra=f"Renamed workflow to '{self._workflow_name}'")
+        return True
+
+    def duplicate_current_workflow(self) -> dict[str, Any] | None:
+        if not self._workflow_id:
+            return None
+        self.flush_save()
+        dup = self.store.duplicate_workflow(self._workflow_id)
+        if dup is None:
+            return None
+        self.open_workflow_by_id(dup["id"])
+        self._emit_status_hint(extra=f"Duplicated as '{dup['name']}'")
+        return dup
+
+    def delete_current_workflow_with_confirm(self) -> bool:
+        if not self._workflow_id or not self._workspace_id:
+            return False
+        all_wfs = self.store.list_workflows(self._workspace_id)
+        if len(all_wfs) <= 1:
+            self._emit_status_hint(extra="A workspace keeps at least 1 workflow")
+            return False
+        if not ask_confirm(
+            self,
+            "Delete Workflow",
+            f"Delete workflow '{self._workflow_name}'?\n\n"
+            "Your real design files and saved file labels will NOT be deleted.\n"
+            "You can undo this afterwards.",
+            confirm_text="Delete",
+            danger=True,
+        ):
+            return False
+        self.flush_save()
+        snap = self.store.delete_workflow(self._workflow_id)
+        if snap is None:
+            return False
+        self._deleted_workflow_stack.append(snap)
+        remaining = self.store.list_workflows(self._workspace_id)
+        if remaining:
+            self._load_workflow_record(remaining[0])
+        self._emit_status_hint(extra=f"Deleted '{snap['workflow']['name']}' (Undo available in ⋯ menu)")
+        return True
+
+    def undo_delete_workflow(self) -> dict[str, Any] | None:
+        if not self._deleted_workflow_stack:
+            return None
+        snap = self._deleted_workflow_stack.pop()
+        restored = self.store.restore_workflow_snapshot(snap)
+        if restored is not None:
+            self.open_workflow_by_id(restored["id"])
+            self._emit_status_hint(extra=f"Restored workflow '{restored['name']}'")
+        return restored
+
+    def save_as_template_dialog(self) -> dict[str, Any] | None:
+        if not self._workflow_id:
+            return None
+        name, ok = ask_text(
+            self,
+            "Save Workflow as Template",
+            "Template name (steps, arrows, labels & groups only — no files)",
+            text=self._workflow_name,
+            icon_name="layers",
+            confirm_text="Save Template",
+        )
+        if not ok or not name.strip():
+            return None
+        self.flush_save()
+        tpl = self.store.save_workflow_as_template(self._workflow_id, name.strip())
+        cnt = len(tpl.get("payload", {}).get("nodes", []))
+        self._emit_status_hint(extra=f"Saved template '{tpl['name']}' ({cnt} step/note item(s), 0 files)")
+        return tpl
+
+    def create_from_template_dialog(self, template_id: str) -> dict[str, Any] | None:
+        if not self._workspace_id or not template_id:
+            return None
+        tpls = {str(t["id"]): t for t in self.store.list_workflow_templates()}
+        tpl = tpls.get(template_id)
+        if tpl is None:
+            return None
+        name, ok = ask_text(
+            self,
+            "New Workflow from Template",
+            f"Name for workflow from '{tpl['name']}'",
+            text=str(tpl["name"]),
+            icon_name="workflow",
+            confirm_text="Create",
+        )
+        if not ok or not name.strip():
+            return None
+        wf = self.store.create_workflow_from_template(self._workspace_id, template_id, name.strip())
+        if wf is not None:
+            self.open_workflow_by_id(wf["id"])
+            self._emit_status_hint(extra=f"Created '{wf['name']}' from template '{tpl['name']}'")
+        return wf
+
+    def link_job_dialog(self) -> None:
+        if not self._workflow_id:
+            return
+        jobs = self.store.list_groups()
+        menu = QMenu(self)
+        a_none = menu.addAction("Unlink Job")
+        a_none.setEnabled(bool(self._linked_job_id))
+        if jobs:
+            menu.addSeparator()
+        job_actions: dict[Any, str] = {}
+        for j in jobs:
+            label = f"{j['name']}" + (" ✓" if str(j["id"]) == self._linked_job_id else "")
+            act = menu.addAction(lucide_icon("briefcase", size=14), label)
+            job_actions[act] = str(j["id"])
+        if not jobs:
+            empty_a = menu.addAction("(No Jobs created yet — open Tools → Jobs & Groups)")
+            empty_a.setEnabled(False)
+        chosen = menu.exec(self.wf_menu_btn.mapToGlobal(QPoint(0, self.wf_menu_btn.height())))
+        if chosen is a_none:
+            self.store.set_workflow_job(self._workflow_id, "")
+            self._linked_job_id = ""
+            self._refresh_job_pill()
+            self._emit_status_hint(extra="Unlinked Job")
+        elif chosen in job_actions:
+            jid = job_actions[chosen]
+            self.store.set_workflow_job(self._workflow_id, jid)
+            self._linked_job_id = jid
+            self._refresh_job_pill()
+            self._emit_status_hint(extra="Linked workflow to Job")
+
+    def _show_workflow_actions_menu(self) -> None:
+        menu = QMenu(self)
+        a_new = menu.addAction(lucide_icon("plus", size=14), "New Blank Workflow…")
+        tpl_sub = menu.addMenu(lucide_icon("layers", size=14), "New from Template")
+        tpl_actions: dict[Any, str] = {}
+        del_tpl_actions: dict[Any, str] = {}
+        tpls = self.store.list_workflow_templates()
+        if tpls:
+            for t in tpls:
+                cnt = len(t.get("payload", {}).get("nodes", []))
+                act = tpl_sub.addAction(f"{t['name']}  ({cnt} step/note)")
+                tpl_actions[act] = str(t["id"])
+            del_sub = tpl_sub.addMenu(lucide_icon("trash", size=13), "Delete Template")
+            for t in tpls:
+                da = del_sub.addAction(str(t["name"]))
+                del_tpl_actions[da] = str(t["id"])
+        else:
+            no_a = tpl_sub.addAction("(No saved templates yet)")
+            no_a.setEnabled(False)
+
+        a_save_tpl = menu.addAction(lucide_icon("save", size=14), "Save as Template… (no files)")
+        menu.addSeparator()
+        a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename Workflow…")
+        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), "Duplicate Workflow")
+        menu.addSeparator()
+        a_link = menu.addAction(lucide_icon("briefcase", size=14), "Link to Job…")
+        a_open_job = None
+        if self._linked_job_id:
+            a_open_job = menu.addAction(lucide_icon("external-link", size=14), "Open Linked Job")
+        menu.addSeparator()
+        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Workflow…")
+        a_del.setEnabled(len(self.store.list_workflows(self._workspace_id)) > 1)
+        a_undo_del = menu.addAction(lucide_icon("undo-2", size=14), "Undo Delete Workflow")
+        a_undo_del.setEnabled(self.can_undo_delete_workflow())
+
+        chosen = menu.exec(self.wf_menu_btn.mapToGlobal(QPoint(0, self.wf_menu_btn.height())))
+        if chosen is a_new:
+            self.new_workflow_dialog()
+        elif chosen in tpl_actions:
+            self.create_from_template_dialog(tpl_actions[chosen])
+        elif chosen in del_tpl_actions:
+            self.store.delete_workflow_template(del_tpl_actions[chosen])
+            self._emit_status_hint(extra="Template deleted")
+        elif chosen is a_save_tpl:
+            self.save_as_template_dialog()
+        elif chosen is a_ren:
+            self.rename_current_workflow_dialog()
+        elif chosen is a_dup:
+            self.duplicate_current_workflow()
+        elif chosen is a_link:
+            self.link_job_dialog()
+        elif a_open_job is not None and chosen is a_open_job:
+            self._on_job_pill_clicked()
+        elif chosen is a_del:
+            self.delete_current_workflow_with_confirm()
+        elif chosen is a_undo_del:
+            self.undo_delete_workflow()
 
     def sync_workspace_name(self, name: str) -> None:
         cleaned = (name or "").strip()

@@ -297,12 +297,22 @@ CREATE TABLE IF NOT EXISTS workflows (
     workspace_id TEXT NOT NULL,
     name TEXT NOT NULL,
     is_default INTEGER NOT NULL DEFAULT 1,
+    job_id TEXT NOT NULL DEFAULT '',
     viewport_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_workflows_workspace ON workflows(workspace_id);
+
+CREATE TABLE IF NOT EXISTS workflow_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    template_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS workflow_nodes (
     id TEXT PRIMARY KEY,

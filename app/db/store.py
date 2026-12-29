@@ -1526,13 +1526,14 @@ class DataStore:
         for wf in snapshot.get("workflows", []):
             self.conn.execute(
                 "INSERT OR IGNORE INTO workflows("
-                "id, workspace_id, name, is_default, viewport_json, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "id, workspace_id, name, is_default, job_id, viewport_json, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     wf["id"],
                     ws_id,
                     wf["name"],
                     int(wf.get("is_default", 1)),
+                    str(wf.get("job_id") or ""),
                     wf.get("viewport_json", "{}"),
                     wf["created_at"],
                     wf.get("updated_at") or utc_now_iso(),
@@ -1621,12 +1622,31 @@ class DataStore:
             "workspace_id TEXT NOT NULL, "
             "name TEXT NOT NULL, "
             "is_default INTEGER NOT NULL DEFAULT 1, "
+            "job_id TEXT NOT NULL DEFAULT '', "
             "viewport_json TEXT NOT NULL DEFAULT '{}', "
             "created_at TEXT NOT NULL, "
             "updated_at TEXT NOT NULL)"
         )
+        # Safe in-place migration for existing DBs (preserves all existing workflows)
+        wf_cols = {
+            r[1] for r in self.conn.execute("PRAGMA table_info(workflows)").fetchall()
+        }
+        if "job_id" not in wf_cols:
+            self.conn.execute("ALTER TABLE workflows ADD COLUMN job_id TEXT NOT NULL DEFAULT ''")
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_workflows_workspace ON workflows(workspace_id)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflows_job ON workflows(job_id)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS workflow_templates ("
+            "id TEXT PRIMARY KEY, "
+            "name TEXT NOT NULL, "
+            "description TEXT NOT NULL DEFAULT '', "
+            "template_json TEXT NOT NULL DEFAULT '{}', "
+            "created_at TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL)"
         )
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS workflow_nodes ("
@@ -2111,6 +2131,382 @@ class DataStore:
     def delete_workflow_group(self, group_id: str) -> None:
         self.conn.execute("DELETE FROM workflow_groups WHERE id = ?", (group_id,))
         self.conn.commit()
+
+    # ---------- Phase 9: Multi-workflow CRUD, Undo Snapshots, Job Links & Templates ----------
+
+    def create_workflow(
+        self,
+        workspace_id: str,
+        name: str,
+        *,
+        is_default: bool = False,
+        job_id: str = "",
+        workflow_id: str | None = None,
+        viewport: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        target_ws = workspace_id or self.get_active_workspace_id()
+        wf_id = workflow_id or str(uuid.uuid4())
+        clean_name = (name or "New Workflow").strip() or "New Workflow"
+        now = utc_now_iso()
+        vp = json.dumps(viewport or {"zoom": 1.0, "cx": 0.0, "cy": 0.0})
+        self.conn.execute(
+            "INSERT INTO workflows(id, workspace_id, name, is_default, job_id, viewport_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (wf_id, target_ws, clean_name, 1 if is_default else 0, str(job_id or ""), vp, now, now),
+        )
+        self.conn.commit()
+        return self.get_workflow(wf_id)  # type: ignore[return-value]
+
+    def rename_workflow(self, workflow_id: str, new_name: str) -> dict[str, Any] | None:
+        cleaned = (new_name or "").strip()
+        if not workflow_id or not cleaned:
+            return None
+        self.conn.execute(
+            "UPDATE workflows SET name = ?, updated_at = ? WHERE id = ?",
+            (cleaned, utc_now_iso(), workflow_id),
+        )
+        self.conn.commit()
+        return self.get_workflow(workflow_id)
+
+    def set_workflow_job(self, workflow_id: str, job_id: str | None) -> dict[str, Any] | None:
+        if not workflow_id:
+            return None
+        self.conn.execute(
+            "UPDATE workflows SET job_id = ?, updated_at = ? WHERE id = ?",
+            (str(job_id or ""), utc_now_iso(), workflow_id),
+        )
+        self.conn.commit()
+        return self.get_workflow(workflow_id)
+
+    def list_workflows_for_job(self, job_id: str) -> list[dict[str, Any]]:
+        if not job_id:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM workflows WHERE job_id = ? ORDER BY is_default DESC, created_at ASC",
+            (str(job_id),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            dec = self._decode_workflow_row(r)
+            if dec is not None:
+                out.append(dec)
+        return out
+
+    def duplicate_workflow(
+        self, workflow_id: str, new_name: str | None = None
+    ) -> dict[str, Any] | None:
+        src = self.get_workflow(workflow_id)
+        if src is None:
+            return None
+        target_name = (new_name or f"{src['name']} (Copy)").strip()
+        new_wf = self.create_workflow(
+            str(src["workspace_id"]),
+            target_name,
+            is_default=False,
+            job_id=str(src.get("job_id") or ""),
+            viewport=src.get("viewport") or {"zoom": 1.0, "cx": 0.0, "cy": 0.0},
+        )
+        new_wf_id = str(new_wf["id"])
+        id_map: dict[str, str] = {}
+        now = utc_now_iso()
+
+        for nd in self.list_workflow_nodes(workflow_id):
+            new_nid = str(uuid.uuid4())
+            id_map[str(nd["id"])] = new_nid
+            self.conn.execute(
+                "INSERT INTO workflow_nodes("
+                "id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_nid, new_wf_id, nd["node_kind"], nd["ref_type"], nd["ref_id"],
+                    nd["title"], nd["note"], nd["step_kind"], nd["color"],
+                    nd["x"], nd["y"], nd["width"], nd["height"], nd["meta_json"], now,
+                ),
+            )
+
+        for ed in self.list_workflow_edges(workflow_id):
+            ns = id_map.get(str(ed["source_node_id"]))
+            nt = id_map.get(str(ed["target_node_id"]))
+            if not ns or not nt:
+                continue
+            self.conn.execute(
+                "INSERT INTO workflow_edges("
+                "id, workflow_id, source_node_id, source_port, target_node_id, target_port, label, note, style_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(uuid.uuid4()), new_wf_id, ns, ed["source_port"], nt, ed["target_port"],
+                    ed["label"], ed["note"], ed.get("style_json") or "{}", now,
+                ),
+            )
+
+        for gd in self.list_workflow_groups(workflow_id):
+            try:
+                gmeta = json.loads(gd.get("meta_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                gmeta = {}
+            old_mems = gmeta.get("node_ids") if isinstance(gmeta, dict) else []
+            gmeta["node_ids"] = [id_map[str(m)] for m in (old_mems or []) if str(m) in id_map]
+            self.conn.execute(
+                "INSERT INTO workflow_groups("
+                "id, workflow_id, title, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(uuid.uuid4()), new_wf_id, gd["title"], gd["color"],
+                    gd["x"], gd["y"], gd["width"], gd["height"],
+                    json.dumps(gmeta, ensure_ascii=False), now,
+                ),
+            )
+        self.conn.commit()
+        return self.get_workflow(new_wf_id)
+
+    def delete_workflow(self, workflow_id: str) -> dict[str, Any] | None:
+        wf = self.get_workflow(workflow_id)
+        if wf is None:
+            return None
+        snap = {
+            "workflow": dict(wf),
+            "nodes": [dict(r) for r in self.list_workflow_nodes(workflow_id)],
+            "edges": [dict(r) for r in self.list_workflow_edges(workflow_id)],
+            "groups": [dict(r) for r in self.list_workflow_groups(workflow_id)],
+        }
+        self.conn.execute("DELETE FROM workflow_groups WHERE workflow_id = ?", (workflow_id,))
+        self.conn.execute("DELETE FROM workflow_edges WHERE workflow_id = ?", (workflow_id,))
+        self.conn.execute("DELETE FROM workflow_nodes WHERE workflow_id = ?", (workflow_id,))
+        self.conn.execute("DELETE FROM workflows WHERE id = ?", (workflow_id,))
+        self.conn.commit()
+        return snap
+
+    def restore_workflow_snapshot(self, snap: dict[str, Any]) -> dict[str, Any] | None:
+        wf = snap.get("workflow") if isinstance(snap, dict) else None
+        if not isinstance(wf, dict) or not wf.get("id"):
+            return None
+        wf_id = str(wf["id"])
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO workflows("
+            "id, workspace_id, name, is_default, job_id, viewport_json, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                wf_id, str(wf["workspace_id"]), str(wf["name"]), int(wf.get("is_default") or 0),
+                str(wf.get("job_id") or ""), str(wf.get("viewport_json") or "{}"),
+                str(wf.get("created_at") or now), now,
+            ),
+        )
+        for nd in snap.get("nodes", []):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO workflow_nodes("
+                "id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    nd["id"], wf_id, nd["node_kind"], nd["ref_type"], nd["ref_id"],
+                    nd["title"], nd["note"], nd["step_kind"], nd["color"],
+                    nd["x"], nd["y"], nd["width"], nd["height"], nd["meta_json"], now,
+                ),
+            )
+        for ed in snap.get("edges", []):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO workflow_edges("
+                "id, workflow_id, source_node_id, source_port, target_node_id, target_port, label, note, style_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ed["id"], wf_id, ed["source_node_id"], ed["source_port"],
+                    ed["target_node_id"], ed["target_port"], ed["label"], ed["note"],
+                    ed.get("style_json") or "{}", now,
+                ),
+            )
+        for gd in snap.get("groups", []):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO workflow_groups("
+                "id, workflow_id, title, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    gd["id"], wf_id, gd["title"], gd["color"], gd["x"], gd["y"],
+                    gd["width"], gd["height"], gd.get("meta_json") or "{}", now,
+                ),
+            )
+        self.conn.commit()
+        return self.get_workflow(wf_id)
+
+    def save_workflow_as_template(
+        self, workflow_id: str, name: str, description: str = ""
+    ) -> dict[str, Any]:
+        """Save ONLY steps, sticky notes, arrows (labels/notes), and groups — NEVER any files."""
+        clean_name = (name or "Workflow Template").strip() or "Workflow Template"
+        kept_nodes: list[dict[str, Any]] = []
+        id_to_idx: dict[str, int] = {}
+        for nd in self.list_workflow_nodes(workflow_id):
+            if str(nd.get("node_kind") or "file").lower() == "file":
+                continue
+            try:
+                meta = json.loads(nd.get("meta_json") or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            # Strip attached file paths and reset step status to unlabeled for clean reuse
+            meta.pop("attached_files", None)
+            meta["status"] = "unlabeled"
+            idx = len(kept_nodes)
+            id_to_idx[str(nd["id"])] = idx
+            kept_nodes.append(
+                {
+                    "node_kind": str(nd["node_kind"]),
+                    "step_kind": str(nd.get("step_kind") or ""),
+                    "title": str(nd.get("title") or ""),
+                    "note": str(nd.get("note") or ""),
+                    "color": str(nd.get("color") or ""),
+                    "x": float(nd.get("x") or 0.0),
+                    "y": float(nd.get("y") or 0.0),
+                    "width": float(nd.get("width") or 216.0),
+                    "height": float(nd.get("height") or 78.0),
+                    "meta": meta,
+                }
+            )
+
+        kept_edges: list[dict[str, Any]] = []
+        for ed in self.list_workflow_edges(workflow_id):
+            si = id_to_idx.get(str(ed["source_node_id"]))
+            ti = id_to_idx.get(str(ed["target_node_id"]))
+            if si is None or ti is None:
+                continue
+            kept_edges.append(
+                {
+                    "source_idx": si,
+                    "source_port": str(ed.get("source_port") or "out"),
+                    "target_idx": ti,
+                    "target_port": str(ed.get("target_port") or "in"),
+                    "label": str(ed.get("label") or ""),
+                    "note": str(ed.get("note") or ""),
+                }
+            )
+
+        kept_groups: list[dict[str, Any]] = []
+        for gd in self.list_workflow_groups(workflow_id):
+            try:
+                gm = json.loads(gd.get("meta_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                gm = {}
+            m_idxs = [id_to_idx[str(m)] for m in (gm.get("node_ids") or []) if str(m) in id_to_idx]
+            if not m_idxs:
+                continue
+            kept_groups.append(
+                {
+                    "title": str(gd.get("title") or "Group"),
+                    "color": str(gd.get("color") or "#0078D4"),
+                    "x": float(gd.get("x") or 0.0),
+                    "y": float(gd.get("y") or 0.0),
+                    "width": float(gd.get("width") or 320.0),
+                    "height": float(gd.get("height") or 180.0),
+                    "node_idxs": m_idxs,
+                }
+            )
+
+        tpl_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        payload = {"nodes": kept_nodes, "edges": kept_edges, "groups": kept_groups}
+        self.conn.execute(
+            "INSERT INTO workflow_templates(id, name, description, template_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (tpl_id, clean_name, str(description or ""), json.dumps(payload, ensure_ascii=False), now, now),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_templates WHERE id = ?", (tpl_id,)).fetchone()
+        res = dict(row)
+        res["payload"] = payload
+        return res
+
+    def list_workflow_templates(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM workflow_templates ORDER BY created_at DESC, name COLLATE NOCASE"
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d.get("template_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                d["payload"] = {"nodes": [], "edges": [], "groups": []}
+            out.append(d)
+        return out
+
+    def delete_workflow_template(self, template_id: str) -> None:
+        self.conn.execute("DELETE FROM workflow_templates WHERE id = ?", (template_id,))
+        self.conn.commit()
+
+    def create_workflow_from_template(
+        self,
+        workspace_id: str,
+        template_id: str,
+        name: str | None = None,
+        *,
+        job_id: str = "",
+    ) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM workflow_templates WHERE id = ?", (template_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["template_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            payload = {}
+        wf_name = (name or str(row["name"]) or "New Workflow").strip()
+        wf = self.create_workflow(workspace_id, wf_name, is_default=False, job_id=job_id)
+        wf_id = str(wf["id"])
+        idx_to_id: dict[int, str] = {}
+        now = utc_now_iso()
+
+        for idx, nd in enumerate(payload.get("nodes", [])):
+            if str(nd.get("node_kind") or "").lower() == "file":
+                continue
+            nid = str(uuid.uuid4())
+            idx_to_id[idx] = nid
+            self.conn.execute(
+                "INSERT INTO workflow_nodes("
+                "id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    nid, wf_id, str(nd.get("node_kind") or "step"),
+                    str(nd.get("title") or ""), str(nd.get("note") or ""),
+                    str(nd.get("step_kind") or ""), str(nd.get("color") or ""),
+                    float(nd.get("x") or 0.0), float(nd.get("y") or 0.0),
+                    float(nd.get("width") or 216.0), float(nd.get("height") or 78.0),
+                    json.dumps(nd.get("meta") or {}, ensure_ascii=False), now,
+                ),
+            )
+        for ed in payload.get("edges", []):
+            src = idx_to_id.get(int(ed.get("source_idx", -1)))
+            tgt = idx_to_id.get(int(ed.get("target_idx", -1)))
+            if not src or not tgt:
+                continue
+            self.conn.execute(
+                "INSERT INTO workflow_edges("
+                "id, workflow_id, source_node_id, source_port, target_node_id, target_port, label, note, style_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)",
+                (
+                    str(uuid.uuid4()), wf_id, src, str(ed.get("source_port") or "out"),
+                    tgt, str(ed.get("target_port") or "in"),
+                    str(ed.get("label") or ""), str(ed.get("note") or ""), now,
+                ),
+            )
+        for gd in payload.get("groups", []):
+            mems = [idx_to_id[int(i)] for i in gd.get("node_idxs", []) if int(i) in idx_to_id]
+            if not mems:
+                continue
+            self.conn.execute(
+                "INSERT INTO workflow_groups("
+                "id, workflow_id, title, color, x, y, width, height, meta_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(uuid.uuid4()), wf_id, str(gd.get("title") or "Group"),
+                    str(gd.get("color") or "#0078D4"),
+                    float(gd.get("x") or 0.0), float(gd.get("y") or 0.0),
+                    float(gd.get("width") or 320.0), float(gd.get("height") or 180.0),
+                    json.dumps({"node_ids": mems}, ensure_ascii=False), now,
+                ),
+            )
+        self.conn.commit()
+        return self.get_workflow(wf_id)
 
     def add_workspace_file(self, file_path: str | Path, *, workspace_id: str | None = None) -> dict[str, Any]:
         target_ws = workspace_id or self.get_active_workspace_id()

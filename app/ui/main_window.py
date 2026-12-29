@@ -877,6 +877,7 @@ class MainWindow(QMainWindow):
 
         self.job_board.open_file_requested.connect(self._jump_to_reference)
         self.job_board.open_in_workspace_requested.connect(self.open_job_in_workspace)
+        self.job_board.open_workflow_requested.connect(self.open_workflow_for_job)
         self.job_board.groups_changed.connect(self._refresh_groups_everywhere)
         self.job_board.status_message.connect(self._show_temp_message)
 
@@ -1871,10 +1872,9 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"Labelit - {part}")
             return
         if self.is_workflow_active():
-            wf_live = self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=True)
             wf_name = (
-                wf_live
-                or self._safe_title_part(self._workflow_canvas.workflow_name(), strip_path=True)
+                self._safe_title_part(self._workflow_canvas.workflow_name(), strip_path=True)
+                or self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=True)
                 or "Workflow"
             )
             self.setWindowTitle(f"Labelit - Workflow: {wf_name}")
@@ -2074,6 +2074,8 @@ class MainWindow(QMainWindow):
             wc.status_hint.connect(self._on_workflow_status_hint)
             wc.minimap_toggled.connect(self._on_workflow_minimap_toggled)
             wc.file_data_changed.connect(lambda fid: self.bus.labels_changed.emit(fid))
+            wc.workflow_changed.connect(lambda _wid: self._sync_window_title())
+            wc.open_job_requested.connect(self._open_job_from_workflow)
             self._workflow_canvas = wc
             self.center_stack.addWidget(wc)  # index 5
         return self._workflow_canvas
@@ -2121,6 +2123,33 @@ class MainWindow(QMainWindow):
         wc.open_for_workspace(ws_id, ws_name)
         self.center_stack.setCurrentWidget(wc)
         wc._emit_status_hint()
+        self._sync_window_title()
+
+    def open_workflow_for_job(self, job_id: str) -> None:
+        """Open the workflow linked to a Job (or create & link a new one if none exists yet)."""
+        job = self.store.get_group(job_id)
+        if job is None:
+            return
+        linked = self.store.list_workflows_for_job(job_id)
+        if linked:
+            wf = linked[0]
+            self._open_workflow_canvas_record(wf)
+            return
+        ws_id = self.workspace.active_workspace_id()
+        wf = self.store.create_workflow(ws_id, str(job["name"]), job_id=job_id)
+        self._open_workflow_canvas_record(wf)
+        self._show_temp_message(f"Created and linked workflow '{wf['name']}' to Job '{job['name']}'.")
+
+    def _open_workflow_canvas_record(self, wf: dict) -> None:
+        self._open_workflow_canvas()
+        if self._workflow_canvas is not None:
+            self._workflow_canvas.open_workflow_by_id(str(wf["id"]))
+            self._sync_window_title()
+
+    def _open_job_from_workflow(self, job_id: str) -> None:
+        self._switch_center_view(1)
+        self.groups_list.refresh()
+        self.job_board.load_group(job_id)
         self._sync_window_title()
 
     def _on_editor_side_state_changed(self, visible: bool, width: int) -> None:

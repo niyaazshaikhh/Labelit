@@ -128,6 +128,7 @@ class JobBoardPane(QWidget):
 
     open_file_requested = Signal(str)  # file_id
     open_in_workspace_requested = Signal(str)  # group_id
+    open_workflow_requested = Signal(str)  # group_id
     groups_changed = Signal()
     status_message = Signal(str)
 
@@ -162,34 +163,45 @@ class JobBoardPane(QWidget):
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
 
-        # Header
-        hdr = QHBoxLayout()
+        # Header: title row + clean unclipped action buttons row
         self.kind_badge = QLabel("Select a job or group")
         self.kind_badge.setObjectName("titleLabel")
-        hdr.addWidget(self.kind_badge)
-        hdr.addStretch()
+        self.kind_badge.setWordWrap(False)
+        outer.addWidget(self.kind_badge)
 
-        self.open_ws_btn = QPushButton("Open in Workspace")
+        hdr = QHBoxLayout()
+        hdr.setSpacing(5)
+        self.open_ws_btn = QPushButton("Workspace")
         self.open_ws_btn.setIcon(lucide_icon("external-link", size=13))
         self.open_ws_btn.setToolTip("Open all files from this Job/Group inside a Workspace")
         self.open_ws_btn.clicked.connect(self._open_in_workspace)
-        self.add_sel_btn = QPushButton("Add Selected")
+        self.open_wf_btn = QPushButton("Workflow")
+        self.open_wf_btn.setIcon(lucide_icon("workflow", size=13))
+        self.open_wf_btn.setToolTip("Open (or create) a linked Workflow Canvas for this Job")
+        self.open_wf_btn.clicked.connect(self._open_workflow)
+        self.add_sel_btn = QPushButton("Add")
         self.add_sel_btn.setObjectName("primaryBtn")
         self.add_sel_btn.setIcon(lucide_icon("plus", color="#FFFFFF", size=13))
         self.add_sel_btn.setToolTip("Add currently selected Files into this Job/Group")
         self.add_sel_btn.clicked.connect(self._add_explorer_selection)
-        self.browse_btn = QPushButton("Browse…")
-        self.browse_btn.setIcon(lucide_icon("folder-open", size=13))
-        self.browse_btn.setToolTip("Pick files from any folder")
+        self.browse_btn = QPushButton()
+        self.browse_btn.setObjectName("iconBtn")
+        self.browse_btn.setFixedSize(28, 26)
+        self.browse_btn.setIcon(lucide_icon("folder-open", size=14))
+        self.browse_btn.setToolTip("Browse and add files from any folder")
         self.browse_btn.clicked.connect(self._browse_and_add)
-        self.delete_btn = QPushButton("Delete")
-        self.delete_btn.setIcon(lucide_icon("trash", size=13))
+        self.delete_btn = QPushButton()
+        self.delete_btn.setObjectName("iconBtn")
+        self.delete_btn.setFixedSize(28, 26)
+        self.delete_btn.setIcon(lucide_icon("trash", size=14))
         self.delete_btn.setToolTip("Delete this Job/Group (keeps original files and labels)")
         self.delete_btn.clicked.connect(self._delete_current)
         hdr.addWidget(self.open_ws_btn)
+        hdr.addWidget(self.open_wf_btn)
         hdr.addWidget(self.add_sel_btn)
         hdr.addWidget(self.browse_btn)
         hdr.addWidget(self.delete_btn)
+        hdr.addStretch()
         outer.addLayout(hdr)
 
         # Editable metadata row
@@ -245,6 +257,7 @@ class JobBoardPane(QWidget):
             self.status_combo,
             self.note_edit,
             self.open_ws_btn,
+            self.open_wf_btn,
             self.add_sel_btn,
             self.browse_btn,
             self.delete_btn,
@@ -390,6 +403,10 @@ class JobBoardPane(QWidget):
     def _open_in_workspace(self) -> None:
         if self._group_id:
             self.open_in_workspace_requested.emit(self._group_id)
+
+    def _open_workflow(self) -> None:
+        if self._group_id:
+            self.open_workflow_requested.emit(self._group_id)
 
     def _add_explorer_selection(self) -> None:
         if not self._group_id:
