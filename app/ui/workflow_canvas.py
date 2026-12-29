@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QDropEvent,
     QFont,
     QFontMetrics,
+    QKeySequence,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -53,7 +54,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.ui.dialog_base import ask_text, pick_color
+from app.ui.shortcuts import effective_shortcut
 from app.ui.widgets import FlowLayout
+from app.ui.workflow_nav import (
+    WorkflowMinimap,
+    WorkflowSearchBar,
+    compute_left_to_right_layout,
+)
 from app.ui.workflow_nodes import (
     GroupFrameItem,
     STEP_H,
@@ -1421,18 +1428,25 @@ class WorkflowCanvasPane(QWidget):
     closed = Signal()
     status_hint = Signal(str)
     workflow_changed = Signal(str)  # workflow_id
+    minimap_toggled = Signal(bool)
 
     def __init__(
         self,
         store: DataStore,
         thumbnails: ThumbnailService | None = None,
         get_current_folder: Callable[[], str] | None = None,
+        get_shortcut_overrides: Callable[[], dict[str, str]] | None = None,
+        on_open_shortcuts: Callable[[], None] | None = None,
+        minimap_visible: bool = True,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.store = store
         self.thumbnails = thumbnails
         self._get_current_folder = get_current_folder
+        self._get_shortcut_overrides = get_shortcut_overrides
+        self._on_open_shortcuts = on_open_shortcuts
+        self._minimap_visible = bool(minimap_visible)
         self._workflow_id: str = ""
         self._workspace_id: str = ""
         self._workflow_name: str = "Main Workflow"
@@ -1468,8 +1482,14 @@ class WorkflowCanvasPane(QWidget):
         self._save_timer.setInterval(350)
         self._save_timer.timeout.connect(self.flush_save)
 
+        self._minimap_timer = QTimer(self)
+        self._minimap_timer.setSingleShot(True)
+        self._minimap_timer.setInterval(30)
+        self._minimap_timer.timeout.connect(self._refresh_minimap)
+
         self._build_ui()
         self.apply_theme()
+        self.apply_shortcuts()
 
     def set_store(self, store: DataStore) -> None:
         self.store = store
@@ -1568,6 +1588,20 @@ class WorkflowCanvasPane(QWidget):
         self.snap_btn.setToolTip("Snap moved items to the 24 px grid")
         self.snap_btn.toggled.connect(self._on_snap_toggled)
         tb.addWidget(self.snap_btn)
+
+        self.auto_arrange_btn = QPushButton("Auto-Arrange")
+        self.auto_arrange_btn.setObjectName("iconBtn")
+        self.auto_arrange_btn.setFixedHeight(28)
+        self.auto_arrange_btn.setToolTip("Auto-Arrange left to right (Ctrl+Shift+L)")
+        self.auto_arrange_btn.clicked.connect(self.auto_arrange)
+        tb.addWidget(self.auto_arrange_btn)
+
+        self.search_btn = QPushButton()
+        self.search_btn.setObjectName("iconBtn")
+        self.search_btn.setFixedSize(28, 28)
+        self.search_btn.setToolTip("Search files, steps, labels, and notes (Ctrl+F)")
+        self.search_btn.clicked.connect(self.open_search)
+        tb.addWidget(self.search_btn)
 
         tb.addStretch(1)
 
@@ -1726,9 +1760,29 @@ class WorkflowCanvasPane(QWidget):
         self.fit_pill_btn = QPushButton("Fit")
         self.fit_pill_btn.setObjectName("iconBtn")
         self.fit_pill_btn.setFixedHeight(26)
-        self.fit_pill_btn.setToolTip("Fit to View (Ctrl+0)")
+        self.fit_pill_btn.setToolTip("Fit to View (F)")
         self.fit_pill_btn.clicked.connect(self.fit_to_view)
         zp.addWidget(self.fit_pill_btn)
+
+        self.minimap_toggle_btn = QPushButton()
+        self.minimap_toggle_btn.setObjectName("iconBtn")
+        self.minimap_toggle_btn.setCheckable(True)
+        self.minimap_toggle_btn.setChecked(self._minimap_visible)
+        self.minimap_toggle_btn.setFixedSize(26, 26)
+        self.minimap_toggle_btn.setToolTip("Show / hide minimap (M)")
+        self.minimap_toggle_btn.clicked.connect(self.toggle_minimap)
+        zp.addWidget(self.minimap_toggle_btn)
+
+        # Floating hideable Minimap & Search overlay (Phase 7)
+        self.minimap = WorkflowMinimap(self.canvas_host)
+        self.minimap.setVisible(self._minimap_visible)
+        self.minimap.jump_requested.connect(self._jump_to_scene_point)
+        self.minimap.hide_requested.connect(lambda: self.set_minimap_visible(False))
+
+        self.search_bar = WorkflowSearchBar(self.canvas_host)
+        self.search_bar.set_search_provider(self.search_items)
+        self.search_bar.result_activated.connect(self.jump_to_item)
+        self.search_bar.closed.connect(lambda: self.view.setFocus())
 
         body.addWidget(self.canvas_host, 1)
 
@@ -1922,6 +1976,8 @@ class WorkflowCanvasPane(QWidget):
         self.pan_btn.setIcon(lucide_icon("hand", color=text, size=14))
         self.add_btn.setIcon(lucide_icon("plus", color=accent, size=14))
         self.arrange_btn.setIcon(lucide_icon("layout-grid", color=text, size=14))
+        self.auto_arrange_btn.setIcon(lucide_icon("arrow-right", color=accent, size=14))
+        self.search_btn.setIcon(lucide_icon("search", color=text, size=14))
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
         self.done_btn.setIcon(lucide_icon("arrow-left", color="#FFFFFF", size=14))
 
@@ -1942,6 +1998,10 @@ class WorkflowCanvasPane(QWidget):
         )
         self.zoom_out_btn.setIcon(lucide_icon("minus", color=text, size=14))
         self.zoom_in_btn.setIcon(lucide_icon("plus", color=text, size=14))
+        self.minimap_toggle_btn.setIcon(lucide_icon("minimize-2" if self._minimap_visible else "maximize-2", color=accent if self._minimap_visible else text, size=13))
+        self.minimap.apply_theme(eff, c)
+        self.search_bar.apply_theme(eff, c)
+        self._schedule_minimap_refresh()
         self.edge_panel.setStyleSheet(
             f"QFrame#sidePanel {{ background-color: {side}; border-left: 1px solid {border}; }}"
         )
@@ -1990,10 +2050,21 @@ class WorkflowCanvasPane(QWidget):
         self.zoom_pill.move(14, max(10, h - self.zoom_pill.height() - 14))
         self.edge_panel.setGeometry(max(0, w - 256), 0, 256, h)
         self.node_panel.setGeometry(max(0, w - 256), 0, 256, h)
+        right_inset = 256 if (self.edge_panel.isVisible() or self.node_panel.isVisible()) else 0
+        self.minimap.move(
+            max(12, w - right_inset - self.minimap.width() - 14),
+            max(12, h - self.minimap.height() - 14),
+        )
+        self.search_bar.adjustSize()
+        self.search_bar.move(max(12, (w - right_inset - self.search_bar.width()) // 2), 12)
         if self.edge_panel.isVisible():
             self.edge_panel.raise_()
         if self.node_panel.isVisible():
             self.node_panel.raise_()
+        if self.minimap.isVisible():
+            self.minimap.raise_()
+        if self.search_bar.isVisible():
+            self.search_bar.raise_()
         if self.label_popup.isVisible():
             self.label_popup.raise_()
         self._sync_empty_visibility()
@@ -2246,6 +2317,7 @@ class WorkflowCanvasPane(QWidget):
         self.scene.clearSelection()
         grp.setSelected(True)
         self._push_undo({"kind": "add_group", "group": dict(gd)})
+        self._schedule_minimap_refresh()
         self._emit_status_hint(extra=f"Grouped {len(nodes)} item(s) as '{title}'")
         return grp
 
@@ -2269,13 +2341,23 @@ class WorkflowCanvasPane(QWidget):
             self.scene.clearSelection()
             grp.setSelected(True)
         menu = QMenu(self)
+        a_sel = menu.addAction("Select Group Members")
+        a_ctr = menu.addAction(lucide_icon("search", size=14), "Center View on Group")
         a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename Group…")
         a_col = menu.addAction(lucide_icon("palette", size=14), "Change Colour…")
+        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), f"Duplicate Group{self._sc_hint('wf_duplicate')}")
         menu.addSeparator()
         a_ung = menu.addAction("Ungroup (Keep Items)")
         a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Group & Items")
         chosen = menu.exec(global_pos)
-        if chosen is a_ren:
+        if chosen is a_sel:
+            for mid in grp.member_ids():
+                m = self._nodes_by_id.get(mid)
+                if m is not None:
+                    m.setSelected(True)
+        elif chosen is a_ctr:
+            self.jump_to_item("group", group_id)
+        elif chosen is a_ren:
             self.rename_group_dialog(group_id)
         elif chosen is a_col:
             col = pick_color(self, QColor(grp.color()), "Group Colour")
@@ -2284,6 +2366,13 @@ class WorkflowCanvasPane(QWidget):
                 grp.set_group_meta(color=col.name())
                 self.store.update_workflow_group(group_id, color=col.name())
                 self._push_undo({"kind": "group_meta", "group_id": group_id, "old": (grp.title(), old_c), "new": (grp.title(), col.name())})
+        elif chosen is a_dup:
+            for mid in grp.member_ids():
+                m = self._nodes_by_id.get(mid)
+                if m is not None:
+                    m.setSelected(True)
+            grp.setSelected(True)
+            self.duplicate_selected()
         elif chosen is a_ung:
             self.ungroup_selected()
         elif chosen is a_del:
@@ -2318,6 +2407,7 @@ class WorkflowCanvasPane(QWidget):
             self._pending_group_positions.pop(grp.group_id, None)
             self.scene.removeItem(grp)
         self._push_undo({"kind": "delete_groups", "groups": snaps})
+        self._schedule_minimap_refresh()
         self._emit_status_hint(extra=f"Ungrouped {len(snaps)} group(s)")
         return len(snaps)
 
@@ -2660,6 +2750,7 @@ class WorkflowCanvasPane(QWidget):
             self._editing_node_id = ""
             self.edge_panel.setVisible(False)
             self.node_panel.setVisible(False)
+        self._reposition_overlays()
 
     def _on_node_edit_requested(self, node_id: str) -> None:
         item = self._nodes_by_id.get(node_id)
@@ -2911,10 +3002,344 @@ class WorkflowCanvasPane(QWidget):
         self._populate_add_menu(menu, center)
         menu.exec(self.add_btn.mapToGlobal(QPoint(0, self.add_btn.height())))
 
+    def _sc(self, action_id: str) -> str:
+        ov = self._get_shortcut_overrides() if callable(self._get_shortcut_overrides) else {}
+        return effective_shortcut(action_id, ov)
+
+    def _sc_hint(self, action_id: str) -> str:
+        s = self._sc(action_id)
+        return f" ({s})" if s else ""
+
+    def apply_shortcuts(self) -> None:
+        """Refresh tooltips with current editable workflow shortcuts."""
+        self.select_btn.setToolTip(f"Select & move nodes / connections{self._sc_hint('wf_tool_select')}")
+        self.pan_btn.setToolTip(f"Pan tool{self._sc_hint('wf_tool_pan')} / Space / Middle-drag")
+        self.arrange_btn.setToolTip(f"Align, space evenly, or group selected items{self._sc_hint('wf_group_sel')}")
+        self.auto_arrange_btn.setToolTip(
+            f"Auto-Arrange left to right (keeps groups & rework clear){self._sc_hint('wf_auto_arrange')}"
+        )
+        self.search_btn.setToolTip(
+            f"Search files, steps, labels, and notes{self._sc_hint('wf_search')}"
+        )
+        self.fit_pill_btn.setToolTip(f"Fit to View{self._sc_hint('wf_fit_view')}")
+        self.minimap_toggle_btn.setToolTip(f"Show / hide minimap{self._sc_hint('wf_toggle_minimap')}")
+        self.minimap.hide_btn.setToolTip(f"Hide minimap{self._sc_hint('wf_toggle_minimap')}")
+
+    def is_minimap_visible(self) -> bool:
+        return bool(self._minimap_visible)
+
+    def set_minimap_visible(self, visible: bool) -> None:
+        self._minimap_visible = bool(visible)
+        self.minimap.setVisible(self._minimap_visible)
+        self.minimap_toggle_btn.setChecked(self._minimap_visible)
+        eff, c = _current_palette_colors()
+        accent = "#4FC1FF" if eff == "dark" else "#0066CC"
+        self.minimap_toggle_btn.setIcon(
+            lucide_icon(
+                "minimize-2" if self._minimap_visible else "maximize-2",
+                color=accent if self._minimap_visible else c["text"],
+                size=13,
+            )
+        )
+        if self._minimap_visible:
+            self._reposition_overlays()
+            self._refresh_minimap()
+        self.minimap_toggled.emit(self._minimap_visible)
+
+    def toggle_minimap(self) -> None:
+        self.set_minimap_visible(not self._minimap_visible)
+
+    def _schedule_minimap_refresh(self) -> None:
+        if self._minimap_visible and not self._minimap_timer.isActive():
+            self._minimap_timer.start()
+
+    def _refresh_minimap(self) -> None:
+        if not self._minimap_visible:
+            return
+        eff, c = _current_palette_colors()
+        node_rects: list[tuple[QRectF, QColor]] = []
+        union = QRectF()
+        for it in self._nodes_by_id.values():
+            p = it.pos()
+            w, h = it.card_size() if hasattr(it, "card_size") else (NODE_W, NODE_H)
+            r = QRectF(p.x(), p.y(), w, h)
+            union = r if union.isEmpty() else union.united(r)
+            if isinstance(it, StepNodeItem):
+                col = QColor(it.color())
+            elif isinstance(it, StickyNodeItem):
+                col = QColor("#CCA700")
+            else:
+                col = QColor(_status_accent_hex(it.status(), it.is_missing()))
+                if col.name().lower() == "#3c3c3c":
+                    col = QColor("#6B7280" if eff == "dark" else "#64748B")
+            if it.isSelected():
+                col = QColor("#4FC1FF" if eff == "dark" else "#0078D4")
+            node_rects.append((r, col))
+
+        group_rects: list[tuple[QRectF, QColor]] = []
+        for g in self._groups_by_id.values():
+            gw, gh = g.size()
+            gr = QRectF(g.pos().x(), g.pos().y(), gw, gh)
+            union = gr if union.isEmpty() else union.united(gr)
+            group_rects.append((gr, QColor(g.color())))
+
+        edges: list[tuple[QPointF, QPointF, bool]] = []
+        for e in self._edges_by_id.values():
+            edges.append((e._p1, e._p2, bool(e.is_rework)))
+
+        view_rect = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+        if union.isEmpty():
+            bounds = view_rect.adjusted(-120, -90, 120, 90)
+        else:
+            bounds = union.united(view_rect).adjusted(-100, -100, 100, 100)
+        self.minimap.set_snapshot(
+            theme_eff=eff,
+            bounds=bounds,
+            view_rect=view_rect,
+            node_rects=node_rects,
+            group_rects=group_rects,
+            edges=edges,
+        )
+
+    def _jump_to_scene_point(self, scene_pt: QPointF) -> None:
+        self.view._suppress_emit = True
+        try:
+            self.view.centerOn(scene_pt)
+        finally:
+            self.view._suppress_emit = False
+        self._on_viewport_changed()
+        self._refresh_minimap()
+
+    def open_search(self) -> None:
+        self._reposition_overlays()
+        self.search_bar.open_bar()
+
+    def search_items(self, query: str) -> list[dict[str, str]]:
+        """Search files, steps (with attached files), sticky notes, edge labels/notes, and groups."""
+        tokens = [t.lower() for t in (query or "").split() if t.strip()]
+        results: list[dict[str, str]] = []
+        _eff, c = _current_palette_colors()
+
+        def _matches(text: str) -> bool:
+            if not tokens:
+                return True
+            low = text.lower()
+            return all(tok in low for tok in tokens)
+
+        for nid, it in self._nodes_by_id.items():
+            if isinstance(it, _FileNodeItem):
+                hay = f"file {it.title()} {it.file_path()} {it.status()}"
+                if _matches(hay):
+                    results.append(
+                        {
+                            "kind": "node",
+                            "id": nid,
+                            "kind_label": "File",
+                            "icon": "file",
+                            "color": "#4FC1FF" if _eff == "dark" else "#0078D4",
+                            "title": it.title(),
+                            "detail": "Missing" if it.is_missing() else status_tooltip(it.status()),
+                        }
+                    )
+            elif isinstance(it, StepNodeItem):
+                att_names = " ".join(str(f.get("name") or "") for f in it.attached_files())
+                hay = f"step {it.step_kind} {it.title()} {it.note()} {att_names}"
+                if _matches(hay):
+                    snippet = it.note().strip().replace("\n", " ")[:48]
+                    results.append(
+                        {
+                            "kind": "node",
+                            "id": nid,
+                            "kind_label": "Step",
+                            "icon": STEP_SPECS.get(it.step_kind, STEP_SPECS["custom"])[1],
+                            "color": it.color(),
+                            "title": it.title(),
+                            "detail": snippet or it.step_kind.title(),
+                        }
+                    )
+            elif isinstance(it, StickyNodeItem):
+                hay = f"sticky note {it.title()} {it.note()}"
+                if _matches(hay):
+                    snippet = it.note().strip().replace("\n", " ")[:54]
+                    results.append(
+                        {
+                            "kind": "node",
+                            "id": nid,
+                            "kind_label": "Note",
+                            "icon": "file-text",
+                            "color": "#CCA700",
+                            "title": it.title() or "Sticky Note",
+                            "detail": snippet or "(empty note)",
+                        }
+                    )
+
+        for eid, e in self._edges_by_id.items():
+            src_t = e._source_node.title()
+            tgt_t = e._target_node.title()
+            hay = f"edge connection arrow label note {e.label} {e.note} {src_t} {tgt_t}"
+            if _matches(hay):
+                snippet = e.label.strip() or e.note.strip().replace("\n", " ")[:44] or f"{src_t} → {tgt_t}"
+                results.append(
+                    {
+                        "kind": "edge",
+                        "id": eid,
+                        "kind_label": "Connection",
+                        "icon": "arrow-right",
+                        "color": "#E5B567" if e.is_rework else c["muted"],
+                        "title": f"{src_t} → {tgt_t}",
+                        "detail": snippet if snippet != f"{src_t} → {tgt_t}" else "",
+                    }
+                )
+
+        for gid, g in self._groups_by_id.items():
+            hay = f"group {g.title()}"
+            if _matches(hay):
+                results.append(
+                    {
+                        "kind": "group",
+                        "id": gid,
+                        "kind_label": "Group",
+                        "icon": "layers",
+                        "color": g.color(),
+                        "title": g.title(),
+                        "detail": f"{len(g.member_ids())} item(s)",
+                    }
+                )
+        return results
+
+    def jump_to_item(self, kind: str, item_id: str) -> bool:
+        """Select and smoothly center the canvas on a node, edge, or group."""
+        target_pt: QPointF | None = None
+        self.scene.clearSelection()
+        if kind == "node":
+            it = self._nodes_by_id.get(item_id)
+            if it is None:
+                return False
+            it.setSelected(True)
+            w, h = it.card_size() if hasattr(it, "card_size") else (NODE_W, NODE_H)
+            target_pt = it.pos() + QPointF(w / 2.0, h / 2.0)
+        elif kind == "edge":
+            e = self._edges_by_id.get(item_id)
+            if e is None:
+                return False
+            e.setSelected(True)
+            target_pt = e._pill_rect.center() if not e._pill_rect.isEmpty() else e.midpoint_scene_pos()
+        elif kind == "group":
+            g = self._groups_by_id.get(item_id)
+            if g is None:
+                return False
+            g.setSelected(True)
+            gw, gh = g.size()
+            target_pt = g.pos() + QPointF(gw / 2.0, gh / 2.0)
+        if target_pt is None:
+            return False
+        if self.view.zoom_level() < 0.7:
+            self.view.set_zoom(0.9, anchor_center=True)
+        self._jump_to_scene_point(target_pt)
+        self._reposition_overlays()
+        self._emit_status_hint(extra="Jumped to match")
+        return True
+
+    def auto_arrange(self) -> bool:
+        """Arrange workflow cleanly left-to-right keeping rework arrows & groups clear (with undo)."""
+        if not self._nodes_by_id:
+            return False
+        old_nodes = {nid: (float(n.pos().x()), float(n.pos().y())) for nid, n in self._nodes_by_id.items()}
+        old_groups = {
+            gid: (float(g.pos().x()), float(g.pos().y()), float(g.size()[0]), float(g.size()[1]))
+            for gid, g in self._groups_by_id.items()
+        }
+        new_nodes, new_groups = compute_left_to_right_layout(
+            self._nodes_by_id,
+            list(self._edges_by_id.values()),
+            self._groups_by_id,
+        )
+        self._apply_layout_snapshot(new_nodes, new_groups)
+        self._push_undo(
+            {
+                "kind": "auto_arrange",
+                "old_nodes": old_nodes,
+                "new_nodes": new_nodes,
+                "old_groups": old_groups,
+                "new_groups": new_groups,
+            }
+        )
+        self.fit_to_view()
+        self._schedule_minimap_refresh()
+        self._emit_status_hint(extra=f"Auto-arranged {len(new_nodes)} item(s) (Ctrl+Z to undo)")
+        return True
+
+    def _apply_layout_snapshot(
+        self,
+        node_pos: dict[str, tuple[float, float]],
+        group_bounds: dict[str, tuple[float, float, float, float]],
+    ) -> None:
+        self._moving_group_members = True
+        try:
+            batch: dict[str, tuple[float, float]] = {}
+            for nid, (nx, ny) in node_pos.items():
+                it = self._nodes_by_id.get(nid)
+                if it is not None:
+                    it.setPos(nx, ny)
+                    batch[nid] = (nx, ny)
+            if batch:
+                self.store.update_workflow_node_positions(batch)
+            for gid, (gx, gy, gw, gh) in group_bounds.items():
+                g = self._groups_by_id.get(gid)
+                if g is not None:
+                    g.set_group_meta(width=gw, height=gh)
+                    g.set_pos_silent(QPointF(gx, gy))
+                    self.store.update_workflow_group(gid, x=gx, y=gy, width=gw, height=gh)
+        finally:
+            self._moving_group_members = False
+        self._pending_positions.clear()
+        self._pending_group_positions.clear()
+        self._relayout_rework_edges()
+        self._layout_edge_labels()
+        self._schedule_minimap_refresh()
+
     def _show_canvas_context_menu(self, scene_pos: QPointF, global_pos: QPoint) -> None:
         menu = QMenu(self)
-        self._populate_add_menu(menu, scene_pos)
-        menu.exec(global_pos)
+        add_sub = menu.addMenu(lucide_icon("plus", size=14), "Add Step / Note")
+        self._populate_add_menu(add_sub, scene_pos)
+        menu.addSeparator()
+        a_search = menu.addAction(lucide_icon("search", size=14), f"Search Canvas…{self._sc_hint('wf_search')}")
+        a_arr = menu.addAction(lucide_icon("arrow-right", size=14), f"Auto-Arrange Left → Right{self._sc_hint('wf_auto_arrange')}")
+        a_arr.setEnabled(bool(self._nodes_by_id))
+        a_fit = menu.addAction(lucide_icon("maximize-2", size=14), f"Fit to View{self._sc_hint('wf_fit_view')}")
+        mm_lbl = "Hide Minimap" if self._minimap_visible else "Show Minimap"
+        a_mm = menu.addAction(lucide_icon("minimize-2" if self._minimap_visible else "maximize-2", size=14), f"{mm_lbl}{self._sc_hint('wf_toggle_minimap')}")
+        menu.addSeparator()
+        a_paste = menu.addAction(lucide_icon("clipboard-paste", size=14), f"Paste{self._sc_hint('wf_paste')}")
+        a_sel = menu.addAction(f"Select All{self._sc_hint('wf_select_all')}")
+        a_sel.setEnabled(bool(self._nodes_by_id or self._groups_by_id))
+        a_undo = menu.addAction(lucide_icon("undo-2", size=14), f"Undo{self._sc_hint('wf_undo')}")
+        a_undo.setEnabled(bool(self._undo_stack))
+        a_redo = menu.addAction(lucide_icon("redo-2", size=14), f"Redo{self._sc_hint('wf_redo')}")
+        a_redo.setEnabled(bool(self._redo_stack))
+        a_sc = None
+        if callable(self._on_open_shortcuts):
+            menu.addSeparator()
+            a_sc = menu.addAction(lucide_icon("keyboard", size=14), "Keyboard Shortcuts…")
+        chosen = menu.exec(global_pos)
+        if chosen is a_search:
+            self.open_search()
+        elif chosen is a_arr:
+            self.auto_arrange()
+        elif chosen is a_fit:
+            self.fit_to_view()
+        elif chosen is a_mm:
+            self.toggle_minimap()
+        elif chosen is a_paste:
+            self.paste_from_clipboard()
+        elif chosen is a_sel:
+            self.select_all()
+        elif chosen is a_undo:
+            self.undo()
+        elif chosen is a_redo:
+            self.redo()
+        elif a_sc is not None and chosen is a_sc:
+            self._on_open_shortcuts()
 
     def _on_connection_dropped_on_empty(
         self, fixed_node_id: str, fixed_port: str, scene_pos: QPointF, global_pos: QPoint
@@ -2957,6 +3382,7 @@ class WorkflowCanvasPane(QWidget):
         item.setSelected(True)
         self._set_tool("select")
         self._sync_empty_visibility()
+        self._schedule_minimap_refresh()
         self._push_undo({"kind": "add_node", "node_id": item.node_id})
         self._emit_status_hint(extra=f"Added step: {item.title()}")
         return item
@@ -2991,6 +3417,7 @@ class WorkflowCanvasPane(QWidget):
         item.setSelected(True)
         self._set_tool("select")
         self._sync_empty_visibility()
+        self._schedule_minimap_refresh()
         self._push_undo({"kind": "add_node", "node_id": item.node_id})
         self._emit_status_hint(extra="Added sticky note")
         return item
@@ -3144,6 +3571,7 @@ class WorkflowCanvasPane(QWidget):
                 pass
         self._relayout_rework_edges()
         self._layout_edge_labels()
+        self._schedule_minimap_refresh()
 
     def _attach_node_thumbnail(self, item: _FileNodeItem, path: Path) -> None:
         if self.thumbnails is None or not path.is_file():
@@ -3203,10 +3631,12 @@ class WorkflowCanvasPane(QWidget):
         self.edge_panel.setVisible(False)
         self.node_panel.setVisible(False)
         self.label_popup.setVisible(False)
+        self.search_bar.setVisible(False)
         self._relayout_rework_edges()
         self._layout_edge_labels()
         self.refresh_sources()
         self._reposition_overlays()
+        self._schedule_minimap_refresh()
         self.view.setFocus()
         self._emit_status_hint()
         self.workflow_changed.emit(self._workflow_id)
@@ -3362,6 +3792,7 @@ class WorkflowCanvasPane(QWidget):
                     "groups": [],
                 }
             )
+            self._schedule_minimap_refresh()
         self._emit_status_hint(
             extra=(
                 f"Added {added} node(s)"
@@ -3571,6 +4002,7 @@ class WorkflowCanvasPane(QWidget):
         self._relayout_rework_edges()
         self._layout_edge_labels()
         self._sync_empty_visibility()
+        self._schedule_minimap_refresh()
         removed_count = len(node_snaps) + len(group_snaps) + (len(sel_edges) if not sel_nodes else 0)
         parts = []
         if node_snaps:
@@ -3651,7 +4083,14 @@ class WorkflowCanvasPane(QWidget):
         if kind == "move_items":
             target = act["new"] if is_redo else act["old"]
             self._apply_positions_map(target)
+            self._schedule_minimap_refresh()
             self._emit_status_hint(extra="Redid move" if is_redo else "Undid move")
+            return True
+        if kind == "auto_arrange":
+            np = act["new_nodes"] if is_redo else act["old_nodes"]
+            gb = act["new_groups"] if is_redo else act["old_groups"]
+            self._apply_layout_snapshot(np, gb)
+            self._emit_status_hint(extra="Redid auto-arrange" if is_redo else "Undid auto-arrange")
             return True
         if kind == "batch_add":
             if not is_redo:
@@ -3938,6 +4377,9 @@ class WorkflowCanvasPane(QWidget):
         if isinstance(item, StepNodeItem):
             a_ed = menu.addAction(lucide_icon("pencil", size=14), "Rename / Edit Step…")
             a_att = menu.addAction(lucide_icon("plus", size=14), "Attach File…")
+            a_ctr = menu.addAction(lucide_icon("search", size=14), "Center View Here")
+            a_dup = menu.addAction(lucide_icon("copy-plus", size=14), f"Duplicate{self._sc_hint('wf_duplicate')}")
+            a_grp = menu.addAction(lucide_icon("layers", size=14), f"Group Selection…{self._sc_hint('wf_group_sel')}")
             menu.addSeparator()
             a_del = menu.addAction(lucide_icon("trash", size=14), "Remove Step from Canvas")
             chosen = menu.exec(global_pos)
@@ -3946,16 +4388,28 @@ class WorkflowCanvasPane(QWidget):
             elif chosen is a_att:
                 self._editing_node_id = node_id
                 self._attach_file_via_dialog()
+            elif chosen is a_ctr:
+                self.jump_to_item("node", node_id)
+            elif chosen is a_dup:
+                self.duplicate_selected()
+            elif chosen is a_grp:
+                self.group_selected_dialog()
             elif chosen is a_del:
                 self.delete_selected_nodes()
             return
         if isinstance(item, StickyNodeItem):
             a_ed = menu.addAction(lucide_icon("pencil", size=14), "Edit Sticky Note…")
+            a_ctr = menu.addAction(lucide_icon("search", size=14), "Center View Here")
+            a_dup = menu.addAction(lucide_icon("copy-plus", size=14), f"Duplicate{self._sc_hint('wf_duplicate')}")
             menu.addSeparator()
             a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Sticky Note")
             chosen = menu.exec(global_pos)
             if chosen is a_ed:
                 self._on_node_edit_requested(node_id)
+            elif chosen is a_ctr:
+                self.jump_to_item("node", node_id)
+            elif chosen is a_dup:
+                self.duplicate_selected()
             elif chosen is a_del:
                 self.delete_selected_nodes()
             return
@@ -3965,6 +4419,11 @@ class WorkflowCanvasPane(QWidget):
         a_corel.setEnabled(bool(p and p.is_file()))
         a_def = menu.addAction(lucide_icon("file", size=14), "Open in Default App")
         a_def.setEnabled(bool(p and p.is_file()))
+        menu.addSeparator()
+        a_ctr = menu.addAction(lucide_icon("search", size=14), "Center View Here")
+        a_copy = menu.addAction(lucide_icon("copy", size=14), f"Copy{self._sc_hint('wf_copy')}")
+        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), f"Duplicate{self._sc_hint('wf_duplicate')}")
+        a_grp = menu.addAction(lucide_icon("layers", size=14), f"Group Selection…{self._sc_hint('wf_group_sel')}")
         menu.addSeparator()
         n_sel = len([it for it in self.scene.selectedItems() if isinstance(it, _FileNodeItem)])
         a_rem = menu.addAction(
@@ -3978,6 +4437,14 @@ class WorkflowCanvasPane(QWidget):
         elif chosen is a_def and p is not None:
             _ok, msg = open_in_default_app(p)
             self.status_hint.emit(msg)
+        elif chosen is a_ctr:
+            self.jump_to_item("node", node_id)
+        elif chosen is a_copy:
+            self.copy_selected()
+        elif chosen is a_dup:
+            self.duplicate_selected()
+        elif chosen is a_grp:
+            self.group_selected_dialog()
         elif chosen is a_rem:
             self.delete_selected_nodes()
 
@@ -3990,11 +4457,17 @@ class WorkflowCanvasPane(QWidget):
             edge.setSelected(True)
         menu = QMenu(self)
         a_edit = menu.addAction(lucide_icon("pencil", size=14), "Edit Label…")
+        a_src = menu.addAction(lucide_icon("arrow-left", size=14), "Focus Source")
+        a_tgt = menu.addAction(lucide_icon("arrow-right", size=14), "Focus Target")
         menu.addSeparator()
         a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Connection")
         chosen = menu.exec(global_pos)
         if chosen is a_edit:
             self.open_inline_label_editor(edge_id)
+        elif chosen is a_src:
+            self.jump_to_item("node", edge.source_node_id)
+        elif chosen is a_tgt:
+            self.jump_to_item("node", edge.target_node_id)
         elif chosen is a_del:
             self.delete_selected_nodes()
 
@@ -4046,6 +4519,7 @@ class WorkflowCanvasPane(QWidget):
     def _on_zoom_changed(self, zoom: float) -> None:
         self.zoom_pct_btn.setText(f"{int(round(zoom * 100))}%")
         self._layout_edge_labels()
+        self._schedule_minimap_refresh()
         self._emit_status_hint()
 
     def _on_viewport_changed(self) -> None:
@@ -4053,6 +4527,7 @@ class WorkflowCanvasPane(QWidget):
             return
         self._viewport_dirty = True
         self._save_timer.start()
+        self._schedule_minimap_refresh()
 
     def _emit_status_hint(self, extra: str = "") -> None:
         tool_name = "Pan" if self.pan_btn.isChecked() else "Select"
@@ -4098,9 +4573,11 @@ class WorkflowCanvasPane(QWidget):
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
         mods = event.modifiers()
-        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
-        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         if key == Qt.Key.Key_Escape:
+            if self.search_bar.isVisible():
+                self.search_bar.close_bar()
+                event.accept()
+                return
             if self.label_popup.isVisible():
                 self.label_popup.cancel()
                 event.accept()
@@ -4112,48 +4589,86 @@ class WorkflowCanvasPane(QWidget):
             self.close_canvas()
             event.accept()
             return
-        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+        # Ignore canvas single-key shortcuts while typing in text inputs
+        focus = QApplication.focusWidget()
+        in_text = isinstance(focus, (QLineEdit, QPlainTextEdit))
+        if key == Qt.Key.Key_Backspace and not in_text:
             if self.delete_selected_nodes() > 0:
                 event.accept()
                 return
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         if has_ctrl and has_shift and key == Qt.Key.Key_Z:
             self.redo()
             event.accept()
             return
-        if has_ctrl and key == Qt.Key.Key_Z:
+
+        # Dynamic editable workflow shortcuts lookup (fallback to QKeySequence match)
+        clean_mods = mods & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.ShiftModifier
+            | Qt.KeyboardModifier.AltModifier
+        )
+        pressed_seq = QKeySequence(int(clean_mods.value) | int(key)).toString(QKeySequence.SequenceFormat.PortableText).lower()
+
+        def _hit(action_id: str) -> bool:
+            target = self._sc(action_id).lower()
+            return bool(target) and pressed_seq == target
+
+        if _hit("wf_search"):
+            self.open_search()
+            event.accept()
+            return
+        if _hit("wf_auto_arrange"):
+            self.auto_arrange()
+            event.accept()
+            return
+        if _hit("wf_undo") and not in_text:
             self.undo()
             event.accept()
             return
-        if has_ctrl and key == Qt.Key.Key_Y:
+        if _hit("wf_redo") and not in_text:
             self.redo()
             event.accept()
             return
-        if has_ctrl and key == Qt.Key.Key_A:
+        if _hit("wf_select_all") and not in_text:
             self.select_all()
             event.accept()
             return
-        if has_ctrl and key == Qt.Key.Key_C:
+        if _hit("wf_copy") and not in_text:
             self.copy_selected()
             event.accept()
             return
-        if has_ctrl and key == Qt.Key.Key_D:
-            self.duplicate_selected()
-            event.accept()
-            return
-        if has_ctrl and key == Qt.Key.Key_G:
-            self.group_selected_dialog()
-            event.accept()
-            return
-        if has_ctrl and key == Qt.Key.Key_V:
+        if _hit("wf_paste") and not in_text:
             self.paste_from_clipboard()
             event.accept()
             return
-        if not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
-            if key == Qt.Key.Key_H:
+        if _hit("wf_duplicate") and not in_text:
+            self.duplicate_selected()
+            event.accept()
+            return
+        if _hit("wf_group_sel") and not in_text:
+            self.group_selected_dialog()
+            event.accept()
+            return
+        if _hit("wf_delete") and not in_text:
+            if self.delete_selected_nodes() > 0:
+                event.accept()
+                return
+        if not in_text:
+            if _hit("wf_toggle_minimap"):
+                self.toggle_minimap()
+                event.accept()
+                return
+            if _hit("wf_fit_view"):
+                self.fit_to_view()
+                event.accept()
+                return
+            if _hit("wf_tool_pan"):
                 self._set_tool("pan")
                 event.accept()
                 return
-            if key == Qt.Key.Key_V:
+            if _hit("wf_tool_select"):
                 self._set_tool("select")
                 event.accept()
                 return

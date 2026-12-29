@@ -60,6 +60,22 @@ DEFAULT_SHORTCUTS: tuple[ShortcutDef, ...] = (
     ShortcutDef("ed_tool_blur", "Blur Tool", "editor", "B", "Proposed default"),
     ShortcutDef("ed_tool_crop", "Crop Tool", "editor", "C", "Proposed default"),
     ShortcutDef("ed_redo_alt", "Redo (CorelDRAW)", "editor", "Ctrl+Shift+Z", "CorelDRAW default"),
+
+    # ---------------- Workflow Canvas ----------------
+    ShortcutDef("wf_tool_select", "Select Tool", "workflow", "V", "Box/click select & move"),
+    ShortcutDef("wf_tool_pan", "Pan Tool", "workflow", "H", "Drag to pan canvas"),
+    ShortcutDef("wf_search", "Search Canvas", "workflow", "Ctrl+F", "Find files, steps, labels, notes"),
+    ShortcutDef("wf_toggle_minimap", "Toggle Minimap", "workflow", "M", "Show/hide navigation minimap"),
+    ShortcutDef("wf_auto_arrange", "Auto-Arrange Left to Right", "workflow", "Ctrl+Shift+L", "Tidy layout keeping groups & rework clear"),
+    ShortcutDef("wf_fit_view", "Fit Workflow to View", "workflow", "F", "Zoom to show all items"),
+    ShortcutDef("wf_group_sel", "Group Selected Items", "workflow", "Ctrl+G", "Create named group frame"),
+    ShortcutDef("wf_copy", "Copy Selected", "workflow", "Ctrl+C", "Copy nodes & internal connections"),
+    ShortcutDef("wf_paste", "Paste Items / Files", "workflow", "Ctrl+V", "Paste copied nodes or OS files"),
+    ShortcutDef("wf_duplicate", "Duplicate Selected", "workflow", "Ctrl+D", "Duplicate selection with arrows"),
+    ShortcutDef("wf_select_all", "Select All", "workflow", "Ctrl+A", "Select all nodes & groups"),
+    ShortcutDef("wf_delete", "Delete Selected", "workflow", "Delete", "Remove selected items from canvas"),
+    ShortcutDef("wf_undo", "Undo", "workflow", "Ctrl+Z", "Undo last canvas action"),
+    ShortcutDef("wf_redo", "Redo", "workflow", "Ctrl+Y", "Redo undone canvas action"),
 )
 
 SHORTCUT_BY_ID: dict[str, ShortcutDef] = {d.action_id: d for d in DEFAULT_SHORTCUTS}
@@ -102,11 +118,27 @@ def find_shortcut_conflicts(
         if other.scope == me.scope:
             conflicts.append(other)
             continue
-        # Intentional scoped override: editor F5 Freehand overrides global F5 Refresh while editing
+        # Intentional scoped overrides: editor F5 Freehand overrides global F5 Refresh while editing
         pair = {me.action_id, other.action_id}
         if pair == {"refresh_folder", "ed_tool_freehand"} and norm.lower() == "f5":
             continue
-        # Global chord with modifier (Ctrl/Alt) can also conflict with editor chord
+        # Workflow Canvas shares standard editing chords cleanly with global scope while canvas is active
+        if {me.scope, other.scope} == {"workflow", "global"} and {
+            me.action_id, other.action_id
+        } in (
+            {"wf_search", "find_search"},
+            {"wf_copy", "copy"},
+            {"wf_paste", "paste"},
+            {"wf_duplicate", "duplicate"},
+            {"wf_delete", "delete"},
+            {"wf_undo", "undo"},
+            {"wf_redo", "redo"},
+        ):
+            continue
+        # Global chord with modifier (Ctrl/Alt) can also conflict with editor/workflow chord
         if ("ctrl+" in norm.lower() or "alt+" in norm.lower()) and pair != {"redo", "ed_redo_alt"}:
+            # Allow workflow/editor separation since both never run at the same time
+            if {me.scope, other.scope} == {"workflow", "editor"}:
+                continue
             conflicts.append(other)
     return conflicts

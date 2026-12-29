@@ -42,7 +42,7 @@ class KeyboardShortcutsDialog(StyledDialog):
 
         top = QHBoxLayout()
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search actions, scope (global / editor), or keys…")
+        self.search_edit.setPlaceholderText("Search actions, scope (app / editor / workflow), or keys…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._populate)
         top.addWidget(self.search_edit, 1)
@@ -101,7 +101,7 @@ class KeyboardShortcutsDialog(StyledDialog):
         self._seq_edits.clear()
         self.table.setRowCount(len(self._visible_defs))
         for row, sdef in enumerate(self._visible_defs):
-            scope_txt = "Editor" if sdef.scope == "editor" else "App"
+            scope_txt = {"editor": "Editor", "workflow": "Workflow"}.get(sdef.scope, "App")
             it_scope = QTableWidgetItem(scope_txt)
             it_scope.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             it_scope.setData(Qt.ItemDataRole.UserRole, sdef.action_id)

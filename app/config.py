@@ -68,6 +68,7 @@ class AppConfig:
     preview_height: int = 195
     editor_side_visible: bool = True
     editor_side_width: int = 256
+    wf_minimap_visible: bool = True
     recent_colors: list[str] = field(default_factory=list)
     shortcut_overrides: dict[str, str] = field(default_factory=dict)
 

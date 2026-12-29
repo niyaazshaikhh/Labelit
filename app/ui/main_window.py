@@ -1384,6 +1384,8 @@ class MainWindow(QMainWindow):
             sc = effective_shortcut(aid, ov)
             act.setShortcut(QKeySequence(sc) if sc else QKeySequence())
         self.shot_editor.set_shortcut_labels(ov)
+        if self._workflow_canvas is not None:
+            self._workflow_canvas.apply_shortcuts()
 
     def _show_about(self) -> None:
         from app.ui.dialog_base import StyledDialog, make_action_button
@@ -2063,13 +2065,21 @@ class MainWindow(QMainWindow):
                 self.store,
                 thumbnails=self.thumbnails,
                 get_current_folder=lambda: self.explorer.current_folder,
+                get_shortcut_overrides=lambda: self.config.shortcut_overrides,
+                on_open_shortcuts=self._show_shortcuts_dialog,
+                minimap_visible=self.config.wf_minimap_visible,
                 parent=self,
             )
             wc.closed.connect(self.return_to_files)
             wc.status_hint.connect(self._on_workflow_status_hint)
+            wc.minimap_toggled.connect(self._on_workflow_minimap_toggled)
             self._workflow_canvas = wc
             self.center_stack.addWidget(wc)  # index 5
         return self._workflow_canvas
+
+    def _on_workflow_minimap_toggled(self, visible: bool) -> None:
+        self.config.wf_minimap_visible = bool(visible)
+        self.config.save(self.data_paths["root"])
 
     def _on_workflow_status_hint(self, text: str) -> None:
         if self.is_workflow_active():
@@ -2226,6 +2236,9 @@ class MainWindow(QMainWindow):
             self.shot_editor.close_editor()
             return
         if self.is_workflow_active():
+            if self._workflow_canvas.search_bar.isVisible():
+                self._workflow_canvas.search_bar.close_bar()
+                return
             if self._workflow_canvas.label_popup.isVisible():
                 self._workflow_canvas.label_popup.cancel()
                 return
@@ -2378,6 +2391,9 @@ class MainWindow(QMainWindow):
             self._apply_history_entry(self._nav_history[self._nav_index])
 
     def _open_search(self) -> None:
+        if self.is_workflow_active():
+            self._workflow_canvas.open_search()
+            return
         self._switch_center_view(2)
         self.search_pane.refresh_filter_choices()
         self.search_pane.run_search()
