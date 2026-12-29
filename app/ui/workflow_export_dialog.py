@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 
 from app.services.prompt_export import format_bytes
 from app.ui.dialog_base import StyledDialog, make_action_button
+from app.ui.theme import resolve_theme, theme_colors
 
 
 class ExportWorkflowDialog(StyledDialog):
@@ -29,6 +30,7 @@ class ExportWorkflowDialog(StyledDialog):
         file_count: int,
         total_bytes: int,
         missing_count: int = 0,
+        offline_count: int = 0,
         parent: QWidget | None = None,
     ):
         super().__init__(
@@ -37,6 +39,8 @@ class ExportWorkflowDialog(StyledDialog):
             "folder-output",
             parent=parent,
         )
+        self.missing_count = int(missing_count)
+        self.offline_count = int(offline_count)
         form = QFormLayout()
         form.setSpacing(8)
 
@@ -64,11 +68,35 @@ class ExportWorkflowDialog(StyledDialog):
         self.body_layout.addWidget(self.rb_refs)
         self.body_layout.addWidget(self.rb_res)
 
-        if missing_count > 0:
-            warn = QLabel(f"Note: {missing_count} referenced file(s) are missing on disk and will be listed in verification.")
-            warn.setObjectName("dlgDanger")
-            warn.setWordWrap(True)
-            self.body_layout.addWidget(warn)
+        safety_lbl = QLabel("Copy-only & safe: original files are never modified, and earlier exports are never overwritten.")
+        safety_lbl.setObjectName("dlgSubtitle")
+        safety_lbl.setWordWrap(True)
+        self.body_layout.addWidget(safety_lbl)
+
+        self.missing_warn_lbl: QLabel | None = None
+        if self.missing_count > 0:
+            self.missing_warn_lbl = QLabel(
+                f"Missing: {self.missing_count} referenced file(s) not found on disk — skipped and listed in verification."
+            )
+            self.missing_warn_lbl.setObjectName("dlgDanger")
+            self.missing_warn_lbl.setWordWrap(True)
+            self.body_layout.addWidget(self.missing_warn_lbl)
+
+        self.offline_warn_lbl: QLabel | None = None
+        if self.offline_count > 0:
+            from PySide6.QtWidgets import QApplication
+            app = QApplication.instance()
+            eff = "light" if (isinstance(app, QApplication) and app.palette().window().color().lightness() > 140) else "dark"
+            c = theme_colors(resolve_theme("light" if eff == "light" else "dark_modern"))
+            self.offline_warn_lbl = QLabel(
+                f"Offline SMB: {self.offline_count} network file(s) unreachable (drive may be disconnected) — skipped cleanly."
+            )
+            self.offline_warn_lbl.setWordWrap(True)
+            self.offline_warn_lbl.setStyleSheet(
+                f"background: {c['wf_banner_found_bg']}; color: {c['wf_banner_found_fg']}; "
+                f"border: 1px solid {c['wf_banner_found_border']}; border-radius: 6px; padding: 6px 8px; font-size: 8.2pt;"
+            )
+            self.body_layout.addWidget(self.offline_warn_lbl)
 
         cancel_btn = make_action_button("Cancel", "x")
         cancel_btn.clicked.connect(self.reject)
@@ -77,7 +105,8 @@ class ExportWorkflowDialog(StyledDialog):
         self.footer_layout.addStretch(1)
         self.footer_layout.addWidget(cancel_btn)
         self.footer_layout.addWidget(self.export_btn)
-        self.set_preferred_size(560, 290)
+        extra_h = (36 if self.missing_count > 0 else 0) + (42 if self.offline_count > 0 else 0)
+        self.set_preferred_size(560, 310 + extra_h)
 
     def _browse(self) -> None:
         picked = QFileDialog.getExistingDirectory(self, "Choose Workflow Export Folder", self.dir_edit.text())

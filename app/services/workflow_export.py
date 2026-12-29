@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any
 
 from PySide6.QtCore import QMarginsF, QRectF, QSize, QSizeF, Qt
@@ -42,6 +43,7 @@ from PySide6.QtGui import (
 
 from app.db.store import DataStore
 from app.services.filesystem import compute_sha256
+from app.services.win_nav import is_network_or_unc_path
 from app.ui.workflow_details import WF_REF_RE
 
 SCHEMA_VERSION = "0.2"
@@ -89,6 +91,8 @@ class WorkflowExportResult:
     copied_files: int = 0
     copied_bytes: int = 0
     missing_files: list[str] = field(default_factory=list)
+    offline_files: list[str] = field(default_factory=list)
+    cancelled: bool = False
     warnings: list[str] = field(default_factory=list)
     verified_ok: bool = False
     leaked_original_paths: list[str] = field(default_factory=list)
@@ -198,7 +202,43 @@ def order_workflow_in_process_order(
     return ordered_nodes, rework_edge_ids, dict(out_degree)
 
 
-def collect_workflow_file_paths(store: DataStore, workflow_id: str) -> list[dict[str, Any]]:
+def _probe_export_entry(
+    p_str: str,
+    *,
+    health_states: dict[str, str] | None = None,
+    network_roots: set[str] | None = None,
+) -> tuple[bool, int, str]:
+    """Return (exists, size_bytes, health) respecting cached _health_state without blocking on offline SMB."""
+    nk = os.path.normcase(os.path.normpath(p_str))
+    cached = (health_states or {}).get(nk, "")
+    if cached == "offline":
+        return False, 0, "offline"
+    if cached == "missing":
+        return False, 0, "missing"
+    p = Path(p_str)
+    try:
+        st = p.stat()
+        import stat as _stat
+        if _stat.S_ISREG(st.st_mode):
+            return True, int(st.st_size), "ok"
+        return False, 0, "missing"
+    except FileNotFoundError:
+        return False, 0, "missing"
+    except NotADirectoryError:
+        return False, 0, "missing"
+    except OSError:
+        if is_network_or_unc_path(p_str, network_roots):
+            return False, 0, "offline"
+        return False, 0, "missing"
+
+
+def collect_workflow_file_paths(
+    store: DataStore,
+    workflow_id: str,
+    *,
+    health_states: dict[str, str] | None = None,
+    network_roots: set[str] | None = None,
+) -> list[dict[str, Any]]:
     """Collect every unique original file referenced by a workflow (file nodes + step attachments)."""
     items: list[dict[str, Any]] = []
     seen_norm: set[str] = set()
@@ -211,9 +251,19 @@ def collect_workflow_file_paths(store: DataStore, workflow_id: str) -> list[dict
                 nk = os.path.normcase(os.path.normpath(p_str))
                 if nk not in seen_norm:
                     seen_norm.add(nk)
-                    p = Path(p_str)
-                    sz = p.stat().st_size if p.is_file() else 0
-                    items.append({"file_id": ref_id, "name": p.name, "path": p_str, "size_bytes": sz, "exists": p.is_file()})
+                    exists, sz, health = _probe_export_entry(
+                        p_str, health_states=health_states, network_roots=network_roots
+                    )
+                    items.append(
+                        {
+                            "file_id": ref_id,
+                            "name": Path(p_str).name,
+                            "path": p_str,
+                            "size_bytes": sz,
+                            "exists": exists,
+                            "health": health,
+                        }
+                    )
         else:
             meta = _parse_meta(nd.get("meta_json"))
             for af in meta.get("attached_files") or []:
@@ -223,9 +273,19 @@ def collect_workflow_file_paths(store: DataStore, workflow_id: str) -> list[dict
                 nk = os.path.normcase(os.path.normpath(p_str))
                 if nk not in seen_norm:
                     seen_norm.add(nk)
-                    p = Path(p_str)
-                    sz = p.stat().st_size if p.is_file() else 0
-                    items.append({"file_id": str(af.get("file_id") or ""), "name": str(af.get("name") or p.name), "path": p_str, "size_bytes": sz, "exists": p.is_file()})
+                    exists, sz, health = _probe_export_entry(
+                        p_str, health_states=health_states, network_roots=network_roots
+                    )
+                    items.append(
+                        {
+                            "file_id": str(af.get("file_id") or ""),
+                            "name": str(af.get("name") or Path(p_str).name),
+                            "path": p_str,
+                            "size_bytes": sz,
+                            "exists": exists,
+                            "health": health,
+                        }
+                    )
     return items
 
 
@@ -240,7 +300,11 @@ def _resolve_wf_note_tokens(note_raw: str, title_by_id: dict[str, str]) -> str:
 def _copy_resources(
     file_entries: list[dict[str, Any]],
     bundle_dir: Path,
-) -> tuple[dict[str, str], int, int, list[str]]:
+    *,
+    cancel_event: threading.Event | None = None,
+    progress_cb=None,
+    network_roots: set[str] | None = None,
+) -> tuple[dict[str, str], int, int, list[str], list[str], bool]:
     """Copy referenced originals into bundle_dir/resources/ with unique collision-safe names."""
     res_dir = bundle_dir / "resources"
     res_dir.mkdir(parents=True, exist_ok=True)
@@ -249,12 +313,35 @@ def _copy_resources(
     copied_count = 0
     copied_bytes = 0
     missing: list[str] = []
+    offline: list[str] = []
+    total = len(file_entries)
 
     for idx, fe in enumerate(file_entries, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            return path_to_rel, copied_count, copied_bytes, missing, offline, True
         src = Path(fe["path"])
         nk = os.path.normcase(os.path.normpath(fe["path"]))
-        if not src.is_file():
+        if progress_cb is not None:
+            try:
+                progress_cb(idx - 1, max(1, total), src.name)
+            except Exception:
+                pass
+        health = str(fe.get("health") or "")
+        if health == "offline":
+            offline.append(fe["path"])
+            continue
+        if health == "missing" or not fe.get("exists", True):
             missing.append(fe["path"])
+            continue
+        try:
+            if not src.is_file():
+                missing.append(fe["path"])
+                continue
+        except OSError:
+            if is_network_or_unc_path(fe["path"], network_roots):
+                offline.append(fe["path"])
+            else:
+                missing.append(fe["path"])
             continue
         safe_name = _SAFE_RE.sub("_", src.name).strip("._") or f"file_{idx}"
         cand_name = safe_name
@@ -266,12 +353,121 @@ def _copy_resources(
             n += 1
         used_names.add(cand_name.lower())
         dst = res_dir / cand_name
-        shutil.copy2(src, dst)
-        rel = f"resources/{cand_name}"
-        path_to_rel[nk] = rel
-        copied_count += 1
-        copied_bytes += dst.stat().st_size
-    return path_to_rel, copied_count, copied_bytes, missing
+        try:
+            shutil.copy2(src, dst)
+            rel = f"resources/{cand_name}"
+            path_to_rel[nk] = rel
+            copied_count += 1
+            copied_bytes += dst.stat().st_size
+        except FileNotFoundError:
+            missing.append(fe["path"])
+        except OSError:
+            if is_network_or_unc_path(fe["path"], network_roots):
+                offline.append(fe["path"])
+            else:
+                missing.append(fe["path"])
+    if progress_cb is not None:
+        try:
+            progress_cb(total, max(1, total), "Verifying bundle…")
+        except Exception:
+            pass
+    return path_to_rel, copied_count, copied_bytes, missing, offline, False
+
+
+def prepare_workflow_export_dir(
+    output_root: Path,
+    bundle_name: str,
+    *,
+    now_dt: datetime | None = None,
+) -> Path:
+    """Create and return a unique non-overwriting bundle directory."""
+    bundle_dir = _unique_bundle_dir(Path(output_root), bundle_name or "Workflow", now_dt=now_dt)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    return bundle_dir
+
+
+def render_workflow_visuals(
+    store: DataStore,
+    workflow_id: str,
+    bundle_dir: Path,
+    *,
+    include_resources: bool,
+    scene,
+    content_rect: QRectF | None = None,
+    bg_color: QColor | None = None,
+    health_states: dict[str, str] | None = None,
+    network_roots: set[str] | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Render workflow.png and workflow.pdf safely on the Qt UI thread before starting async copy."""
+    if scene is None:
+        return None, None
+    wf = store.get_workflow(workflow_id)
+    if wf is None:
+        return None, None
+    wf_name = str(wf.get("name") or "Workflow")
+    mode = "resources" if include_resources else "references"
+    nodes = store.list_workflow_nodes(workflow_id)
+    edges = store.list_workflow_edges(workflow_id)
+    groups = store.list_workflow_groups(workflow_id)
+    ordered_nodes, rework_edge_ids, _out = order_workflow_in_process_order(nodes, edges)
+    file_recs: dict[str, dict[str, Any]] = {}
+    for nd in nodes:
+        if str(nd.get("node_kind") or "file").lower() == "file":
+            ref_id = str(nd.get("ref_id") or "")
+            rec = store.get_file_record(ref_id) if ref_id else None
+            if rec is not None:
+                file_recs[str(nd["id"])] = rec
+
+    title_by_id: dict[str, str] = {}
+    for nd in nodes:
+        nid = str(nd["id"])
+        rec = file_recs.get(nid)
+        title_by_id[nid] = str((rec.get("name") if rec else "") or nd.get("title") or nid[:8])
+    for g in groups:
+        title_by_id[str(g["id"])] = str(g.get("title") or "Group")
+    for e in edges:
+        title_by_id[str(e["id"])] = str(e.get("label") or "").strip() or (
+            f"{title_by_id.get(str(e['source_node_id']), '')} -> {title_by_id.get(str(e['target_node_id']), '')}"
+        )
+
+    def _node_path_display(nd: dict[str, Any]) -> str:
+        rec = file_recs.get(str(nd["id"]))
+        if rec is None:
+            return ""
+        raw_p = str(rec.get("resolved_path") or "")
+        if not raw_p:
+            return ""
+        if include_resources:
+            nk = os.path.normcase(os.path.normpath(raw_p))
+            hs = (health_states or {}).get(nk, "")
+            if hs == "offline":
+                return "(offline)"
+            if hs == "missing":
+                return "(missing)"
+            safe_name = _SAFE_RE.sub("_", Path(raw_p).name).strip("._") or "file"
+            return f"resources/{safe_name}"
+        return raw_p
+
+    bg = bg_color or QColor("#1F1F1F")
+    rect = content_rect if content_rect is not None else scene.itemsBoundingRect()
+    png_path = bundle_dir / "workflow.png"
+    _render_scene_png(scene, rect, png_path, bg)
+    pdf_path = bundle_dir / "workflow.pdf"
+    _render_workflow_pdf(
+        scene,
+        rect,
+        pdf_path,
+        wf_name=wf_name,
+        mode=mode,
+        ordered_nodes=ordered_nodes,
+        edges=edges,
+        rework_edge_ids=rework_edge_ids,
+        groups=groups,
+        path_display_fn=_node_path_display,
+        title_by_id=title_by_id,
+        bg_color=bg,
+    )
+    return png_path, pdf_path
 
 
 def _render_scene_png(scene, content_rect: QRectF, out_path: Path, bg_color: QColor) -> tuple[int, int]:
@@ -446,8 +642,48 @@ def _render_workflow_pdf(
     return page_count
 
 
-def export_workflow_bundle(
+def snapshot_workflow_for_export(
     store: DataStore,
+    workflow_id: str,
+    *,
+    health_states: dict[str, str] | None = None,
+    network_roots: set[str] | None = None,
+) -> dict[str, Any]:
+    """Snapshot all SQLite rows on the UI thread so async export workers never touch SQLite connections."""
+    wf = store.get_workflow(workflow_id)
+    if wf is None:
+        raise ValueError(f"Workflow not found: {workflow_id}")
+    nodes = store.list_workflow_nodes(workflow_id)
+    edges = store.list_workflow_edges(workflow_id)
+    groups = store.list_workflow_groups(workflow_id)
+    file_recs: dict[str, dict[str, Any]] = {}
+    for nd in nodes:
+        if str(nd.get("node_kind") or "file").lower() == "file":
+            ref_id = str(nd.get("ref_id") or "")
+            rec = store.get_file_record(ref_id) if ref_id else None
+            if rec is not None:
+                file_recs[str(nd["id"])] = dict(rec)
+    job_name = ""
+    if wf.get("job_id"):
+        job = store.get_group(str(wf["job_id"]))
+        if job is not None:
+            job_name = str(job.get("name") or "")
+    file_entries = collect_workflow_file_paths(
+        store, workflow_id, health_states=health_states, network_roots=network_roots
+    )
+    return {
+        "wf": dict(wf),
+        "nodes": [dict(n) for n in nodes],
+        "edges": [dict(e) for e in edges],
+        "groups": [dict(g) for g in groups],
+        "file_recs": file_recs,
+        "file_entries": [dict(fe) for fe in file_entries],
+        "job_name": job_name,
+    }
+
+
+def export_workflow_bundle(
+    store: DataStore | None,
     workflow_id: str,
     output_root: Path,
     *,
@@ -457,53 +693,87 @@ def export_workflow_bundle(
     content_rect: QRectF | None = None,
     bg_color: QColor | None = None,
     now_dt: datetime | None = None,
+    bundle_dir: Path | None = None,
+    pre_rendered_png: Path | None = None,
+    pre_rendered_pdf: Path | None = None,
+    health_states: dict[str, str] | None = None,
+    network_roots: set[str] | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb=None,
+    snapshot: dict[str, Any] | None = None,
 ) -> WorkflowExportResult:
     """Export a full workflow bundle (PNG, PDF, prompt.md, labels.jsonl, optional resources/)."""
     import time
 
     t0 = time.monotonic()
-    wf = store.get_workflow(workflow_id)
-    if wf is None:
-        raise ValueError(f"Workflow not found: {workflow_id}")
-
+    if snapshot is None:
+        if store is None:
+            raise ValueError("Either store or snapshot must be provided")
+        snapshot = snapshot_workflow_for_export(
+            store, workflow_id, health_states=health_states, network_roots=network_roots
+        )
+    wf = snapshot["wf"]
     wf_name = str(wf.get("name") or "Workflow")
     mode = "resources" if include_resources else "references"
-    bundle_dir = _unique_bundle_dir(Path(output_root), bundle_name or wf_name, now_dt=now_dt)
-    bundle_dir.mkdir(parents=True, exist_ok=True)
+    if bundle_dir is None:
+        bundle_dir = prepare_workflow_export_dir(output_root, bundle_name or wf_name, now_dt=now_dt)
+    else:
+        bundle_dir = Path(bundle_dir)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
     res = WorkflowExportResult(bundle_dir=bundle_dir, mode=mode)
+    if pre_rendered_png is not None:
+        res.png_path = Path(pre_rendered_png)
+    if pre_rendered_pdf is not None:
+        res.pdf_path = Path(pre_rendered_pdf)
 
-    nodes = store.list_workflow_nodes(workflow_id)
-    edges = store.list_workflow_edges(workflow_id)
-    groups = store.list_workflow_groups(workflow_id)
+    nodes = snapshot["nodes"]
+    edges = snapshot["edges"]
+    groups = snapshot["groups"]
     ordered_nodes, rework_edge_ids, out_degree = order_workflow_in_process_order(nodes, edges)
-
-    # Collect live file records for all file nodes
-    file_recs: dict[str, dict[str, Any]] = {}
-    for nd in nodes:
-        if str(nd.get("node_kind") or "file").lower() == "file":
-            ref_id = str(nd.get("ref_id") or "")
-            rec = store.get_file_record(ref_id) if ref_id else None
-            if rec is not None:
-                file_recs[str(nd["id"])] = rec
+    file_recs: dict[str, dict[str, Any]] = snapshot["file_recs"]
 
     # Copy resources ONLY in Resources mode
-    file_entries = collect_workflow_file_paths(store, workflow_id)
+    file_entries = snapshot["file_entries"]
     orig_paths_to_check = [fe["path"] for fe in file_entries]
     path_to_rel: dict[str, str] = {}
     if include_resources:
-        path_to_rel, res.copied_files, res.copied_bytes, res.missing_files = _copy_resources(
-            file_entries, bundle_dir
+        path_to_rel, res.copied_files, res.copied_bytes, res.missing_files, res.offline_files, was_cancelled = _copy_resources(
+            file_entries,
+            bundle_dir,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+            network_roots=network_roots,
         )
+        if was_cancelled:
+            res.cancelled = True
+            res.warnings.append("Export cancelled by user")
+            res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return res
     else:
         for fe in file_entries:
-            if not fe["exists"]:
+            if fe.get("health") == "offline":
+                res.offline_files.append(fe["path"])
+            elif not fe["exists"]:
                 res.missing_files.append(fe["path"])
+        if progress_cb is not None:
+            try:
+                progress_cb(1, 1, "Writing prompt & labels…")
+            except Exception:
+                pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        res.cancelled = True
+        res.warnings.append("Export cancelled by user")
+        res.elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return res
 
     def _display_path_for_raw(raw_path: str) -> str:
         if not raw_path:
             return ""
         if include_resources:
             nk = os.path.normcase(os.path.normpath(raw_path))
+            if raw_path in res.offline_files:
+                return "(offline)"
             return path_to_rel.get(nk, "(missing)")
         return raw_path
 
@@ -532,37 +802,34 @@ def export_workflow_bundle(
         for mid in gm.get("node_ids") or []:
             node_groups[str(mid)].append(str(g["id"]))
 
-    # 1. workflow.png & workflow.pdf (when scene is supplied)
+    # 1. workflow.png & workflow.pdf (only render if not pre-rendered safely on UI thread)
     bg = bg_color or QColor("#1F1F1F")
-    if scene is not None:
+    if scene is not None and (res.png_path is None or res.pdf_path is None):
         rect = content_rect if content_rect is not None else scene.itemsBoundingRect()
-        png_path = bundle_dir / "workflow.png"
-        _render_scene_png(scene, rect, png_path, bg)
-        res.png_path = png_path
-
-        pdf_path = bundle_dir / "workflow.pdf"
-        _render_workflow_pdf(
-            scene,
-            rect,
-            pdf_path,
-            wf_name=wf_name,
-            mode=mode,
-            ordered_nodes=ordered_nodes,
-            edges=edges,
-            rework_edge_ids=rework_edge_ids,
-            groups=groups,
-            path_display_fn=_node_path_display,
-            title_by_id=title_by_id,
-            bg_color=bg,
-        )
-        res.pdf_path = pdf_path
+        if res.png_path is None:
+            png_path = bundle_dir / "workflow.png"
+            _render_scene_png(scene, rect, png_path, bg)
+            res.png_path = png_path
+        if res.pdf_path is None:
+            pdf_path = bundle_dir / "workflow.pdf"
+            _render_workflow_pdf(
+                scene,
+                rect,
+                pdf_path,
+                wf_name=wf_name,
+                mode=mode,
+                ordered_nodes=ordered_nodes,
+                edges=edges,
+                rework_edge_ids=rework_edge_ids,
+                groups=groups,
+                path_display_fn=_node_path_display,
+                title_by_id=title_by_id,
+                bg_color=bg,
+            )
+            res.pdf_path = pdf_path
 
     # 2. prompt.md (process order, branches, rework loops, groups, sticky notes, zero original paths in Resources!)
-    job_name = ""
-    if wf.get("job_id"):
-        job = store.get_group(str(wf["job_id"]))
-        if job is not None:
-            job_name = str(job.get("name") or "")
+    job_name = str(snapshot.get("job_name") or "")
 
     out_edges_by_src: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for e in sorted(edges, key=lambda x: str(x["id"])):
@@ -856,4 +1123,6 @@ def _verify_workflow_export(
 
     if res.missing_files:
         res.warnings.append(f"{len(res.missing_files)} referenced source file(s) missing on disk")
+    if res.offline_files:
+        res.warnings.append(f"{len(res.offline_files)} referenced source file(s) offline / unreachable on network")
     res.verified_ok = ok

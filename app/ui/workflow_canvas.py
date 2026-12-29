@@ -66,6 +66,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -73,7 +74,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
+from app.services.win_nav import (
+    get_network_drive_roots,
+    is_network_or_unc_path,
+    reveal_in_windows_explorer,
+)
 from app.ui.dialog_base import ask_confirm, ask_text, pick_color
 from app.ui.inspector_pane import InspectorPane
 from app.ui.shortcuts import effective_shortcut
@@ -235,6 +240,8 @@ class _HealthBridge(QObject):
     probe_done = Signal(int, int, str, str, str)  # (health_gen, node_probe_gen, node_id, state, reason)
     reloc_done = Signal(int, str, str)  # (reloc_gen, node_id, relocated_path)
     reloc_scan_finished = Signal(int, bool)  # (reloc_gen, cancelled_or_timed_out)
+    export_progress = Signal(int, int, int, str)  # (export_gen, done, total, label)
+    export_finished = Signal(int, object)  # (export_gen, WorkflowExportResult | Exception)
 
 
 class _FnRunnable(QRunnable):
@@ -1737,6 +1744,8 @@ class WorkflowCanvasPane(QWidget):
         self._health_bridge.probe_done.connect(self._on_probe_done)
         self._health_bridge.reloc_done.connect(self._on_reloc_done)
         self._health_bridge.reloc_scan_finished.connect(self._on_reloc_scan_finished)
+        self._health_bridge.export_progress.connect(self._on_export_progress)
+        self._health_bridge.export_finished.connect(self._on_export_finished)
 
         self._health_local_pool = QThreadPool(self)
         self._health_local_pool.setMaxThreadCount(2)
@@ -1744,6 +1753,13 @@ class WorkflowCanvasPane(QWidget):
         self._health_net_pool.setMaxThreadCount(1)
         self._reloc_pool = QThreadPool(self)
         self._reloc_pool.setMaxThreadCount(1)
+        self._export_pool = QThreadPool(self)
+        self._export_pool.setMaxThreadCount(1)
+        self._export_gen = 0
+        self._export_cancel_event = threading.Event()
+        self._export_running = False
+        self._export_bundle_name = ""
+        self._last_export_dir: Path | None = None
 
         self._local_probe_timeout_ms = 3000
         self._net_probe_timeout_ms = 6000
@@ -1938,6 +1954,45 @@ class WorkflowCanvasPane(QWidget):
         tb.addWidget(self.done_btn)
 
         root.addWidget(self.top_bar)
+
+        # Compact inline async export progress/completion bar (Phase 5)
+        self.wf_export_bar = QFrame()
+        self.wf_export_bar.setObjectName("wfExportBar")
+        self.wf_export_bar.setVisible(False)
+        self.wf_export_bar.setFixedHeight(32)
+        eb_lay = QHBoxLayout(self.wf_export_bar)
+        eb_lay.setContentsMargins(10, 4, 10, 4)
+        eb_lay.setSpacing(8)
+        self.wf_export_msg_lbl = QLabel("")
+        self.wf_export_msg_lbl.setStyleSheet("font-size: 8pt; font-weight: 600; background: transparent; border: none;")
+        eb_lay.addWidget(self.wf_export_msg_lbl, 1)
+        self.wf_export_progress = QProgressBar()
+        self.wf_export_progress.setFixedWidth(150)
+        self.wf_export_progress.setFixedHeight(6)
+        self.wf_export_progress.setTextVisible(False)
+        self.wf_export_progress.setVisible(False)
+        eb_lay.addWidget(self.wf_export_progress)
+        self.wf_export_open_btn = QPushButton("Open Folder")
+        self.wf_export_open_btn.setFixedHeight(22)
+        self.wf_export_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.wf_export_open_btn.setToolTip("Open exported workflow bundle folder in Windows Explorer")
+        self.wf_export_open_btn.clicked.connect(self._open_last_export_folder)
+        self.wf_export_open_btn.setVisible(False)
+        eb_lay.addWidget(self.wf_export_open_btn)
+        self.wf_export_cancel_btn = QPushButton("Cancel")
+        self.wf_export_cancel_btn.setFixedHeight(22)
+        self.wf_export_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.wf_export_cancel_btn.setToolTip("Cancel background export (originals remain untouched)")
+        self.wf_export_cancel_btn.clicked.connect(self.cancel_active_export)
+        self.wf_export_cancel_btn.setVisible(False)
+        eb_lay.addWidget(self.wf_export_cancel_btn)
+        self.wf_export_close_btn = QPushButton("×")
+        self.wf_export_close_btn.setObjectName("iconBtn")
+        self.wf_export_close_btn.setFixedSize(22, 22)
+        self.wf_export_close_btn.setToolTip("Dismiss export status bar")
+        self.wf_export_close_btn.clicked.connect(lambda: self.wf_export_bar.setVisible(False))
+        eb_lay.addWidget(self.wf_export_close_btn)
+        root.addWidget(self.wf_export_bar)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -2480,6 +2535,8 @@ class WorkflowCanvasPane(QWidget):
 
         self.progress_pill.apply_theme(eff, c)
         self._apply_save_pill_style(c)
+        if hasattr(self, "wf_export_bar"):
+            self._style_export_bar(getattr(self, "_export_bar_mode", "info"))
         self.mapping_pill.setStyleSheet(pill_stylesheet(muted, font_pt=7.5))
 
         self.empty_card.setStyleSheet(
@@ -6130,18 +6187,242 @@ class WorkflowCanvasPane(QWidget):
     def fit_to_view(self) -> None:
         self.view.fit_to_contents()
 
+    def _cached_health_states(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for it in self._nodes_by_id.values():
+            if isinstance(it, _FileNodeItem) and it.file_path():
+                nk = os.path.normcase(os.path.normpath(it.file_path()))
+                out[nk] = it.health_state()
+        return out
+
+    def _style_export_bar(self, mode: str) -> None:
+        self._export_bar_mode = mode
+        _eff, c = _current_palette_colors()
+        if mode == "error":
+            bg, bd, fg = c["wf_save_error_bg"], c["wf_save_error_border"], c["wf_save_error_fg"]
+        elif mode == "warn":
+            bg, bd, fg = c["wf_banner_found_bg"], c["wf_banner_found_border"], c["wf_banner_found_fg"]
+        elif mode == "done":
+            bg, bd, fg = c["chip_bg"], c["wf_status_done"], c["wf_status_done"]
+        else:
+            bg, bd, fg = c["side"], c["border"], c["text"]
+        self.wf_export_bar.setStyleSheet(
+            f"QFrame#wfExportBar {{ background: {bg}; border-bottom: 1px solid {bd}; }}"
+            f"QFrame#wfExportBar QLabel {{ color: {fg}; background: transparent; border: none; }}"
+            f"QFrame#wfExportBar QProgressBar {{ background: {c['wf_node_tile_bg']}; border: none; border-radius: 3px; }}"
+            f"QFrame#wfExportBar QProgressBar::chunk {{ background: {c['primary']}; border-radius: 3px; }}"
+        )
+
+    def _open_last_export_folder(self) -> None:
+        if self._last_export_dir is not None:
+            reveal_in_windows_explorer(self._last_export_dir)
+
+    def cancel_active_export(self) -> None:
+        if self._export_running:
+            self._export_cancel_event.set()
+            self.wf_export_msg_lbl.setText("Cancelling export…")
+            self.wf_export_cancel_btn.setEnabled(False)
+
+    def wait_for_export(self, timeout_ms: int = 5000) -> bool:
+        """Pump Qt events until any background workflow export finishes (for deterministic tests)."""
+        app = QApplication.instance()
+        deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+        while time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            if not self._export_running:
+                return True
+            time.sleep(0.01)
+        return not self._export_running
+
+    def _on_export_progress(self, e_gen: int, done: int, total: int, label: str) -> None:
+        if self._shutting_down or e_gen != self._export_gen:
+            return
+        self.wf_export_progress.setMaximum(max(1, int(total)))
+        self.wf_export_progress.setValue(min(max(0, int(done)), max(1, int(total))))
+        self.wf_export_msg_lbl.setText(f"Exporting '{self._export_bundle_name}' · {label}")
+
+    def _on_export_finished(self, e_gen: int, payload: object) -> None:
+        if self._shutting_down or e_gen != self._export_gen:
+            return
+        self._export_running = False
+        self.wf_export_progress.setVisible(False)
+        self.wf_export_cancel_btn.setVisible(False)
+        self.wf_export_cancel_btn.setEnabled(True)
+        self.wf_export_close_btn.setVisible(True)
+        self.export_btn.setEnabled(True)
+
+        if isinstance(payload, Exception):
+            self._style_export_bar("error")
+            self.wf_export_open_btn.setVisible(False)
+            self.wf_export_msg_lbl.setText(f"Export failed: {payload}")
+            self.wf_export_bar.setVisible(True)
+            return
+
+        res = payload
+        self._last_export_dir = getattr(res, "bundle_dir", None)
+        if getattr(res, "cancelled", False):
+            self._style_export_bar("info")
+            self.wf_export_open_btn.setVisible(False)
+            self.wf_export_msg_lbl.setText("Export cancelled — original files untouched")
+            self.wf_export_bar.setVisible(True)
+            self._emit_status_hint(extra="Export cancelled")
+            return
+
+        parts = [f"Exported '{self._export_bundle_name}'"]
+        if getattr(res, "mode", "") == "resources":
+            parts.append(f"{res.copied_files} file(s) copied")
+        if getattr(res, "missing_files", None):
+            parts.append(f"{len(res.missing_files)} missing skipped")
+        if getattr(res, "offline_files", None):
+            parts.append(f"{len(res.offline_files)} offline skipped")
+        self.wf_export_msg_lbl.setText(" · ".join(parts))
+        self.wf_export_msg_lbl.setToolTip(str(getattr(res, "bundle_dir", "")))
+        self.wf_export_open_btn.setVisible(self._last_export_dir is not None)
+        has_leaks = bool(getattr(res, "leaked_original_paths", None))
+        has_warns = bool(getattr(res, "warnings", None))
+        if not getattr(res, "verified_ok", True) or has_leaks:
+            self._style_export_bar("warn")
+            from app.ui.dialog_base import show_warning
+            show_warning(
+                self,
+                "Export Completed With Warnings",
+                f"Bundle written to:\n{res.bundle_dir}\n\nIssues:\n- "
+                + "\n- ".join(list(res.warnings) + list(res.leaked_original_paths)),
+            )
+        elif has_warns:
+            self._style_export_bar("warn")
+        else:
+            self._style_export_bar("done")
+        self.wf_export_bar.setVisible(True)
+        self._emit_status_hint(extra=f"Exported '{self._export_bundle_name}' ({res.mode})")
+
+    def start_async_export(
+        self,
+        *,
+        bundle_name: str,
+        out_dir: Path,
+        include_resources: bool,
+    ) -> Path | None:
+        """Render visuals on UI thread and launch non-blocking bundle export on _export_pool."""
+        from app.services.workflow_export import (
+            export_workflow_bundle,
+            prepare_workflow_export_dir,
+            render_workflow_visuals,
+            snapshot_workflow_for_export,
+        )
+
+        if not self._workflow_id or self._export_running:
+            return None
+        health_states = self._cached_health_states()
+        net_roots = self._net_roots
+        # Snapshot SQLite rows safely on the UI thread (worker NEVER touches SQLite!)
+        wf_snapshot = snapshot_workflow_for_export(
+            self.store,
+            self._workflow_id,
+            health_states=health_states,
+            network_roots=net_roots,
+        )
+        bundle_dir = prepare_workflow_export_dir(out_dir, bundle_name)
+        _eff, c = _current_palette_colors()
+        bg = QColor(c["wf_canvas_bg"])
+
+        # Render PNG & PDF safely on the UI thread (Qt scenes cannot be rendered from workers)
+        prev_sel = list(self.scene.selectedItems())
+        self.scene.clearSelection()
+        try:
+            png_path, pdf_path = render_workflow_visuals(
+                self.store,
+                self._workflow_id,
+                bundle_dir,
+                include_resources=include_resources,
+                scene=self.scene,
+                content_rect=self.scene.itemsBoundingRect(),
+                bg_color=bg,
+                health_states=health_states,
+                network_roots=net_roots,
+            )
+        finally:
+            for it in prev_sel:
+                try:
+                    it.setSelected(True)
+                except RuntimeError:
+                    pass
+
+        self._export_gen += 1
+        e_gen = self._export_gen
+        cancel_ev = threading.Event()
+        self._export_cancel_event = cancel_ev
+        self._export_running = True
+        self._export_bundle_name = bundle_name
+        self._last_export_dir = bundle_dir
+
+        self._style_export_bar("info")
+        self.wf_export_msg_lbl.setText(f"Exporting '{bundle_name}'…")
+        self.wf_export_progress.setValue(0)
+        self.wf_export_progress.setMaximum(1)
+        self.wf_export_progress.setVisible(True)
+        self.wf_export_open_btn.setVisible(False)
+        self.wf_export_cancel_btn.setVisible(True)
+        self.wf_export_cancel_btn.setEnabled(True)
+        self.wf_export_close_btn.setVisible(False)
+        self.wf_export_bar.setVisible(True)
+        self.export_btn.setEnabled(False)
+
+        wf_id = self._workflow_id
+        store = self.store
+        bridge = self._health_bridge
+
+        def _work() -> None:
+            try:
+                res = export_workflow_bundle(
+                    None,
+                    wf_id,
+                    out_dir,
+                    bundle_name=bundle_name,
+                    include_resources=include_resources,
+                    bundle_dir=bundle_dir,
+                    pre_rendered_png=png_path,
+                    pre_rendered_pdf=pdf_path,
+                    health_states=health_states,
+                    network_roots=net_roots,
+                    cancel_event=cancel_ev,
+                    progress_cb=lambda d, t, lbl: bridge.export_progress.emit(e_gen, int(d), int(t), str(lbl)),
+                    snapshot=wf_snapshot,
+                )
+                if not cancel_ev.is_set() or getattr(res, "cancelled", False):
+                    bridge.export_finished.emit(e_gen, res)
+                else:
+                    res.cancelled = True
+                    bridge.export_finished.emit(e_gen, res)
+            except Exception as exc:
+                _LOG.exception("Workflow async export failed")
+                try:
+                    bridge.export_finished.emit(e_gen, exc)
+                except RuntimeError:
+                    pass
+
+        self._export_pool.start(_FnRunnable(_work))
+        return bundle_dir
+
     def export_workflow_dialog(self):
         """Open shared Export Workflow dialog (PNG, PDF, prompt.md, labels.jsonl, References/Resources)."""
         if not self._workflow_id:
             return None
-        from app.services.workflow_export import collect_workflow_file_paths, export_workflow_bundle
-        from app.ui.dialog_base import show_info, show_warning
+        from app.services.workflow_export import collect_workflow_file_paths
         from app.ui.workflow_export_dialog import ExportWorkflowDialog
 
         self.flush_save()
-        files = collect_workflow_file_paths(self.store, self._workflow_id)
+        health_states = self._cached_health_states()
+        files = collect_workflow_file_paths(
+            self.store,
+            self._workflow_id,
+            health_states=health_states,
+            network_roots=self._net_roots,
+        )
         total_bytes = sum(int(f.get("size_bytes") or 0) for f in files if f.get("exists"))
-        missing_cnt = sum(1 for f in files if not f.get("exists"))
+        missing_cnt = sum(1 for f in files if f.get("health") == "missing")
+        offline_cnt = sum(1 for f in files if f.get("health") == "offline")
         default_dir = (
             self._get_export_dir()
             if callable(self._get_export_dir)
@@ -6153,6 +6434,7 @@ class WorkflowCanvasPane(QWidget):
             file_count=len(files),
             total_bytes=total_bytes,
             missing_count=missing_cnt,
+            offline_count=offline_cnt,
             parent=self,
         )
         if not dlg.exec():
@@ -6160,45 +6442,11 @@ class WorkflowCanvasPane(QWidget):
         name, out_dir, include_res = dlg.values()
         if callable(self._on_export_dir_used):
             self._on_export_dir_used(str(out_dir))
-        _eff, c = _current_palette_colors()
-        bg = QColor(c["wf_canvas_bg"])
-        prev_sel = list(self.scene.selectedItems())
-        self.scene.clearSelection()
-        try:
-            res = export_workflow_bundle(
-                self.store,
-                self._workflow_id,
-                out_dir,
-                bundle_name=name,
-                include_resources=include_res,
-                scene=self.scene,
-                content_rect=self.scene.itemsBoundingRect(),
-                bg_color=bg,
-            )
-        finally:
-            for it in prev_sel:
-                try:
-                    it.setSelected(True)
-                except RuntimeError:
-                    pass
-        if res.verified_ok:
-            msg = (
-                f"Exported & verified ({res.elapsed_ms:.0f} ms):\n{res.bundle_dir}\n\n"
-                f"• workflow.png\n• workflow.pdf\n• prompt.md\n• labels.jsonl"
-                + (f"\n• resources/ ({res.copied_files} file(s) copied)" if include_res else "")
-            )
-            if res.warnings:
-                msg += "\n\nNotes:\n- " + "\n- ".join(res.warnings)
-            show_info(self, "Workflow Exported", msg)
-            self._emit_status_hint(extra=f"Exported '{name}' ({res.mode})")
-        else:
-            show_warning(
-                self,
-                "Export Completed With Warnings",
-                f"Bundle written to:\n{res.bundle_dir}\n\nIssues:\n- "
-                + "\n- ".join(res.warnings + res.leaked_original_paths),
-            )
-        return res
+        return self.start_async_export(
+            bundle_name=name,
+            out_dir=out_dir,
+            include_resources=include_res,
+        )
 
     def _on_zoom_changed(self, zoom: float) -> None:
         self.zoom_pct_btn.setText(f"{int(round(zoom * 100))}%")
@@ -6271,18 +6519,21 @@ class WorkflowCanvasPane(QWidget):
         return True
 
     def shutdown(self) -> None:
-        """Stop all timers, cancel async probes/scans, clear interaction state & wait briefly on pools."""
+        """Stop all timers, cancel async probes/scans/exports, clear interaction state & wait briefly on pools."""
         self._shutting_down = True
         self._save_timer.stop()
         self._nudge_undo_timer.stop()
         self._minimap_timer.stop()
         self._cancel_async_checks()
+        self._export_gen += 1
+        self._export_cancel_event.set()
+        self._export_running = False
         self.view._clear_interaction_state()
         self.search_bar.setVisible(False)
         self.label_popup.setVisible(False)
         self._dismiss_mention_popups()
-        for pool in (self._health_local_pool, self._health_net_pool, self._reloc_pool):
-            pool.waitForDone(350)
+        for pool in (self._health_local_pool, self._health_net_pool, self._reloc_pool, self._export_pool):
+            pool.waitForDone(450)
 
     def close_canvas(self) -> None:
         self._cancel_async_checks()
