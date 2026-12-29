@@ -260,6 +260,10 @@ class _EditorCanvas(QWidget):
         self._drag_undo_crop: dict[str, float] | None = None
         self._temp_mark: dict[str, Any] | None = None
         self._polygon_pts: list[list[float]] = []
+        self._marquee_rect_view: QRectF | None = None
+        self._marquee_base_ids: set[str] = set()
+        self._last_cursor_view: QPointF = QPointF()
+        self._live_dim_text: str = ""
 
     def apply_theme(self, eff: str, colors: dict[str, str] | None = None) -> None:
         old_default_bg = self._colors.get("ed_text_bg_default", "#181818").upper()
@@ -273,6 +277,8 @@ class _EditorCanvas(QWidget):
         tool = self._active_tool
         if tool == "pan":
             self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif tool == "zoom":
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
         elif tool == "select":
             self.setCursor(Qt.CursorShape.ArrowCursor)
         else:
@@ -303,6 +309,9 @@ class _EditorCanvas(QWidget):
         self._crop_snapshot = None
         self._drag_undo_marks = None
         self._drag_undo_crop = None
+        self._marquee_rect_view = None
+        self._marquee_base_ids.clear()
+        self._live_dim_text = ""
         self._restore_tool_cursor()
         self.update()
 
@@ -485,6 +494,34 @@ class _EditorCanvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(cr)
         p.restore()
+
+        # Rubber-band marquee selection overlay (view coordinates)
+        if self._marquee_rect_view is not None and (
+            self._marquee_rect_view.width() >= 1 or self._marquee_rect_view.height() >= 1
+        ):
+            accent = QColor(c["ed_sel_accent"])
+            fill = QColor(accent)
+            fill.setAlpha(42)
+            p.setPen(QPen(accent, 1.4, Qt.PenStyle.DashLine))
+            p.setBrush(fill)
+            p.drawRect(self._marquee_rect_view)
+
+        # Live pixel dimension readout pill near cursor during box/crop/measure drag
+        if self._live_dim_text:
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(self._live_dim_text)
+            th = fm.height()
+            pw, ph = tw + 14, th + 6
+            px = min(max(6.0, self._last_cursor_view.x() + 14.0), max(6.0, self.width() - pw - 6.0))
+            py = min(max(6.0, self._last_cursor_view.y() + 18.0), max(6.0, self.height() - ph - 6.0))
+            pill_rect = QRectF(px, py, pw, ph)
+            pill_bg = QColor(c["ed_preview_pill_bg"])
+            pill_bg.setAlpha(235)
+            p.setPen(QPen(QColor(c["ed_sel_accent"]), 1.0))
+            p.setBrush(pill_bg)
+            p.drawRoundedRect(pill_rect, 4.0, 4.0)
+            p.setPen(QColor(c["ed_preview_pill_fg"]))
+            p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self._live_dim_text)
         p.end()
 
     def _on_context_menu(self, pos) -> None:
@@ -560,8 +597,12 @@ class _EditorCanvas(QWidget):
                     self._drag_start_img = ipt
                     self._move_snapshots = {m["id"]: copy.deepcopy(m) for m in unlocked}
             else:
-                if not shift:
-                    self._select_with_group(None)
+                self._dragging = True
+                self._drag_mode = "marquee"
+                self._drag_start_view = vpt
+                self._drag_start_img = ipt
+                self._marquee_base_ids = set(self._selected_ids) if shift else set()
+                self._marquee_rect_view = QRectF(vpt, vpt)
             self.update()
             return
 
@@ -644,10 +685,16 @@ class _EditorCanvas(QWidget):
         vpt = event.position()
         ipt = self.to_img(vpt)
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._last_cursor_view = vpt
 
         if self._drag_mode == "pan":
             self._auto_fit = False
             self._pan = self._drag_start_pan + (vpt - self._drag_start_view)
+            self.update()
+            return
+
+        if self._drag_mode == "marquee":
+            self._marquee_rect_view = QRectF(self._drag_start_view, vpt).normalized()
             self.update()
             return
 
@@ -677,6 +724,7 @@ class _EditorCanvas(QWidget):
                 "w": round(abs(ipt.x() - x1), 1),
                 "h": round(abs(ipt.y() - y1), 1),
             }
+            self._live_dim_text = _format_drag_dimension("crop", None, self.editor._crop)
             self.update()
             return
 
@@ -702,6 +750,7 @@ class _EditorCanvas(QWidget):
                 g["ty"] = ipt.y()
             else:
                 g["points"].append([ipt.x(), ipt.y()])
+            self._live_dim_text = _format_drag_dimension("draw", self._temp_mark, None)
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -713,6 +762,8 @@ class _EditorCanvas(QWidget):
         crop_snap = self._crop_snapshot
         undo_marks = self._drag_undo_marks
         undo_crop = self._drag_undo_crop
+        marquee_rect = self._marquee_rect_view
+        marquee_base = set(self._marquee_base_ids)
         self._dragging = False
         self._drag_mode = ""
         self._move_snapshots.clear()
@@ -720,8 +771,38 @@ class _EditorCanvas(QWidget):
         self._crop_snapshot = None
         self._drag_undo_marks = None
         self._drag_undo_crop = None
+        self._marquee_rect_view = None
+        self._marquee_base_ids.clear()
+        self._live_dim_text = ""
         if mode == "pan":
-            self.setCursor(Qt.CursorShape.OpenHandCursor if self._active_tool == "pan" else Qt.CursorShape.ArrowCursor)
+            self._restore_tool_cursor()
+            return
+        if mode == "marquee":
+            if marquee_rect is not None and (marquee_rect.width() >= 5 or marquee_rect.height() >= 5):
+                img_rect = QRectF(
+                    self.to_img(marquee_rect.topLeft()),
+                    self.to_img(marquee_rect.bottomRight()),
+                ).normalized()
+                hit_ids = set(marquee_base)
+                for m in self.editor._marks:
+                    st = m.get("style") or {}
+                    if st.get("locked") or st.get("hidden"):
+                        continue
+                    mb = mark_bounds(m).normalized()
+                    # Pad zero-width/zero-height lines slightly so intersection succeeds cleanly
+                    if mb.width() < 1.0 or mb.height() < 1.0:
+                        mb = mb.adjusted(-0.5, -0.5, 0.5, 0.5)
+                    if mb.intersects(img_rect):
+                        hit_ids.add(m["id"])
+                self._selected_ids = hit_ids
+                self._selected_id = next(
+                    (m["id"] for m in reversed(self.editor._marks) if m["id"] in hit_ids),
+                    "",
+                )
+                self.selection_changed.emit(self._selected_id)
+            elif not marquee_base:
+                self._select_with_group(None)
+            self.update()
             return
         if mode == "move":
             changed = any(
@@ -775,6 +856,17 @@ class _EditorCanvas(QWidget):
         if self._active_tool == "polygon" and len(self._polygon_pts) >= 3:
             self.finish_polygon()
             return
+        if (
+            self._active_tool == "select"
+            and event.button() == Qt.MouseButton.LeftButton
+            and not self._image.isNull()
+        ):
+            hit = self._hit_mark(self.to_img(event.position()))
+            if hit and hit.get("kind") in ("text", "callout"):
+                if not (hit.get("style") or {}).get("locked"):
+                    self.editor.edit_mark_text(hit["id"])
+                event.accept()
+                return
         super().mouseDoubleClickEvent(event)
 
     def finish_polygon(self) -> None:
@@ -868,6 +960,26 @@ class _EditorCanvas(QWidget):
         super().hideEvent(event)
 
 
+def _format_drag_dimension(
+    mode: str,
+    temp_mark: dict[str, Any] | None,
+    crop: dict[str, float] | None,
+) -> str:
+    """Format exact image-pixel size/length readout for live drag pills."""
+    if mode == "crop" and crop is not None:
+        return f"{int(round(float(crop.get('w', 0))))} × {int(round(float(crop.get('h', 0))))} px"
+    if mode == "draw" and temp_mark is not None:
+        kind = temp_mark.get("kind")
+        g = temp_mark.get("geometry") or {}
+        if kind in ("rect", "ellipse", "blur"):
+            return f"{int(round(float(g.get('w', 0))))} × {int(round(float(g.get('h', 0))))} px"
+        if kind == "measure":
+            dx = float(g.get("x2", 0)) - float(g.get("x1", 0))
+            dy = float(g.get("y2", 0)) - float(g.get("y1", 0))
+            return f"{int(round(math.hypot(dx, dy)))} px"
+    return ""
+
+
 def _v_sep(color_hex: str = "#2B2B2B") -> QFrame:
     f = QFrame()
     f.setFrameShape(QFrame.Shape.VLine)
@@ -915,6 +1027,7 @@ class ScreenshotEditorPane(QWidget):
         self._redo_stack: list[tuple[list[dict[str, Any]], dict[str, float] | None]] = []
         self._redo_sel_stack: list[tuple[str, set[str]]] = []
         self._clipboard_mark: dict[str, Any] | None = None
+        self._clipboard_marks: list[dict[str, Any]] = []
         self._loading_mark = False
         self._loading_item_meta = False
         self._item_meta_dirty = False
@@ -1828,39 +1941,94 @@ class ScreenshotEditorPane(QWidget):
         self._persist()
         self.item_saved_label.setText("Saved")
 
-    def toggle_lock_selected(self) -> None:
-        cur = self.find_mark(self.canvas._selected_id)
-        if not cur:
-            return
+    def _selected_marks_in_order(self) -> list[dict[str, Any]]:
+        ids = set(self.canvas._selected_ids)
+        if not ids and self.canvas._selected_id:
+            ids.add(self.canvas._selected_id)
+        return [m for m in self._marks if m.get("id") in ids]
+
+    def edit_mark_text(self, mark_id: str) -> bool:
+        """Open inline text dialog for an existing unlocked text/callout mark."""
+        mark = self.find_mark(mark_id)
+        if not mark or mark.get("kind") not in ("text", "callout"):
+            return False
+        if (mark.get("style") or {}).get("locked"):
+            return False
+        from app.ui.dialog_base import ask_text
+
+        is_callout = mark.get("kind") == "callout"
+        old_txt = str(mark.get("text_content") or "")
+        txt, ok = ask_text(
+            self,
+            "Edit Callout Text" if is_callout else "Edit Text Mark",
+            "Label for callout" if is_callout else "Text label",
+            text=old_txt,
+            icon_name="message-square" if is_callout else "type",
+            confirm_text="Save",
+        )
+        new_txt = txt.strip() if ok else ""
+        if not ok or not new_txt or new_txt == old_txt:
+            return False
         self.push_undo()
-        st = cur.setdefault("style", {})
-        st["locked"] = not bool(st.get("locked"))
+        mark["text_content"] = new_txt
+        self._persist()
+        self._on_mark_selected(mark_id)
+        self.canvas.update()
+        return True
+
+    def toggle_lock_selected(self) -> None:
+        targets = self._selected_marks_in_order()
+        if not targets:
+            return
+        should_lock = any(not (m.get("style") or {}).get("locked") for m in targets)
+        self.push_undo()
+        for m in targets:
+            m.setdefault("style", {})["locked"] = should_lock
         self._persist()
         self._refresh_marks_list()
         self.canvas.update()
 
     def toggle_hide_selected(self) -> None:
-        cur = self.find_mark(self.canvas._selected_id)
-        if not cur:
+        targets = self._selected_marks_in_order()
+        if not targets:
             return
+        should_hide = any(not (m.get("style") or {}).get("hidden") for m in targets)
         self.push_undo()
-        st = cur.setdefault("style", {})
-        st["hidden"] = not bool(st.get("hidden"))
+        for m in targets:
+            m.setdefault("style", {})["hidden"] = should_hide
         self._persist()
         self._refresh_marks_list()
         self.canvas.update()
 
     def reorder_selected(self, delta: int) -> None:
-        mid = self.canvas._selected_id
-        idx = next((i for i, m in enumerate(self._marks) if m.get("id") == mid), -1)
-        if idx < 0:
+        if delta == 0:
             return
-        new_idx = max(0, min(len(self._marks) - 1, idx + delta))
-        if new_idx == idx:
+        sel_ids = {m["id"] for m in self._selected_marks_in_order()}
+        if not sel_ids or len(sel_ids) >= len(self._marks):
+            return
+        arr = list(self._marks)
+        steps = abs(int(delta))
+        for _ in range(steps):
+            if delta > 0:
+                moved = False
+                for i in range(len(arr) - 2, -1, -1):
+                    if arr[i]["id"] in sel_ids and arr[i + 1]["id"] not in sel_ids:
+                        arr[i], arr[i + 1] = arr[i + 1], arr[i]
+                        moved = True
+                if not moved:
+                    break
+            else:
+                moved = False
+                for i in range(1, len(arr)):
+                    if arr[i]["id"] in sel_ids and arr[i - 1]["id"] not in sel_ids:
+                        arr[i], arr[i - 1] = arr[i - 1], arr[i]
+                        moved = True
+                if not moved:
+                    break
+        if [m["id"] for m in arr] == [m["id"] for m in self._marks]:
             return
         self.push_undo()
-        item = self._marks.pop(idx)
-        self._marks.insert(new_idx, item)
+        self._marks = arr
         self._persist()
         self._refresh_marks_list()
         self.canvas.update()
@@ -1916,58 +2084,84 @@ class ScreenshotEditorPane(QWidget):
             menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
 
     def toggle_group_selected(self) -> None:
-        targets = [m for m in self._marks if m["id"] in self.canvas._selected_ids]
+        targets = self._selected_marks_in_order()
         if not targets:
             return
         gids = {str((m.get("style") or {}).get("group_id") or "") for m in targets}
-        self.push_undo()
         if len(gids) == 1 and next(iter(gids)):
             # Ungroup
+            self.push_undo()
             for m in targets:
                 m.setdefault("style", {}).pop("group_id", None)
         elif len(targets) >= 2:
+            # Group (including mixed grouped + ungrouped selections) under a fresh group_id
+            self.push_undo()
             new_gid = str(uuid.uuid4())[:8]
             for m in targets:
                 m.setdefault("style", {})["group_id"] = new_gid
+        else:
+            return
         self._persist()
         self._refresh_marks_list()
         self.canvas.update()
 
-    def show_canvas_context_menu(self, global_pos) -> None:
+    def build_canvas_context_menu(self) -> QMenu:
         menu = QMenu(self)
-        has_sel = bool(self.canvas._selected_ids)
-        cur = self.find_mark(self.canvas._selected_id)
-        is_locked = bool(cur and (cur.get("style") or {}).get("locked"))
-        is_hidden = bool(cur and (cur.get("style") or {}).get("hidden"))
+        targets = self._selected_marks_in_order()
+        n = len(targets)
+        has_sel = n > 0
+        suffix = f" ({n})" if n > 1 else ""
+        any_unlocked = any(not (m.get("style") or {}).get("locked") for m in targets)
+        any_visible = any(not (m.get("style") or {}).get("hidden") for m in targets)
+        all_locked = has_sel and not any_unlocked
+        all_hidden = has_sel and not any_visible
+        gids = {str((m.get("style") or {}).get("group_id") or "") for m in targets}
+        is_single_group = len(gids) == 1 and bool(next(iter(gids), ""))
+        can_group = is_single_group or n >= 2
+        has_paste = bool(self._clipboard_marks or self._clipboard_mark)
+        has_selectable = any(
+            not (m.get("style") or {}).get("locked") and not (m.get("style") or {}).get("hidden")
+            for m in self._marks
+        )
 
-        a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy")
+        ic_col = self._colors["ed_text"]
+        a_copy = menu.addAction(lucide_icon("copy", color=ic_col, size=14), f"Copy{suffix}\tCtrl+C")
         a_copy.setEnabled(has_sel)
         a_copy.triggered.connect(self.copy_selected_mark)
-        a_paste = menu.addAction(lucide_icon("clipboard-paste", size=14), "Paste")
-        a_paste.setEnabled(self._clipboard_mark is not None)
+        a_paste = menu.addAction(lucide_icon("clipboard-paste", color=ic_col, size=14), "Paste\tCtrl+V")
+        a_paste.setEnabled(has_paste)
         a_paste.triggered.connect(self.paste_mark)
-        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), "Duplicate")
+        a_dup = menu.addAction(lucide_icon("copy-plus", color=ic_col, size=14), f"Duplicate{suffix}\tCtrl+D")
         a_dup.setEnabled(has_sel)
         a_dup.triggered.connect(self.duplicate_selected_mark)
-        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete")
-        a_del.setEnabled(has_sel and not is_locked)
+        a_del = menu.addAction(lucide_icon("trash", color=ic_col, size=14), f"Delete{suffix}\tDel")
+        a_del.setEnabled(any_unlocked)
         a_del.triggered.connect(self.delete_selected_mark)
+        a_all = menu.addAction(lucide_icon("square-check", color=ic_col, size=14), "Select All\tCtrl+A")
+        a_all.setEnabled(has_selectable)
+        a_all.triggered.connect(self.select_all_marks)
         menu.addSeparator()
-        a_lock = menu.addAction(lucide_icon("unlock" if is_locked else "lock", size=14), "Unlock" if is_locked else "Lock")
+        a_lock = menu.addAction(
+            lucide_icon("unlock" if all_locked else "lock", color=ic_col, size=14),
+            f"{'Unlock' if all_locked else 'Lock'}{suffix}",
+        )
         a_lock.setEnabled(has_sel)
         a_lock.triggered.connect(self.toggle_lock_selected)
-        a_hide = menu.addAction(lucide_icon("eye" if is_hidden else "eye-off", size=14), "Show" if is_hidden else "Hide")
+        a_hide = menu.addAction(
+            lucide_icon("eye" if all_hidden else "eye-off", color=ic_col, size=14),
+            f"{'Show' if all_hidden else 'Hide'}{suffix}",
+        )
         a_hide.setEnabled(has_sel)
         a_hide.triggered.connect(self.toggle_hide_selected)
         menu.addSeparator()
-        a_fwd = menu.addAction(lucide_icon("arrow-up", size=14), "Bring Forward")
+        a_fwd = menu.addAction(lucide_icon("arrow-up", color=ic_col, size=14), f"Bring Forward{suffix}")
         a_fwd.setEnabled(has_sel)
         a_fwd.triggered.connect(lambda: self.reorder_selected(1))
-        a_bwd = menu.addAction(lucide_icon("arrow-down", size=14), "Send Backward")
+        a_bwd = menu.addAction(lucide_icon("arrow-down", color=ic_col, size=14), f"Send Backward{suffix}")
         a_bwd.setEnabled(has_sel)
         a_bwd.triggered.connect(lambda: self.reorder_selected(-1))
-        align_menu = menu.addMenu("Align")
-        align_menu.setEnabled(has_sel)
+        align_menu = menu.addMenu(f"Align{suffix}")
+        align_menu.setEnabled(any_unlocked)
         for mode, lbl in (
             ("left", "Left"),
             ("center_h", "Center (H)"),
@@ -1978,9 +2172,14 @@ class ScreenshotEditorPane(QWidget):
         ):
             aa = align_menu.addAction(lbl)
             aa.triggered.connect(lambda _c=False, md=mode: self.align_selected(md))
-        a_grp = menu.addAction("Group / Ungroup")
-        a_grp.setEnabled(has_sel)
+        grp_label = f"{'Ungroup' if is_single_group else 'Group'}{suffix}\tCtrl+G"
+        a_grp = menu.addAction(lucide_icon("layers", color=ic_col, size=14), grp_label)
+        a_grp.setEnabled(can_group)
         a_grp.triggered.connect(self.toggle_group_selected)
+        return menu
+
+    def show_canvas_context_menu(self, global_pos) -> None:
+        menu = self.build_canvas_context_menu()
         menu.exec(global_pos)
 
     # ---------------- Undo / Redo / Clipboard ----------------
@@ -2032,29 +2231,44 @@ class ScreenshotEditorPane(QWidget):
         self.canvas.update()
 
     def copy_selected_mark(self) -> None:
-        cur = self.find_mark(self.canvas._selected_id)
-        if cur:
-            self._clipboard_mark = copy.deepcopy(cur)
+        targets = self._selected_marks_in_order()
+        if not targets:
+            return
+        self._clipboard_marks = [copy.deepcopy(m) for m in targets]
+        self._clipboard_mark = copy.deepcopy(targets[0])
 
     def paste_mark(self) -> None:
-        if not self._clipboard_mark:
+        src = self._clipboard_marks if self._clipboard_marks else ([self._clipboard_mark] if self._clipboard_mark else [])
+        if not src:
             return
         self.push_undo()
-        cloned = copy.deepcopy(self._clipboard_mark)
-        cloned["id"] = str(uuid.uuid4())
-        cloned["number_index"] = self.next_number()
-        _translate_mark(cloned, 18.0, 18.0)
-        self._marks.append(cloned)
-        self.canvas._select_with_group(cloned)
+        group_map: dict[str, str] = {}
+        new_ids: list[str] = []
+        for orig in src:
+            cloned = copy.deepcopy(orig)
+            cloned["id"] = str(uuid.uuid4())
+            cloned["number_index"] = self.next_number()
+            st = cloned.setdefault("style", {})
+            old_gid = str(st.get("group_id") or "")
+            if old_gid:
+                if old_gid not in group_map:
+                    group_map[old_gid] = str(uuid.uuid4())[:8]
+                st["group_id"] = group_map[old_gid]
+            _translate_mark(cloned, 18.0, 18.0)
+            self._marks.append(cloned)
+            new_ids.append(cloned["id"])
+        self.canvas._selected_ids = set(new_ids)
+        self.canvas._selected_id = new_ids[-1]
         self._persist()
-        self._refresh_marks_list()
+        self._on_mark_selected(self.canvas._selected_id)
         self.canvas.update()
 
     def duplicate_selected_mark(self) -> None:
-        cur = self.find_mark(self.canvas._selected_id)
-        if not cur:
+        targets = self._selected_marks_in_order()
+        if not targets:
             return
-        self._clipboard_mark = copy.deepcopy(cur)
+        self._clipboard_marks = [copy.deepcopy(m) for m in targets]
+        self._clipboard_mark = copy.deepcopy(targets[0])
         self.paste_mark()
 
     def delete_selected_mark(self) -> None:
