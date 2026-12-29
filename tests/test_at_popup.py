@@ -81,14 +81,15 @@ def test_at_popup_clean_rows_duplicates_and_scope(tmp_path: Path) -> None:
         popup = ne._popup
         assert popup.isVisible()
         rows = [popup.item(i).text() for i in range(popup.count())]
-        assert len(rows) == 4
-        assert "outside_archive.cdr" not in " ".join(rows)
-        assert rows == [
-            "logo.cdr (ClientA)",
-            "logo.cdr (ClientB)",
+        # Inspector Phase 3 prioritizes active workspace items, then other workspaces, then recent library files
+        assert len(rows) == 6
+        assert rows[:4] == [
             "back_cover.cdr",
             "Collar Shot",
+            "logo.cdr (ClientA)",
+            "logo.cdr (ClientB)",
         ]
+        assert rows[4:] == ["Other Workspace", "outside_archive.cdr"]
         # No extra decorations anywhere
         joined = " | ".join(rows)
         for forbidden in ("[Workspace]", "Workspace image", "ApexBrand", "Long secret", "—"):
@@ -98,8 +99,8 @@ def test_at_popup_clean_rows_duplicates_and_scope(tmp_path: Path) -> None:
         for i in range(popup.count()):
             assert not popup.item(i).icon().isNull()
 
-        # Popup hugs its 4 rows tightly (compact row height, not bloated) and stays inside window
-        assert popup.height() <= 130
+        # Popup hugs its rows tightly (compact row height, not bloated) and stays inside window
+        assert popup.height() <= 185
         win_tl = win.mapToGlobal(QPoint(0, 0))
         win_br = win.mapToGlobal(QPoint(win.width(), win.height()))
         pg = popup.frameGeometry()
@@ -109,8 +110,9 @@ def test_at_popup_clean_rows_duplicates_and_scope(tmp_path: Path) -> None:
         assert pg.bottom() <= win_br.y()
 
         # Selecting a duplicate inserts clean @name (Folder) and survives reload
-        popup.setCurrentRow(0)
-        ne._on_popup_item_clicked(popup.item(0))
+        row_a = rows.index("logo.cdr (ClientA)")
+        popup.setCurrentRow(row_a)
+        ne._on_popup_item_clicked(popup.item(row_a))
         app.processEvents()
         assert not popup.isVisible()
         assert ne.toPlainText().strip() == "@logo.cdr (ClientA)"

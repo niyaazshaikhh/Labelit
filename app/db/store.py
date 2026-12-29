@@ -3119,20 +3119,31 @@ class DataStore:
         if file_ids is not None:
             if not file_ids:
                 return {}
-            placeholders = ",".join("?" for _ in file_ids)
-            for r in self.conn.execute(
-                f"SELECT id, name FROM files WHERE id IN ({placeholders})", file_ids
-            ).fetchall():
-                lookup[str(r["id"])] = str(r["name"])
-            for r in self.conn.execute(
-                f"SELECT id, title FROM workspace_screenshots WHERE id IN ({placeholders})", file_ids
-            ).fetchall():
-                lookup[str(r["id"])] = str(r["title"] or "Screenshot")
+            ws_ids = [fid[3:] for fid in file_ids if str(fid).startswith("ws:")]
+            raw_ids = [fid for fid in file_ids if not str(fid).startswith("ws:")]
+            if raw_ids:
+                placeholders = ",".join("?" for _ in raw_ids)
+                for r in self.conn.execute(
+                    f"SELECT id, name FROM files WHERE id IN ({placeholders})", raw_ids
+                ).fetchall():
+                    lookup[str(r["id"])] = str(r["name"])
+                for r in self.conn.execute(
+                    f"SELECT id, title FROM workspace_screenshots WHERE id IN ({placeholders})", raw_ids
+                ).fetchall():
+                    lookup[str(r["id"])] = str(r["title"] or "Screenshot")
+            if ws_ids:
+                ph = ",".join("?" for _ in ws_ids)
+                for r in self.conn.execute(
+                    f"SELECT id, name FROM workspaces WHERE id IN ({ph})", ws_ids
+                ).fetchall():
+                    lookup[f"ws:{r['id']}"] = str(r["name"])
             return lookup
         for r in self.conn.execute("SELECT id, name FROM files").fetchall():
             lookup[str(r["id"])] = str(r["name"])
         for r in self.conn.execute("SELECT id, title FROM workspace_screenshots").fetchall():
             lookup[str(r["id"])] = str(r["title"] or "Screenshot")
+        for r in self.conn.execute("SELECT id, name FROM workspaces").fetchall():
+            lookup[f"ws:{r['id']}"] = str(r["name"])
         return lookup
 
     def get_references_in_note(self, file_id: str) -> list[dict[str, Any]]:
@@ -3289,6 +3300,161 @@ class DataStore:
             if len(results) >= limit:
                 return results
         return results
+
+    @staticmethod
+    def _fuzzy_score(query_lower: str, text_lower: str) -> int:
+        """Return match score (>0) for substring or subsequence fuzzy match, else 0."""
+        if not query_lower:
+            return 100
+        if query_lower in text_lower:
+            return 100 + (20 if text_lower.startswith(query_lower) else 0)
+        # Subsequence fuzzy match
+        qi = 0
+        qlen = len(query_lower)
+        for ch in text_lower:
+            if ch == query_lower[qi]:
+                qi += 1
+                if qi >= qlen:
+                    return 40
+        return 0
+
+    def search_rich_reference_candidates(
+        self,
+        query: str = "",
+        *,
+        exclude_file_id: str | None = None,
+        workspace_id: str | None = None,
+        limit: int = 80,
+        recent_cap: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Rich @-link suggestions prioritized as:
+        1. Active workspace files & captures ("In Workspace" / "Capture")
+        2. Other workspaces ("Workspace", `id = "ws:<uuid>"`)
+        3. Recent tracked library files ("File", capped for speed)
+        """
+        ql = (query or "").strip().lower()
+        target_ws = workspace_id or self.get_active_workspace_id()
+        ws_items = self.list_workspace_items(target_ws)
+        display_names, folder_names = self._build_workspace_display_names(ws_items)
+        seen_file_ids: set[str] = set()
+        results: list[dict[str, Any]] = []
+
+        # 1. Active workspace items (prioritized first)
+        ws_scored: list[tuple[int, dict[str, Any]]] = []
+        for ws in ws_items:
+            iid = str(ws["item_id"])
+            if exclude_file_id and iid == exclude_file_id:
+                continue
+            rec = ws["record"]
+            dname = display_names.get(iid, "")
+            fname = folder_names.get(iid, "")
+            if ws["item_type"] == "file":
+                seen_file_ids.add(iid)
+                name = str(rec["name"])
+                score = self._fuzzy_score(ql, f"{dname or name} {name} {fname}".lower())
+                if score <= 0:
+                    continue
+                entry = dict(rec)
+                entry["ref_kind"] = "file"
+                entry["category"] = "In Workspace"
+                entry["in_workspace"] = True
+                entry["folder_name"] = fname
+                entry["display_name"] = dname or name
+                ws_scored.append((score, entry))
+            else:
+                title = str(rec.get("title") or "Screenshot")
+                score = self._fuzzy_score(ql, f"{dname or title} {title}".lower())
+                if score <= 0:
+                    continue
+                ws_scored.append(
+                    (
+                        score,
+                        {
+                            "id": iid,
+                            "name": title,
+                            "display_name": dname or title,
+                            "folder_name": "",
+                            "ref_kind": "screenshot",
+                            "category": "Capture",
+                            "in_workspace": True,
+                            "status": "screenshot",
+                            "resolved_path": "",
+                        },
+                    )
+                )
+        ws_scored.sort(key=lambda t: (-t[0], t[1]["display_name"].lower()))
+        results.extend(e for _s, e in ws_scored)
+
+        # 2. Other workspaces (cross-reference links with ws:<id>)
+        if len(results) < limit:
+            other_scored: list[tuple[int, dict[str, Any]]] = []
+            for w in self.list_workspaces():
+                wid = str(w["id"])
+                if wid == target_ws:
+                    continue
+                wname = str(w.get("name") or "Workspace")
+                score = self._fuzzy_score(ql, wname.lower())
+                if score <= 0:
+                    continue
+                other_scored.append(
+                    (
+                        score,
+                        {
+                            "id": f"ws:{wid}",
+                            "name": wname,
+                            "display_name": wname,
+                            "folder_name": "",
+                            "ref_kind": "workspace",
+                            "category": "Workspace",
+                            "item_count": int(w.get("item_count") or 0),
+                            "in_workspace": False,
+                            "resolved_path": "",
+                        },
+                    )
+                )
+            other_scored.sort(key=lambda t: (-t[0], t[1]["display_name"].lower()))
+            results.extend(e for _s, e in other_scored[: max(0, limit - len(results))])
+
+        # 3. Recent / tracked library files (capped cleanly for speed)
+        if len(results) < limit and recent_cap > 0:
+            rows = self.conn.execute(
+                "SELECT id, name, path_kind, rel_path, status, missing, updated_at "
+                "FROM files ORDER BY updated_at DESC LIMIT ?",
+                (max(recent_cap * 3, 60),),
+            ).fetchall()
+            recent_scored: list[tuple[int, dict[str, Any]]] = []
+            for r in rows:
+                fid = str(r["id"])
+                if fid in seen_file_ids or (exclude_file_id and fid == exclude_file_id):
+                    continue
+                name = str(r["name"])
+                resolved = str(resolve_stored_path(r["path_kind"], r["rel_path"], self.library_root))
+                score = self._fuzzy_score(ql, f"{name} {resolved}".lower())
+                if score <= 0:
+                    continue
+                recent_scored.append(
+                    (
+                        score,
+                        {
+                            "id": fid,
+                            "name": name,
+                            "display_name": name,
+                            "folder_name": Path(resolved).parent.name,
+                            "ref_kind": "file",
+                            "category": "File",
+                            "in_workspace": False,
+                            "status": str(r["status"] or "unlabeled"),
+                            "missing": int(r["missing"] or 0),
+                            "resolved_path": resolved,
+                        },
+                    )
+                )
+                if len(recent_scored) >= recent_cap:
+                    break
+            recent_scored.sort(key=lambda t: (-t[0], t[1]["display_name"].lower()))
+            results.extend(e for _s, e in recent_scored[: max(0, limit - len(results))])
+
+        return results[:limit]
 
     # ------------------------------------------------------------------
     # Phase 2: Global Search & Filters (FTS5 + structured filters)

@@ -214,6 +214,11 @@ class WorkspaceInspectorPane(QWidget):
         self.note_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
         note_hdr.addWidget(self.note_lbl)
         note_hdr.addStretch(1)
+        self.note_char_count = QLabel("")
+        self.note_char_count.setObjectName("mutedLabel")
+        self.note_char_count.setStyleSheet("font-size: 7.2pt; color: #8B8B8B; padding-right: 4px;")
+        self.note_char_count.setVisible(False)
+        note_hdr.addWidget(self.note_char_count)
         self.at_link_btn = QPushButton("@ link")
         self.at_link_btn.setObjectName("atLinkBtn")
         self.at_link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -422,10 +427,19 @@ class WorkspaceInspectorPane(QWidget):
         self._apply_tab_order()
 
     def _insert_at_trigger(self) -> None:
-        self.note_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
-        cur = self.note_edit.textCursor()
-        cur.insertText("@")
-        self.note_edit.setTextCursor(cur)
+        self.note_edit.insert_at_trigger()
+
+    def _update_note_char_count(self) -> None:
+        if not hasattr(self, "note_char_count"):
+            return
+        n = len(self.note_edit.toPlainText())
+        if n > 0:
+            self.note_char_count.setText(f"{n}")
+            self.note_char_count.setToolTip(f"{n} character{'s' if n != 1 else ''}")
+            self.note_char_count.setVisible(True)
+        else:
+            self.note_char_count.setText("")
+            self.note_char_count.setVisible(False)
 
     def _input_filter_targets(self) -> list[QWidget]:
         targets: list[QWidget] = [
@@ -524,6 +538,17 @@ class WorkspaceInspectorPane(QWidget):
             if obj is getattr(self, "title_edit", None) and key == Qt.Key.Key_Escape:
                 event.accept()
                 return True
+            if obj is getattr(self, "note_edit", None) and self.note_edit._popup.isVisible():
+                if key in (
+                    Qt.Key.Key_Escape,
+                    Qt.Key.Key_Up,
+                    Qt.Key.Key_Down,
+                    Qt.Key.Key_Return,
+                    Qt.Key.Key_Enter,
+                    Qt.Key.Key_Tab,
+                ):
+                    event.accept()
+                    return True
             if not has_alt and (
                 key in (
                     Qt.Key.Key_Backspace,
@@ -793,8 +818,10 @@ class WorkspaceInspectorPane(QWidget):
             )
             self.ws_kind_icon.setToolTip(kind_txt)
             self.update_item_count(count, ws.get("name") or "", is_temp=is_temp)
+            self.note_edit.close_popups()
             self.note_edit.set_workspace_id(workspace_id)
             self.note_edit.set_canonical_note(ws.get("note") or "")
+            self._update_note_char_count()
             idx = self.status_combo.findData(ws.get("status") or "unlabeled")
             self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self.client_edit.setText(ws.get("client_brand") or "")
@@ -862,6 +889,7 @@ class WorkspaceInspectorPane(QWidget):
         self._save_state = "saving"
         self.save_state_label.setText("Saving…")
         self.save_state_changed.emit("saving", "Saving…")
+        self._update_note_char_count()
         self.update_more_fields_summary()
         self._autosave.start()
 

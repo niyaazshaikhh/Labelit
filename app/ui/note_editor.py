@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
+    QFont,
+    QFontMetrics,
     QIcon,
     QKeyEvent,
     QMouseEvent,
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QStyledItemDelegate,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -35,6 +38,44 @@ from app.services.thumbnails import ThumbnailService
 from app.ui.icons import lucide_icon
 
 REF_HREF_PREFIX = "labelit-ref://"
+
+
+class _MentionItemDelegate(QStyledItemDelegate):
+    """Paints clean mention row labels with a quiet right-aligned category cue."""
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
+        super().paint(painter, option, index)
+        rec = index.data(Qt.ItemDataRole.UserRole) or {}
+        cat = str(rec.get("category") or "")
+        if not cat:
+            return
+        painter.save()
+        f = QFont(option.font)
+        f.setPointSizeF(max(6.5, f.pointSizeF() - 1.2))
+        painter.setFont(f)
+        fm = QFontMetrics(f)
+        tw = fm.horizontalAdvance(cat) + 8
+        th = max(14, fm.height() + 2)
+        pr = QRect(option.rect.right() - tw - 6, option.rect.center().y() - th // 2, tw, th)
+        col_map = {
+            "In Workspace": QColor("#04395E"),
+            "Capture": QColor("#3B2D54"),
+            "Workspace": QColor("#2D3748"),
+            "File": QColor("#2A2D2E"),
+        }
+        fg_map = {
+            "In Workspace": QColor("#4FC1FF"),
+            "Capture": QColor("#D8B4FE"),
+            "Workspace": QColor("#93C5FD"),
+            "File": QColor("#9E9E9E"),
+        }
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(col_map.get(cat, QColor("#2A2D2E")))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(pr, 3, 3)
+        painter.setPen(fg_map.get(cat, QColor("#9E9E9E")))
+        painter.drawText(pr, int(Qt.AlignmentFlag.AlignCenter), cat)
+        painter.restore()
 
 
 class HoverPreviewCard(QWidget):
@@ -76,18 +117,43 @@ class HoverPreviewCard(QWidget):
         thumbnails: ThumbnailService,
         file_id: str,
     ) -> bool:
+        from app.services.win_nav import is_network_or_unc_path
+
+        if str(file_id).startswith("ws:"):
+            ws = store.get_workspace(file_id[3:])
+            self.thumb_label.clear()
+            if ws is None:
+                self.title_label.setText("Workspace removed")
+                self.meta_label.setText("⚠ Reference broken")
+                self.note_label.setText("This referenced workspace no longer exists.")
+                self.thumb_label.setText("⚠")
+                self.adjustSize()
+                return True
+            cnt = int(ws.get("item_count") or 0)
+            self.title_label.setText(str(ws.get("name") or "Workspace"))
+            self.meta_label.setText(f"Workspace · {cnt} item{'s' if cnt != 1 else ''}")
+            note_raw = (ws.get("note") or "").strip()
+            self.note_label.setText(note_raw[:220] if note_raw else "Click to switch to this workspace.")
+            self.thumb_label.setPixmap(lucide_icon("layers", color="#4FC1FF", size=34).pixmap(QSize(40, 40)))
+            self.adjustSize()
+            return True
+
         rec = store.get_file_record(file_id)
         if rec is None:
             # Check if it's a Workspace screenshot reference
             srec = store.get_workspace_screenshot(file_id)
             if srec is None:
-                return False
+                self.thumb_label.clear()
+                self.title_label.setText("Missing reference")
+                self.meta_label.setText("⚠ Reference removed")
+                self.note_label.setText("That item is no longer in the database.")
+                self.thumb_label.setText("⚠")
+                self.adjustSize()
+                return True
             self.title_label.setText(srec.get("title") or "Screenshot")
-            self.meta_label.setText("Workspace screenshot")
-            note_raw = (srec.get("note") or "").strip()
-            self.note_label.setText(note_raw[:220] if note_raw else "(no note yet)")
             img_path = Path(store.db_path).parents[1] / "media" / Path(*srec["image_relpath"].split("/"))
             if img_path.is_file():
+                self.meta_label.setText("Workspace capture")
                 pix = QPixmap(str(img_path)).scaled(
                     QSize(92, 92),
                     Qt.AspectRatioMode.KeepAspectRatio,
@@ -95,11 +161,17 @@ class HoverPreviewCard(QWidget):
                 )
                 self.thumb_label.setPixmap(pix)
             else:
-                self.thumb_label.setText("Image")
+                self.meta_label.setText("⚠ Image missing")
+                self.thumb_label.setText("⚠")
+            note_raw = (srec.get("note") or "").strip()
+            self.note_label.setText(note_raw[:220] if note_raw else "(no note yet)")
             self.adjustSize()
             return True
         self.title_label.setText(rec["name"])
-        parts = [rec.get("status") or "unlabeled"]
+        path = Path(rec["resolved_path"])
+        is_net = is_network_or_unc_path(str(path))
+        is_missing = bool(rec.get("missing")) if is_net else (not path.is_file())
+        parts = ["⚠ Missing on disk" if is_missing else (rec.get("status") or "unlabeled")]
         if rec.get("client_brand"):
             parts.append(rec["client_brand"])
         if rec.get("production_type"):
@@ -112,12 +184,11 @@ class HoverPreviewCard(QWidget):
             display = note_plain_display(note_raw, lookup)
             if len(display) > 220:
                 display = display[:220] + "…"
-            self.note_label.setText(display)
+            self.note_label.setText(f"{display}\n{path}")
         else:
-            self.note_label.setText("(no note yet)")
+            self.note_label.setText(str(path))
 
-        path = Path(rec["resolved_path"])
-        if path.is_file():
+        if not is_missing and not is_net and path.is_file():
             _, pix = thumbnails.load_preview_pixmap(path, QSize(92, 92))
             self.thumb_label.setPixmap(pix)
         else:
@@ -149,7 +220,9 @@ class RichNoteEditor(QTextEdit):
         self._current_file_id: str | None = None
         self._workspace_id: str | None = None
         self._loading = False
-        self._link_color = QColor("#1D4ED8")
+        self._link_color = QColor("#4FC1FF")
+        self._broken_link_color = QColor("#E09F3E")
+        self._broken_links: dict[str, str] = {}
         self._mention_start: int | None = None
         self._last_hover_id: str | None = None
         self._placeholder_text: str = ""
@@ -170,6 +243,7 @@ class RichNoteEditor(QTextEdit):
         self._popup.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self._popup.setUniformItemSizes(True)
         self._popup.setIconSize(QSize(16, 16))
+        self._popup.setItemDelegate(_MentionItemDelegate(self._popup))
         self._popup.itemClicked.connect(self._on_popup_item_clicked)
 
         self._hover_card = HoverPreviewCard(self)
@@ -222,13 +296,75 @@ class RichNoteEditor(QTextEdit):
             canonical = self.get_canonical_note()
             self.set_canonical_note(canonical)
 
-    def _ref_char_format(self, file_id: str) -> QTextCharFormat:
+    def _check_ref_status(self, target_id: str) -> tuple[bool, str]:
+        """Fast non-blocking check whether a @link target is valid (never probes hung SMB!)."""
+        from app.services.win_nav import is_network_or_unc_path
+
+        tid = str(target_id or "")
+        if tid.startswith("ws:"):
+            if self.store.get_workspace(tid[3:]) is None:
+                return False, "Workspace deleted or removed"
+            return True, ""
+        srec = self.store.get_workspace_screenshot(tid)
+        if srec is not None:
+            img_path = Path(self.store.db_path).parents[1] / "media" / Path(*str(srec.get("image_relpath") or "").split("/"))
+            if not img_path.is_file():
+                return False, "Screenshot image missing"
+            return True, ""
+        rec = self.store.get_file_record(tid)
+        if rec is None:
+            return False, "Reference removed from database"
+        rp = str(rec.get("resolved_path") or "")
+        if not rp:
+            return False, "Missing on disk"
+        if is_network_or_unc_path(rp):
+            if rec.get("missing"):
+                return False, "Missing on disk"
+            return True, ""
+        if not Path(rp).is_file():
+            return False, "Missing on disk"
+        return True, ""
+
+    def _ref_char_format(self, file_id: str, *, broken_reason: str = "") -> QTextCharFormat:
         fmt = QTextCharFormat()
         fmt.setAnchor(True)
         fmt.setAnchorHref(f"{REF_HREF_PREFIX}{file_id}")
-        fmt.setForeground(self._link_color)
-        fmt.setFontUnderline(True)
+        if broken_reason:
+            fmt.setForeground(self._broken_link_color)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.WaveUnderline)
+            fmt.setUnderlineColor(self._broken_link_color)
+            fmt.setToolTip(broken_reason)
+        else:
+            fmt.setForeground(self._link_color)
+            fmt.setFontUnderline(True)
         return fmt
+
+    def close_popups(self) -> None:
+        self._hover_timer.stop()
+        self._last_hover_id = None
+        self._mention_start = None
+        for w in (self._popup, self._hover_card):
+            try:
+                w.hide()
+            except RuntimeError:
+                pass
+
+    def insert_at_trigger(self) -> None:
+        """Insert '@' (auto-spacing after non-whitespace) and open autocomplete popup."""
+        self.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        cur = self.textCursor()
+        col = cur.positionInBlock()
+        if col > 0:
+            bt = cur.block().text()
+            prev = bt[col - 1] if col - 1 < len(bt) else " "
+            if not prev.isspace():
+                cur.insertText(" @")
+            else:
+                cur.insertText("@")
+        else:
+            cur.insertText("@")
+        self.setTextCursor(cur)
+        self._update_mention_popup()
 
     def _plain_char_format(self) -> QTextCharFormat:
         fmt = QTextCharFormat()
@@ -240,9 +376,8 @@ class RichNoteEditor(QTextEdit):
 
     def set_canonical_note(self, text: str) -> None:
         self._loading = True
-        self._popup.hide()
-        self._hover_card.hide()
-        self._mention_start = None
+        self.close_popups()
+        self._broken_links.clear()
         try:
             raw = text or ""
             lookup = self.store.get_note_name_lookup(extract_ref_ids(raw))
@@ -261,7 +396,10 @@ class RichNoteEditor(QTextEdit):
                 fid = match.group(1)
                 fallback = match.group(2) or fid[:8]
                 display_name = lookup.get(fid, fallback)
-                cursor.setCharFormat(self._ref_char_format(fid))
+                ok, reason = self._check_ref_status(fid)
+                if not ok:
+                    self._broken_links[fid] = reason
+                cursor.setCharFormat(self._ref_char_format(fid, broken_reason="" if ok else reason))
                 cursor.insertText(f"@{display_name}")
                 pos = end
             if pos < len(raw):
@@ -327,7 +465,10 @@ class RichNoteEditor(QTextEdit):
         return cursor.block().position() + at_idx, query
 
     def _candidate_icon(self, rec: dict) -> QIcon:
-        if rec.get("ref_kind") == "screenshot":
+        kind = rec.get("ref_kind")
+        if kind == "workspace":
+            return lucide_icon("layers", color="#4FC1FF", size=14)
+        if kind == "screenshot":
             return lucide_icon("file-image", size=14)
         ext = Path(str(rec.get("name") or "")).suffix.lower()
         win_icons = getattr(self.thumbnails, "win_icons", None)
@@ -363,8 +504,8 @@ class RichNoteEditor(QTextEdit):
             (fm.horizontalAdvance(self._popup.item(i).text()) for i in range(count)),
             default=120,
         )
-        icon_and_pad = 16 + 38 + frame_w * 2
-        desired_w = max(160, min(420, max_text_w + icon_and_pad))
+        icon_and_pad = 16 + 118 + frame_w * 2
+        desired_w = max(210, min(440, max_text_w + icon_and_pad))
 
         # Clamp strictly inside the top-level window rect (falling back to editor/screen if unshown).
         margin = 8
@@ -433,11 +574,11 @@ class RichNoteEditor(QTextEdit):
             return
         start_pos, query = detected
         self._mention_start = start_pos
-        matches = self.store.search_reference_candidates(
+        matches = self.store.search_rich_reference_candidates(
             query,
             exclude_file_id=self._current_file_id,
             workspace_id=self._workspace_id,
-            limit=200,
+            limit=80,
         )
         if not matches:
             self._popup.hide()
@@ -467,7 +608,12 @@ class RichNoteEditor(QTextEdit):
                 cursor.setPosition(self._mention_start)
                 cursor.setPosition(self.textCursor().position(), QTextCursor.MoveMode.KeepAnchor)
                 cursor.removeSelectedText()
-            cursor.setCharFormat(self._ref_char_format(file_id))
+            ok, reason = self._check_ref_status(file_id)
+            if not ok:
+                self._broken_links[file_id] = reason
+            else:
+                self._broken_links.pop(file_id, None)
+            cursor.setCharFormat(self._ref_char_format(file_id, broken_reason="" if ok else reason))
             cursor.insertText(f"@{display_name}")
             cursor.setCharFormat(self._plain_char_format())
             cursor.insertText(" ")
@@ -522,12 +668,14 @@ class RichNoteEditor(QTextEdit):
         fid = self._anchor_file_id_at(event.position().toPoint())
         if fid:
             self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            self.viewport().setToolTip(self._broken_links.get(fid, ""))
             self._pending_hover_pos = QCursor.pos()
             if fid != self._last_hover_id or not self._hover_card.isVisible():
                 self._last_hover_id = fid
                 self._hover_timer.start()
         else:
             self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
+            self.viewport().setToolTip("")
             self._hover_timer.stop()
             self._last_hover_id = None
             self._hover_card.hide()
@@ -574,10 +722,10 @@ class RichNoteEditor(QTextEdit):
         QApplication.clipboard().setText(note_plain_display(note_raw, lookup))
         self.copy_note_requested.emit(file_id)
 
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self.close_popups()
+        super().focusOutEvent(event)
+
     def hideEvent(self, event) -> None:  # noqa: N802
-        for w in (self._popup, self._hover_card):
-            try:
-                w.hide()
-            except RuntimeError:
-                pass
+        self.close_popups()
         super().hideEvent(event)

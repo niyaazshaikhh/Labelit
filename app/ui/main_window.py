@@ -2837,6 +2837,12 @@ class MainWindow(QMainWindow):
             return
         if (
             hasattr(self, "workspace_inspector")
+            and self.workspace_inspector.note_edit._popup.isVisible()
+        ):
+            self.workspace_inspector.note_edit.close_popups()
+            return
+        if (
+            hasattr(self, "workspace_inspector")
             and self.workspace_inspector.title_edit.hasFocus()
             and self.workspace_inspector.revert_title_edit()
         ):
@@ -3348,6 +3354,16 @@ class MainWindow(QMainWindow):
             self._push_history({"kind": "screenshot", "item_id": cur_shot})
 
     def _jump_to_reference(self, target_id: str) -> None:
+        # Handle cross-workspace link (`ws:<workspace_id>`)
+        if str(target_id).startswith("ws:"):
+            ws_id = str(target_id)[3:]
+            ws = self.store.get_workspace(ws_id)
+            if ws is None:
+                self._show_temp_message("Referenced workspace no longer exists.")
+                return
+            self.workspace.switch_workspace(ws_id)
+            self._show_temp_message(f"Switched to workspace: {ws.get('name') or 'Workspace'}")
+            return
         # Handle Workspace screenshot reference directly
         srec = self.store.get_workspace_screenshot(target_id)
         if srec is not None:
@@ -3365,19 +3381,23 @@ class MainWindow(QMainWindow):
             return
         rec = self.store.get_file_record(target_id)
         if rec is None:
-            from app.ui.dialog_base import show_warning
-
-            show_warning(self, "Item Not Found", "That referenced item is no longer in the database.")
+            self._show_temp_message("Referenced item is no longer in the database.")
             return
+        # If target is already a card in the active workspace tray, select & focus it directly
+        ws_items = self.store.list_workspace_items(self.workspace.active_workspace_id())
+        for it in ws_items:
+            if it["item_type"] == "file" and it["item_id"] == target_id:
+                rid = it["workspace_id"]
+                self.workspace._selected_row_ids = {rid}
+                self.workspace._selection_anchor_id = rid
+                self.workspace._focused_row_id = rid
+                self.workspace._sync_card_selection_visuals()
+                self.workspace._ensure_card_visible(rid)
+                break
         resolved = Path(rec["resolved_path"])
         if not resolved.is_file():
-            from app.ui.dialog_base import show_warning
-
-            show_warning(
-                self,
-                "File Missing on Disk",
-                f"Could not find:\n{resolved}\n\n"
-                "If it was moved or renamed, open its new folder and click it to relink.",
+            self._show_temp_message(
+                f"Missing on disk: {resolved.name} — locate or relink from its folder."
             )
             return
         if not self._in_history_nav and self._active_file_id != target_id:
