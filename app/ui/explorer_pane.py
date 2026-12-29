@@ -8,8 +8,35 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QEvent, QFileSystemWatcher, QMimeData, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QIcon
+from typing import Literal
+
+from PySide6.QtCore import (
+    QDir,
+    QEvent,
+    QFileSystemWatcher,
+    QMimeData,
+    QModelIndex,
+    QObject,
+    QRect,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QDrag,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -26,6 +53,9 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QTreeView,
@@ -37,8 +67,27 @@ from app.db.store import DataStore
 from app.services.filesystem import format_size
 from app.services.thumbnails import ThumbnailService
 from app.services.win_icons import is_hidden_or_system
-from app.ui.icons import lucide_icon, status_icon_name_and_color
+from app.services.win_nav import get_local_and_mapped_drives
+from app.ui.icons import lucide_icon, lucide_pixmap, status_icon_name_and_color
+from app.ui.theme import theme_colors
 from app.ui.visuals import status_shape_icon, status_tooltip
+
+_ROLE_PATH = Qt.ItemDataRole.UserRole
+_ROLE_IS_DIR = Qt.ItemDataRole.UserRole + 1
+_ROLE_STATUS = Qt.ItemDataRole.UserRole + 2
+_ROLE_HAS_PREVIEW = Qt.ItemDataRole.UserRole + 3
+_ROLE_IS_CUT = Qt.ItemDataRole.UserRole + 4
+_ROLE_EXT = Qt.ItemDataRole.UserRole + 5
+
+_SORT_DISPLAY_LABELS = {
+    ("name", False): "Sort: Name (Ascending)",
+    ("name", True): "Sort: Name (Descending)",
+    ("mtime", True): "Sort: Modified (Newest first)",
+    ("mtime", False): "Sort: Modified (Oldest first)",
+    ("size", True): "Sort: Size (Largest first)",
+    ("ext", False): "Sort: Type (Ascending)",
+    ("status", False): "Sort: Status (Ascending)",
+}
 
 _STATUS_LABEL = {
     "unlabeled": "Unlabeled",
@@ -108,6 +157,185 @@ def _safe_format_mtime(mtime: float) -> str:
         return datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
     except (OSError, ValueError, OverflowError):
         return ""
+
+
+class _BrowserGridDelegate(QStyledItemDelegate):
+    """Uniform card delegate guaranteeing visible 2-line labels, framed previews & dot badges."""
+
+    def __init__(self, pane: "ExplorerPane"):
+        super().__init__(pane.grid)
+        self.pane = pane
+
+    def card_metrics(self) -> dict[str, int]:
+        s = self.pane._thumb_scale
+        cell_w = max(108, int(round(148 * s)))
+        thumb_h = max(62, int(round(94 * s)))
+        label_h = max(34, int(round(38 * max(0.95, min(1.25, s)))))
+        gap = 6
+        pad_v = 6
+        inset = 3
+        cell_h = inset * 2 + pad_v * 2 + thumb_h + gap + label_h + 2
+        return {
+            "cell_w": cell_w,
+            "cell_h": cell_h,
+            "inset": inset,
+            "pad_v": pad_v,
+            "pad_h": 6,
+            "thumb_h": thumb_h,
+            "gap": gap,
+            "label_h": label_h,
+        }
+
+    def card_rects(self, cell_rect: QRect) -> tuple[QRect, QRect, QRect]:
+        m = self.card_metrics()
+        card = cell_rect.adjusted(m["inset"], m["inset"], -m["inset"], -m["inset"])
+        thumb = QRect(
+            card.left() + m["pad_h"],
+            card.top() + m["pad_v"],
+            max(16, card.width() - m["pad_h"] * 2),
+            m["thumb_h"],
+        )
+        label = QRect(
+            card.left() + m["pad_h"],
+            thumb.bottom() + m["gap"] + 1,
+            max(16, card.width() - m["pad_h"] * 2),
+            m["label_h"],
+        )
+        return card, thumb, label
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        m = self.card_metrics()
+        return QSize(m["cell_w"], m["cell_h"])
+
+    @staticmethod
+    def _wrap_elided_two_lines(fm: QFontMetrics, text: str, max_w: int) -> list[str]:
+        if max_w <= 4 or not text:
+            return [text or ""]
+        if fm.horizontalAdvance(text) <= max_w:
+            return [text]
+        best_break = -1
+        for i, ch in enumerate(text):
+            if ch in (" ", "-", "_", ".") and i > 0:
+                if fm.horizontalAdvance(text[: i + 1].rstrip()) <= max_w:
+                    best_break = i + 1
+                else:
+                    break
+        if best_break == -1:
+            lo, hi = 1, len(text)
+            best_break = 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if fm.horizontalAdvance(text[:mid]) <= max_w:
+                    best_break = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+        line1 = text[:best_break].rstrip()
+        rest = text[best_break:].lstrip()
+        if not rest:
+            return [line1]
+        line2 = fm.elidedText(rest, Qt.TextElideMode.ElideMiddle, max_w)
+        return [line1, line2]
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        c = self.pane._colors
+        grid = self.pane.grid
+        is_sel = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        has_focus = grid.hasFocus()
+        is_kb_focus = has_focus and (index == grid.currentIndex())
+        is_cut = bool(index.data(_ROLE_IS_CUT))
+        is_dir = bool(index.data(_ROLE_IS_DIR))
+        has_preview = bool(index.data(_ROLE_HAS_PREVIEW))
+        status = str(index.data(_ROLE_STATUS) or "unlabeled")
+        name = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+
+        card_rect, thumb_rect, label_rect = self.card_rects(option.rect)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if is_cut:
+            painter.setOpacity(0.50)
+
+        # 1. Card background & state border (Rest / Hover / Selected / Unfocused Selected)
+        if is_sel and has_focus:
+            painter.setBrush(QColor(c["browser_card_sel"]))
+            painter.setPen(QPen(QColor(c["browser_card_sel_border"]), 1))
+            painter.drawRoundedRect(card_rect, 6, 6)
+        elif is_sel:
+            painter.setBrush(QColor(c["browser_card_sel_unfocused"]))
+            painter.setPen(QPen(QColor(c["browser_card_sel_border"]), 1))
+            painter.drawRoundedRect(card_rect, 6, 6)
+        elif is_hover:
+            painter.setBrush(QColor(c["browser_card_hover"]))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(card_rect, 6, 6)
+
+        # 2. Uniform darker thumbnail frame backdrop (crisp contrast behind white/transparent artwork)
+        painter.setBrush(QColor(c["browser_thumb_bg"]))
+        painter.setPen(QPen(QColor(c["browser_thumb_border"]), 1))
+        painter.drawRoundedRect(thumb_rect, 5, 5)
+
+        # 3. Aspect-preserving centered artwork OR capped crisp icon inside the frame
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        if isinstance(icon, QIcon) and not icon.isNull():
+            inner = thumb_rect.adjusted(6, 6, -6, -6)
+            pix = icon.pixmap(QSize(max(128, inner.width() * 2), max(128, inner.height() * 2)))
+            if not pix.isNull():
+                dpr = pix.devicePixelRatio() or 1.0
+                nat_w = pix.width() / dpr
+                nat_h = pix.height() / dpr
+                if is_dir:
+                    cap = max(36, int(min(inner.width(), inner.height()) * 0.72))
+                    target_sz = QSize(cap, cap)
+                elif not has_preview:
+                    cap = max(32, min(48, int(min(inner.width(), inner.height()) * 0.62)))
+                    target_sz = QSize(cap, cap)
+                else:
+                    target_sz = inner.size()
+                scaled = pix.scaled(
+                    target_sz,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                sw = int(round(scaled.width() / (scaled.devicePixelRatio() or 1.0)))
+                sh = int(round(scaled.height() / (scaled.devicePixelRatio() or 1.0)))
+                px = inner.left() + (inner.width() - sw) // 2
+                py = inner.top() + (inner.height() - sh) // 2
+                painter.drawPixmap(QRect(px, py, sw, sh), scaled)
+
+        # 4. Crisp status dot badge (top-left of frame, matching WORKSPACE tray dot)
+        if not is_dir and status in ("in_progress", "done"):
+            dot_color = c["browser_done_dot"] if status == "done" else c["browser_in_ws_dot"]
+            dot_sz = 9
+            dx = thumb_rect.left() + 6
+            dy = thumb_rect.top() + 6
+            painter.setBrush(QColor(dot_color))
+            painter.setPen(QPen(QColor(c["browser_thumb_bg"]), 1.5))
+            painter.drawEllipse(dx, dy, dot_sz, dot_sz)
+
+        # 5. Always-visible aligned 2-line filename label (standard readable text — NOT yellow-only!)
+        fg = QColor(c["browser_text_sel"] if is_sel else c["browser_text"])
+        painter.setFont(option.font)
+        painter.setPen(fg)
+        fm = QFontMetrics(option.font)
+        lines = self._wrap_elided_two_lines(fm, name, label_rect.width())
+        line_h = fm.height()
+        for li, line in enumerate(lines[:2]):
+            lr = QRect(label_rect.left(), label_rect.top() + li * line_h, label_rect.width(), line_h)
+            painter.drawText(
+                lr,
+                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextSingleLine),
+                line,
+            )
+
+        # 6. Crisp 1px inset keyboard focus ring
+        if is_kb_focus:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(c["browser_focus_ring"]), 1))
+            painter.drawRoundedRect(card_rect.adjusted(1, 1, -1, -1), 5, 5)
+
+        painter.restore()
 
 
 class _DraggableTable(QTableWidget):
@@ -328,6 +556,9 @@ class ExplorerPane(QWidget):
         self._grid_by_path: dict[str, QListWidgetItem] = {}
         self._view_mode = view_mode if view_mode in ("list", "grid") else "list"
         self._thumb_scale: float = 1.0
+        self._colors = dict(theme_colors("dark"))
+        self._active_ws_name: str = "Workspace 1"
+        self._drive_labels: dict[str, str] = self._load_drive_labels()
         self._syncing_tree: bool = False
         self._pending_tree_path: str = ""
         self._last_error: str = ""
@@ -552,21 +783,28 @@ class ExplorerPane(QWidget):
         self.table.viewport().installEventFilter(self)
         self.view_stack.addWidget(self.table)
 
-        # Thumbnail grid view — draggable into Workspace
+        # Thumbnail grid view — uniform cards, framed previews, guaranteed 2-line labels & bottom clearance
         self.grid = _DraggableList()
+        self.grid.setObjectName("browserGrid")
         self.grid.setDragEnabled(True)
         self.grid.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.grid.setViewMode(QListWidget.ViewMode.IconMode)
         self.grid.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.grid.setMovement(QListWidget.Movement.Static)
-        self.grid.setUniformItemSizes(True)
+        self.grid.setUniformItemSizes(False)
         self.grid.setLayoutMode(QListWidget.LayoutMode.Batched)
         self.grid.setBatchSize(40)
         self.grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.grid.setIconSize(QSize(120, 120))
-        self.grid.setGridSize(QSize(152, 168))
+        self.grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.grid.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.grid.setMouseTracking(True)
+        self.grid_delegate = _BrowserGridDelegate(self)
+        self.grid.setItemDelegate(self.grid_delegate)
+        m0 = self.grid_delegate.card_metrics()
+        self.grid.setIconSize(QSize(120, 94))
+        self.grid.setGridSize(QSize(m0["cell_w"] + 4, m0["cell_h"] + 4))
         self.grid.setWordWrap(True)
-        self.grid.setSpacing(6)
+        self.grid.setSpacing(2)
         self.grid.itemSelectionChanged.connect(self._on_grid_selection_changed)
         self.grid.itemDoubleClicked.connect(self._on_grid_double_clicked)
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -577,7 +815,14 @@ class ExplorerPane(QWidget):
         self._visible_thumb_timer.setInterval(45)
         self._visible_thumb_timer.timeout.connect(self._request_visible_thumbnails)
         self.grid.verticalScrollBar().valueChanged.connect(lambda _v: self._visible_thumb_timer.start())
-        self.view_stack.addWidget(self.grid)
+
+        # QSS-proof bottom clearance wrapper so last row labels never clip above Workspace splitter
+        self.grid_wrap = QWidget()
+        gw_lay = QVBoxLayout(self.grid_wrap)
+        gw_lay.setContentsMargins(0, 0, 0, 12)
+        gw_lay.setSpacing(0)
+        gw_lay.addWidget(self.grid, 1)
+        self.view_stack.addWidget(self.grid_wrap)
 
         self.empty_label = QLabel(
             "This folder is empty — or clear the filter box above to see all files."
@@ -624,20 +869,67 @@ class ExplorerPane(QWidget):
     def thumb_scale(self) -> float:
         return self._thumb_scale
 
+    @staticmethod
+    def _load_drive_labels() -> dict[str, str]:
+        labels: dict[str, str] = {}
+        try:
+            for d in get_local_and_mapped_drives():
+                p = os.path.normcase(os.path.normpath(d.get("path", "")))
+                if p:
+                    labels[p] = str(d.get("name") or p)
+        except Exception:
+            pass
+        return labels
+
+    def apply_theme(self, effective: Literal["light", "dark"]) -> None:
+        self._colors = dict(theme_colors(effective))
+        self._update_nav_buttons()
+        self._update_sort_btn_tooltip()
+        self.grid.viewport().update()
+        self.table.viewport().update()
+
+    def set_active_workspace_name(self, name: str) -> None:
+        cleaned = (name or "").strip() or "Workspace 1"
+        if cleaned == self._active_ws_name:
+            return
+        self._active_ws_name = cleaned
+        self._refresh_item_tooltips()
+
+    def _status_tip_for(self, status: str) -> str:
+        if status == "in_progress":
+            return f"In {self._active_ws_name}"
+        return status_tooltip(status)
+
+    def _refresh_item_tooltips(self) -> None:
+        for e in self._entries:
+            if e.get("is_dir"):
+                continue
+            p_str = str(e["path"])
+            st = e.get("status") or "unlabeled"
+            tip = self._status_tip_for(st)
+            if p_str in self._grid_by_path:
+                rel_p = e.get("rel_parent") or ""
+                sub_tip = f"  ·  {rel_p}" if rel_p else ""
+                self._grid_by_path[p_str].setToolTip(f"{e['name']}{sub_tip}  ·  {tip}")
+            if p_str in self._row_by_path:
+                st_item = self.table.item(self._row_by_path[p_str], 4)
+                if st_item is not None:
+                    st_item.setToolTip(tip)
+
     def set_thumb_scale(self, scale: float) -> float:
         """Resize thumbnails/rows in-place without rescanning the folder."""
         s = max(0.6, min(2.0, round(float(scale), 2)))
         self._thumb_scale = s
+        m = self.grid_delegate.card_metrics()
         grid_icon = max(64, int(round(120 * s)))
-        grid_w = max(88, int(round(152 * s)))
-        grid_h = max(106, int(round(168 * s)))
-        self.grid.setIconSize(QSize(grid_icon, grid_icon))
-        self.grid.setGridSize(QSize(grid_w, grid_h))
+        self.grid.setIconSize(QSize(grid_icon, max(54, int(round(m["thumb_h"])))))
+        self.grid.setGridSize(QSize(m["cell_w"] + 4, m["cell_h"] + 4))
         list_icon = max(16, int(round(24 * min(1.8, s))))
         row_h = max(20, int(round(25 * min(1.8, s))))
         self.table.setIconSize(QSize(list_icon, list_icon))
         self.table.verticalHeader().setDefaultSectionSize(row_h)
         self.grid.doItemsLayout()
+        self.grid.viewport().update()
         self.table.viewport().update()
         return s
 
@@ -804,14 +1096,30 @@ class ExplorerPane(QWidget):
             can_fwd = self._history_idx + 1 < len(self._history)
         cur = self._current_folder
         can_up = bool(cur and str(Path(cur).parent) != cur)
+        can_ref = bool(cur)
+        en_col = self._colors["text"]
+        dis_col = self._colors["browser_disabled_fg"]
         if hasattr(self, "back_btn"):
             self.back_btn.setEnabled(can_back)
+            self.back_btn.setIcon(lucide_icon("arrow-left", color=en_col if can_back else dis_col, size=14))
+            self.back_btn.setToolTip(
+                "Back (Alt+Left)" if can_back else "Back (Alt+Left) — No previous folder"
+            )
         if hasattr(self, "fwd_btn"):
             self.fwd_btn.setEnabled(can_fwd)
+            self.fwd_btn.setIcon(lucide_icon("arrow-right", color=en_col if can_fwd else dis_col, size=14))
+            self.fwd_btn.setToolTip(
+                "Forward (Alt+Right)" if can_fwd else "Forward (Alt+Right) — No next folder"
+            )
         if hasattr(self, "up_btn"):
             self.up_btn.setEnabled(can_up)
+            self.up_btn.setIcon(lucide_icon("arrow-up", color=en_col if can_up else dis_col, size=14))
+            self.up_btn.setToolTip(
+                "Up one folder (Alt+Up)" if can_up else "Up one folder (Alt+Up) — Already at root"
+            )
         if hasattr(self, "refresh_btn"):
-            self.refresh_btn.setEnabled(bool(cur))
+            self.refresh_btn.setEnabled(can_ref)
+            self.refresh_btn.setIcon(lucide_icon("refresh-cw", color=en_col if can_ref else dis_col, size=14))
 
     def _rebuild_breadcrumbs(self, path_str: str) -> None:
         p = Path(path_str)
@@ -821,7 +1129,10 @@ class ExplorerPane(QWidget):
         for idx, part in enumerate(parts):
             if idx > 0:
                 accum = accum / part
-            btn_text = part.rstrip("\\/") or part
+                btn_text = part.rstrip("\\/") or part
+            else:
+                root_key = os.path.normcase(os.path.normpath(part))
+                btn_text = self._drive_labels.get(root_key) or part.rstrip("\\/") or part
             crumbs.append((btn_text, _norm_folder(accum)))
         self._crumb_parts = crumbs
         self._render_breadcrumbs_fit()
@@ -838,7 +1149,7 @@ class ExplorerPane(QWidget):
         crumbs = self._crumb_parts
         if not crumbs:
             return
-        avail = max(48, self.crumb_widget.width() - 52) if self.crumb_widget.width() > 40 else 900
+        avail = max(48, self.crumb_widget.width() - 34) if self.crumb_widget.width() > 40 else 900
         fm = self.fontMetrics()
         widths = [fm.horizontalAdvance(lbl) + 14 for lbl, _t in crumbs]
         total_w = sum(widths)
@@ -1006,10 +1317,12 @@ class ExplorerPane(QWidget):
                     st_item.setData(Qt.ItemDataRole.UserRole, new_st)
             if p_str in self._grid_by_path:
                 git = self._grid_by_path[p_str]
+                git.setData(_ROLE_STATUS, new_st)
                 rel_p = e.get("rel_parent") or ""
                 sub_tip = f"  ·  {rel_p}" if rel_p else ""
-                git.setToolTip(f"{e['name']}{sub_tip}  ·  {status_tooltip(new_st)}")
+                git.setToolTip(f"{e['name']}{sub_tip}  ·  {self._status_tip_for(new_st)}")
                 git.setForeground(QBrush(QColor(_STATUS_COLOR.get(new_st, "#CCCCCC"))))
+        self.grid.viewport().update()
 
     def refresh(self) -> None:
         if not self._current_folder:
@@ -1175,12 +1488,17 @@ class ExplorerPane(QWidget):
                 p_str = str(p)
                 st_key = e["status"] or "unlabeled"
                 item = QListWidgetItem(e["name"])
-                item.setData(Qt.ItemDataRole.UserRole, p_str)
+                item.setData(_ROLE_PATH, p_str)
+                item.setData(_ROLE_IS_DIR, bool(e["is_dir"]))
+                item.setData(_ROLE_STATUS, st_key)
+                item.setData(_ROLE_EXT, e.get("ext") or "")
+                item.setData(_ROLE_HAS_PREVIEW, (not bool(e["is_dir"])) and self.thumbnails.has_cached_preview(p))
+                item.setData(_ROLE_IS_CUT, False)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
                 rel_p = e.get("rel_parent") or ""
                 sub_tip = f"  ·  {rel_p}" if rel_p else ""
                 if not e["is_dir"]:
-                    item.setToolTip(f"{e['name']}{sub_tip}  ·  {status_tooltip(st_key)}")
+                    item.setToolTip(f"{e['name']}{sub_tip}  ·  {self._status_tip_for(st_key)}")
                 elif rel_p:
                     item.setToolTip(f"{e['name']}{sub_tip}")
                 if e["is_dir"]:
@@ -1224,7 +1542,10 @@ class ExplorerPane(QWidget):
             if item is not None:
                 item.setIcon(icon)
         if path_str in self._grid_by_path:
-            self._grid_by_path[path_str].setIcon(icon)
+            git = self._grid_by_path[path_str]
+            git.setIcon(icon)
+            git.setData(_ROLE_HAS_PREVIEW, self.thumbnails.has_cached_preview(Path(path_str)))
+            self.grid.viewport().update()
 
     def _on_thumbnail_ready(self, path_str: str, cdr_format: str, icon: QIcon) -> None:
         if cdr_format:
@@ -1236,7 +1557,10 @@ class ExplorerPane(QWidget):
                 # Ignore late background thumbnail signal arriving after DB close
                 pass
         if path_str in self._grid_by_path:
-            self._grid_by_path[path_str].setIcon(icon)
+            git = self._grid_by_path[path_str]
+            git.setIcon(icon)
+            git.setData(_ROLE_HAS_PREVIEW, self.thumbnails.has_cached_preview(Path(path_str)))
+            self.grid.viewport().update()
 
     def _on_list_selection_changed(self) -> None:
         paths: list[Path] = []
@@ -1301,8 +1625,10 @@ class ExplorerPane(QWidget):
             name = Path(file_path).name
             st_key = status or "unlabeled"
             gitem.setText(name)
-            gitem.setToolTip(f"{name}  ·  {status_tooltip(st_key)}")
+            gitem.setData(_ROLE_STATUS, st_key)
+            gitem.setToolTip(f"{name}  ·  {self._status_tip_for(st_key)}")
             gitem.setForeground(QBrush(QColor(_STATUS_COLOR.get(st_key, "#CCCCCC"))))
+            self.grid.viewport().update()
 
     def visible_count(self) -> int:
         return self.table.rowCount() if self._view_mode == "list" else self.grid.count()
@@ -1375,8 +1701,34 @@ class ExplorerPane(QWidget):
         menu.exec(global_pos)
 
     def _update_sort_btn_tooltip(self) -> None:
-        cur_label = self.sort_combo.currentText() or "Name ↑"
-        self.sort_btn.setToolTip(f"Sort files (currently: {cur_label})")
+        data = self.sort_combo.currentData() or ("name", False)
+        sort_key, reverse = data
+        desc = _SORT_DISPLAY_LABELS.get((sort_key, bool(reverse)), f"Sort: {self.sort_combo.currentText()}")
+        self.sort_btn.setToolTip(desc)
+        is_default = (sort_key, bool(reverse)) == ("name", False)
+        base_color = self._colors["primary"] if not is_default else self._colors["text"]
+        base_pm = lucide_pixmap("arrow-up-down", color=base_color, size=13, dpr=2.0)
+        if not base_pm.isNull():
+            dpr = base_pm.devicePixelRatio() or 2.0
+            canvas = QPixmap(int(16 * dpr), int(16 * dpr))
+            canvas.fill(Qt.GlobalColor.transparent)
+            canvas.setDevicePixelRatio(dpr)
+            p = QPainter(canvas)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.drawPixmap(0, 1, base_pm)
+            dot_col = "#3794FF" if self._colors.get("bg", "#1F1F1F").upper() != "#F4F6F9" else self._colors["primary"]
+            p.setBrush(QColor(dot_col))
+            p.setPen(QPen(QColor(self._colors["bg"]), 1.0))
+            arrow_y = 1 if not reverse else 10
+            p.drawEllipse(11, arrow_y, 4, 4)
+            p.end()
+            ic = QIcon()
+            ic.addPixmap(canvas)
+            self.sort_btn.setIcon(ic)
+        else:
+            self.sort_btn.setIcon(lucide_icon("arrow-up-down", color=base_color, size=14))
+        self.sort_btn.setProperty("sortDirection", "desc" if reverse else "asc")
+        self.sort_btn.setProperty("sortField", str(sort_key))
 
     def _show_sort_menu(self) -> None:
         menu = QMenu(self)

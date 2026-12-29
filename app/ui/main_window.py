@@ -1734,6 +1734,8 @@ class MainWindow(QMainWindow):
                 self._workflow_canvas.apply_theme()
             if hasattr(self, "nav_pane"):
                 self.nav_pane.apply_theme(eff)
+            if hasattr(self, "explorer"):
+                self.explorer.apply_theme(eff)
             if hasattr(self, "explorer_header"):
                 self.explorer_header.apply_icons(colors["muted"], colors["text"])
             if hasattr(self, "home_layout_action"):
@@ -2812,12 +2814,16 @@ class MainWindow(QMainWindow):
             )
             if self._workflow_canvas is not None:
                 self._workflow_canvas.sync_workspace_name(str(ws.get("name") or ""))
+            if hasattr(self, "explorer"):
+                self.explorer.set_active_workspace_name(str(ws.get("name") or ""))
         self._sync_window_title()
 
     def _on_active_workspace_changed(self, workspace_id: str) -> None:
         self.config.active_workspace_id = workspace_id
         self.config.save(self.data_paths["root"])
         self.workspace_inspector.load_workspace(workspace_id)
+        if hasattr(self, "explorer"):
+            self.explorer.set_active_workspace_name(self.workspace.active_workspace_name())
         self._update_counts(len(self.explorer.selected_file_paths()))
         self._sync_window_title()
 

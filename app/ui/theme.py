@@ -113,6 +113,19 @@ _LIGHT = {
     "nav_pin_fg": "#94A3B8",
     "nav_pin_hover_fg": "#334155",
     "nav_disabled_fg": "#94A3B8",
+    "browser_bg": "#F8FAFC",
+    "browser_card_hover": "#E8EEF5",
+    "browser_card_sel": "#CCE5FF",
+    "browser_card_sel_unfocused": "#E3EFFA",
+    "browser_card_sel_border": "#0078D4",
+    "browser_focus_ring": "#0078D4",
+    "browser_thumb_bg": "#EEF2F6",
+    "browser_thumb_border": "#CBD5E1",
+    "browser_text": "#1E293B",
+    "browser_text_sel": "#0F172A",
+    "browser_disabled_fg": "#94A3B8",
+    "browser_in_ws_dot": "#B45309",
+    "browser_done_dot": "#15803D",
 }
 
 # Exact VS Code "Dark Modern" palette
@@ -176,6 +189,19 @@ _DARK = {
     "nav_pin_fg": "#6E7681",
     "nav_pin_hover_fg": "#CCCCCC",
     "nav_disabled_fg": "#5A5A5A",
+    "browser_bg": "#1F1F1F",
+    "browser_card_hover": "#2A2D2E",
+    "browser_card_sel": "#04395E",
+    "browser_card_sel_unfocused": "#1B2A38",
+    "browser_card_sel_border": "#0078D4",
+    "browser_focus_ring": "#0078D4",
+    "browser_thumb_bg": "#141414",
+    "browser_thumb_border": "#2D2D2D",
+    "browser_text": "#CCCCCC",
+    "browser_text_sel": "#FFFFFF",
+    "browser_disabled_fg": "#555555",
+    "browser_in_ws_dot": "#CCA700",
+    "browser_done_dot": "#73C991",
 }
 
 
@@ -383,6 +409,21 @@ QTreeView#explorerTree::item {{
 }}
 QTreeView#explorerTree::item:selected,
 QTreeView#explorerTree::item:hover:!selected {{
+    background-color: transparent;
+}}
+QListWidget#browserGrid {{
+    background-color: {c["browser_bg"]};
+    border: none;
+    outline: 0;
+    padding: 4px 6px 8px 6px;
+}}
+QListWidget#browserGrid::item {{
+    background-color: transparent;
+    border: none;
+    padding: 0px;
+}}
+QListWidget#browserGrid::item:selected,
+QListWidget#browserGrid::item:hover:!selected {{
     background-color: transparent;
 }}
 QTreeView::item:selected, QTableWidget::item:selected, QListWidget::item:selected {{

@@ -262,6 +262,7 @@ class ThumbnailService(QObject):
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
         self._mem_cache: dict[str, QIcon] = {}
+        self._preview_keys: set[str] = set()
         self._pending: set[str] = set()
         self._generation: int = 0
         self._signals = _ThumbnailSignals(self)
@@ -322,7 +323,11 @@ class ThumbnailService(QObject):
             self._pool.start(task)
         return self.win_icons.file_type_pixmap(ext, size=max(max_size.width(), max_size.height()))
 
-    def _store_mem_cache(self, path_str: str, icon: QIcon) -> None:
+    def has_cached_preview(self, path: Path) -> bool:
+        """Return True only when a real image/SVG/CDR preview is cached (not a shell icon fallback)."""
+        return str(path) in self._preview_keys
+
+    def _store_mem_cache(self, path_str: str, icon: QIcon, *, is_real_preview: bool = False) -> None:
         if path_str in self._mem_cache:
             # Refresh LRU position
             self._mem_cache.pop(path_str, None)
@@ -330,7 +335,12 @@ class ThumbnailService(QObject):
             # Evict oldest 100 entries to keep memory strictly bounded
             for old_key in list(self._mem_cache.keys())[:100]:
                 self._mem_cache.pop(old_key, None)
+                self._preview_keys.discard(old_key)
         self._mem_cache[path_str] = icon
+        if is_real_preview:
+            self._preview_keys.add(path_str)
+        else:
+            self._preview_keys.discard(path_str)
 
     def _on_ready(self, generation: int, path_str: str, cdr_format: str, png_bytes: bytes) -> None:
         # Always clear pending for this key, but ignore stale folder updates
@@ -341,13 +351,13 @@ class ThumbnailService(QObject):
             pix = QPixmap()
             if pix.loadFromData(png_bytes, "PNG"):
                 icon = QIcon(pix)
-                self._store_mem_cache(path_str, icon)
+                self._store_mem_cache(path_str, icon, is_real_preview=True)
                 self.thumbnail_ready.emit(path_str, cdr_format, icon)
                 return
         if cdr_format:
             # No embedded preview: keep the sharp native Windows icon (e.g. CorelDRAW's icon)
             icon = self.win_icons.file_type_icon(Path(path_str).suffix.lower(), size=128)
-            self._store_mem_cache(path_str, icon)
+            self._store_mem_cache(path_str, icon, is_real_preview=False)
             self.thumbnail_ready.emit(path_str, cdr_format, icon)
 
     def clear_pending(self) -> None:
