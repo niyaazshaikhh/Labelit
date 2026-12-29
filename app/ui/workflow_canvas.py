@@ -53,9 +53,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.ui.dialog_base import ask_text, pick_color
+from app.ui.dialog_base import ask_confirm, ask_text, pick_color
+from app.ui.inspector_pane import InspectorPane
 from app.ui.shortcuts import effective_shortcut
 from app.ui.widgets import FlowLayout
+from app.ui.workflow_details import (
+    WorkflowMentionNoteEdit,
+    WorkflowProgressPill,
+    find_relocated_file_for_record,
+)
 from app.ui.workflow_nav import (
     WorkflowMinimap,
     WorkflowSearchBar,
@@ -200,6 +206,7 @@ class _FileNodeItem(QGraphicsObject):
         self._ext_label: str = ""
         self._status: str = "unlabeled"
         self._missing: bool = False
+        self._relocated_path: str = ""
         self._pixmap: QPixmap | None = None
         self._theme_eff = theme_eff
         self._colors = colors or theme_colors("dark")
@@ -231,6 +238,20 @@ class _FileNodeItem(QGraphicsObject):
 
     def is_missing(self) -> bool:
         return self._missing
+
+    def relocated_path(self) -> str:
+        return self._relocated_path
+
+    def set_relocated_path(self, path_str: str) -> None:
+        val = str(path_str or "")
+        if val != self._relocated_path:
+            self._relocated_path = val
+            if self._missing and val:
+                kind_lbl = "Renamed" if Path(val).parent == Path(self._file_path).parent else "Moved"
+                self.setToolTip(
+                    f"{self._title}\n{kind_lbl} → {val}\nClick to review and relink (never moves real files)"
+                )
+            self.update()
 
     def port_local_pos(self, port: str) -> QPointF:
         return QPointF(NODE_W if port == "out" else 0.0, NODE_H / 2.0)
@@ -278,7 +299,11 @@ class _FileNodeItem(QGraphicsObject):
         self._status = str(rec.get("status") or "unlabeled")
         exists = bool(resolved) and os.path.isfile(resolved)
         self._missing = not exists
+        if not self._missing:
+            self._relocated_path = ""
         st_txt = "Missing file" if self._missing else status_tooltip(self._status)
+        if self._missing and self._relocated_path:
+            st_txt = f"Found at {Path(self._relocated_path).name}"
         self.setToolTip(f"{self._title}\n{self._ext_label} · {st_txt}\n{resolved}" if resolved else self._title)
         self.update()
 
@@ -317,8 +342,8 @@ class _FileNodeItem(QGraphicsObject):
             border_col = QColor("#4FC1FF" if is_dark else "#0078D4")
             border_w = 1.4
         elif self._missing:
-            border_col = QColor("#F14C4C")
-            border_w = 1.2
+            border_col = QColor("#E2934A" if self._relocated_path else "#F14C4C")
+            border_w = 1.5
         else:
             border_col = QColor("#3C3C3C" if is_dark else "#CBD5E1")
             border_w = 1.0
@@ -331,7 +356,11 @@ class _FileNodeItem(QGraphicsObject):
         painter.setPen(QPen(border_col, border_w))
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
-        accent_hex = _status_accent_hex(self._status, self._missing)
+        accent_hex = (
+            "#E2934A"
+            if (self._missing and self._relocated_path)
+            else _status_accent_hex(self._status, self._missing)
+        )
         if self._missing or self._status in ("done", "in_progress"):
             clip = QPainterPath()
             clip.addRoundedRect(card_rect, 8.0, 8.0)
@@ -368,13 +397,15 @@ class _FileNodeItem(QGraphicsObject):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(badge_bg_rect)
         if self._missing:
-            painter.setBrush(QColor("#F14C4C"))
+            is_ren = bool(self._relocated_path)
+            badge_bg = QColor("#E2934A" if is_ren else "#F14C4C")
+            painter.setBrush(badge_bg)
             painter.drawEllipse(QRectF(9.0, 11.0, 12.0, 12.0))
             wf = QFont("Segoe UI", 7)
             wf.setBold(True)
             painter.setFont(wf)
             painter.setPen(QColor("#FFFFFF"))
-            painter.drawText(QRectF(9.0, 11.0, 12.0, 12.0), Qt.AlignmentFlag.AlignCenter, "!")
+            painter.drawText(QRectF(9.0, 11.0, 12.0, 12.0), Qt.AlignmentFlag.AlignCenter, "⇄" if is_ren else "!")
         else:
             painter.drawPixmap(QPointF(8.5, 10.5), badge_pm)
 
@@ -390,8 +421,13 @@ class _FileNodeItem(QGraphicsObject):
         sub_font = QFont("Segoe UI", 7)
         painter.setFont(sub_font)
         if self._missing:
-            sub_txt = f"{self._ext_label} · Missing file"
-            painter.setPen(QColor("#F14C4C"))
+            if self._relocated_path:
+                is_same_dir = Path(self._relocated_path).parent == Path(self._file_path).parent
+                sub_txt = "Renamed · click to relink" if is_same_dir else "Moved · click to relink"
+                painter.setPen(QColor("#E2934A"))
+            else:
+                sub_txt = f"{self._ext_label} · Missing file"
+                painter.setPen(QColor("#F14C4C"))
         else:
             sub_txt = f"{self._ext_label} · {status_tooltip(self._status)}"
             painter.setPen(QColor(self._colors["muted"]))
@@ -1429,6 +1465,7 @@ class WorkflowCanvasPane(QWidget):
     status_hint = Signal(str)
     workflow_changed = Signal(str)  # workflow_id
     minimap_toggled = Signal(bool)
+    file_data_changed = Signal(str)  # file_id — keeps Explorer/Workspace synced when edited or relinked
 
     def __init__(
         self,
@@ -1469,8 +1506,11 @@ class WorkflowCanvasPane(QWidget):
         self._drawer_items_by_path: dict[str, list[QListWidgetItem]] = {}
         self._editing_edge_id: str = ""
         self._editing_node_id: str = ""
+        self._editing_file_node_id: str = ""
+        self._editing_group_id: str = ""
         self._loading_edge_panel = False
         self._loading_node_panel = False
+        self._loading_group_panel = False
         self._pending_edge_meta: dict[str, tuple[str, str, str, str]] = {}  # id -> (old_l, old_n, new_l, new_n)
         self._pending_node_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
 
@@ -1493,6 +1533,8 @@ class WorkflowCanvasPane(QWidget):
 
     def set_store(self, store: DataStore) -> None:
         self.store = store
+        if getattr(self, "file_inspector", None) is not None:
+            self.file_inspector.set_store(store)
 
     def workflow_id(self) -> str:
         return self._workflow_id
@@ -1604,6 +1646,9 @@ class WorkflowCanvasPane(QWidget):
         tb.addWidget(self.search_btn)
 
         tb.addStretch(1)
+
+        self.progress_pill = WorkflowProgressPill()
+        tb.addWidget(self.progress_pill)
 
         self.mapping_pill = QLabel("Mapping only")
         self.mapping_pill.setToolTip(
@@ -1786,11 +1831,82 @@ class WorkflowCanvasPane(QWidget):
 
         body.addWidget(self.canvas_host, 1)
 
-        # ---- Right Edge Details Panel (floating overlay so clicking an arrow never shifts the canvas!) ----
-        self.edge_panel = QFrame(self.canvas_host)
-        self.edge_panel.setObjectName("sidePanel")
-        self.edge_panel.setFixedWidth(256)
-        self.edge_panel.setVisible(False)
+        # ---- ONE Unified Floating Right Details Panel (File, Step, Sticky, Arrow, or Group) ----
+        self.details_panel = QFrame(self.canvas_host)
+        self.details_panel.setObjectName("sidePanel")
+        self.details_panel.setFixedWidth(300)
+        self.details_panel.setVisible(False)
+        dp_lay = QVBoxLayout(self.details_panel)
+        dp_lay.setContentsMargins(0, 0, 0, 0)
+        dp_lay.setSpacing(0)
+        self.details_stack = QStackedWidget(self.details_panel)
+        dp_lay.addWidget(self.details_stack, 1)
+
+        # Page 0: File Details (reuses existing InspectorPane + Missing/Renamed relink banner)
+        self.file_panel = QWidget()
+        fp_lay = QVBoxLayout(self.file_panel)
+        fp_lay.setContentsMargins(10, 10, 10, 8)
+        fp_lay.setSpacing(6)
+        fp_hdr = QHBoxLayout()
+        fp_hdr.setSpacing(6)
+        self.fp_ico = QLabel()
+        self.fp_ico.setFixedSize(16, 16)
+        fp_hdr.addWidget(self.fp_ico)
+        fp_title = QLabel("FILE DETAILS")
+        fp_title.setObjectName("sectionHdr")
+        fp_hdr.addWidget(fp_title, 1)
+        self.fp_close_btn = QPushButton()
+        self.fp_close_btn.setObjectName("iconBtn")
+        self.fp_close_btn.setFixedSize(22, 22)
+        self.fp_close_btn.setToolTip("Hide details panel")
+        self.fp_close_btn.clicked.connect(lambda: self.details_panel.setVisible(False))
+        fp_hdr.addWidget(self.fp_close_btn)
+        fp_lay.addLayout(fp_hdr)
+
+        self.relink_banner = QFrame()
+        self.relink_banner.setObjectName("relinkBanner")
+        self.relink_banner.setVisible(False)
+        rb_lay = QVBoxLayout(self.relink_banner)
+        rb_lay.setContentsMargins(8, 7, 8, 7)
+        rb_lay.setSpacing(5)
+        self.relink_msg_lbl = QLabel("")
+        self.relink_msg_lbl.setWordWrap(True)
+        self.relink_msg_lbl.setStyleSheet("font-size: 8pt;")
+        rb_lay.addWidget(self.relink_msg_lbl)
+        rb_btns = QHBoxLayout()
+        rb_btns.setSpacing(5)
+        self.relink_confirm_btn = QPushButton("Relink Match…")
+        self.relink_confirm_btn.setObjectName("primaryBtn")
+        self.relink_confirm_btn.setFixedHeight(24)
+        self.relink_confirm_btn.setToolTip("Confirm updating this record to point at the renamed/moved file")
+        self.relink_confirm_btn.clicked.connect(self._confirm_relink_detected)
+        rb_btns.addWidget(self.relink_confirm_btn)
+        self.relink_locate_btn = QPushButton("Locate…")
+        self.relink_locate_btn.setFixedHeight(24)
+        self.relink_locate_btn.setToolTip("Browse for this missing file without moving or editing originals")
+        self.relink_locate_btn.clicked.connect(self._locate_missing_file_dialog)
+        rb_btns.addWidget(self.relink_locate_btn)
+        rb_btns.addStretch(1)
+        rb_lay.addLayout(rb_btns)
+        fp_lay.addWidget(self.relink_banner)
+
+        self.file_inspector: InspectorPane | None = None
+        if self.thumbnails is not None:
+            self.file_inspector = InspectorPane(self.store, self.thumbnails, preview_height=135)
+            # Keep only the main screen's Save Prompt button (no duplicate inside canvas panel)
+            if hasattr(self.file_inspector, "save_prompt_btn"):
+                self.file_inspector.save_prompt_btn.setVisible(False)
+            self.file_inspector.saved.connect(self._on_file_inspector_saved)
+            self.file_inspector.status_message.connect(self.status_hint.emit)
+            fp_lay.addWidget(self.file_inspector, 1)
+        else:
+            self.fp_fallback_lbl = QLabel("File preview unavailable.")
+            self.fp_fallback_lbl.setWordWrap(True)
+            fp_lay.addWidget(self.fp_fallback_lbl, 1)
+        self.details_stack.addWidget(self.file_panel)
+
+        # Page 1: Arrow / Connection Details
+        self.edge_panel = QWidget()
         ep_lay = QVBoxLayout(self.edge_panel)
         ep_lay.setContentsMargins(10, 10, 10, 10)
         ep_lay.setSpacing(6)
@@ -1807,7 +1923,7 @@ class WorkflowCanvasPane(QWidget):
         self.ep_close_btn.setObjectName("iconBtn")
         self.ep_close_btn.setFixedSize(22, 22)
         self.ep_close_btn.setToolTip("Hide connection details")
-        self.ep_close_btn.clicked.connect(lambda: self.edge_panel.setVisible(False))
+        self.ep_close_btn.clicked.connect(lambda: self.details_panel.setVisible(False))
         ep_hdr.addWidget(self.ep_close_btn)
         ep_lay.addLayout(ep_hdr)
 
@@ -1829,24 +1945,24 @@ class WorkflowCanvasPane(QWidget):
         self.ep_chips_flow = FlowLayout(self.ep_chips_host, margin=0, h_spacing=4, v_spacing=4)
         ep_lay.addWidget(self.ep_chips_host)
 
-        note_cap = QLabel("Note")
+        note_cap = QLabel("Note (type @ to link items)")
         note_cap.setObjectName("mutedLabel")
         note_cap.setStyleSheet("font-size: 8pt; font-weight: 600; margin-top: 4px;")
         ep_lay.addWidget(note_cap)
 
-        self.ep_note_edit = QPlainTextEdit()
-        self.ep_note_edit.setPlaceholderText("Add longer handoff note for this connection…")
-        self.ep_note_edit.textChanged.connect(self._on_panel_meta_changed)
+        self.ep_note_edit = WorkflowMentionNoteEdit()
+        self.ep_note_edit.setPlaceholderText("Add handoff note… Type @ to jump-link any item")
+        self.ep_note_edit.set_canvas_providers(self.search_items, self._lookup_canvas_item_title)
+        self.ep_note_edit.note_changed.connect(self._on_panel_meta_changed)
+        self.ep_note_edit.ref_clicked.connect(self.jump_to_item)
         ep_lay.addWidget(self.ep_note_edit, 1)
 
         self.ep_saved_lbl = QLabel("Saved automatically")
         ep_lay.addWidget(self.ep_saved_lbl)
+        self.details_stack.addWidget(self.edge_panel)
 
-        # ---- Right Step / Sticky Details Panel (floating overlay, zero canvas jump!) ----
-        self.node_panel = QFrame(self.canvas_host)
-        self.node_panel.setObjectName("sidePanel")
-        self.node_panel.setFixedWidth(256)
-        self.node_panel.setVisible(False)
+        # Page 2: Step / Sticky Note Details (with Status synced to top progress bar!)
+        self.node_panel = QWidget()
         np_lay = QVBoxLayout(self.node_panel)
         np_lay.setContentsMargins(10, 10, 10, 10)
         np_lay.setSpacing(6)
@@ -1863,7 +1979,7 @@ class WorkflowCanvasPane(QWidget):
         self.np_close_btn.setObjectName("iconBtn")
         self.np_close_btn.setFixedSize(22, 22)
         self.np_close_btn.setToolTip("Hide details")
-        self.np_close_btn.clicked.connect(lambda: self.node_panel.setVisible(False))
+        self.np_close_btn.clicked.connect(lambda: self.details_panel.setVisible(False))
         np_hdr.addWidget(self.np_close_btn)
         np_lay.addLayout(np_hdr)
 
@@ -1892,13 +2008,31 @@ class WorkflowCanvasPane(QWidget):
         ntr.addWidget(self.np_color_btn)
         np_lay.addWidget(self.np_type_row)
 
-        np_note_cap = QLabel("Note")
+        self.np_status_row = QWidget()
+        nsr = QHBoxLayout(self.np_status_row)
+        nsr.setContentsMargins(0, 0, 0, 0)
+        nsr.setSpacing(6)
+        ns_lbl = QLabel("Status")
+        ns_lbl.setObjectName("mutedLabel")
+        ns_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
+        nsr.addWidget(ns_lbl)
+        self.np_status_combo = QComboBox()
+        self.np_status_combo.addItem("Unlabeled", "unlabeled")
+        self.np_status_combo.addItem("In Progress", "in_progress")
+        self.np_status_combo.addItem("Done", "done")
+        self.np_status_combo.currentIndexChanged.connect(self._on_node_panel_status_changed)
+        nsr.addWidget(self.np_status_combo, 1)
+        np_lay.addWidget(self.np_status_row)
+
+        np_note_cap = QLabel("Note (type @ to link items)")
         np_note_cap.setObjectName("mutedLabel")
         np_note_cap.setStyleSheet("font-size: 8pt; font-weight: 600; margin-top: 2px;")
         np_lay.addWidget(np_note_cap)
-        self.np_note_edit = QPlainTextEdit()
-        self.np_note_edit.setPlaceholderText("Write remarks or instructions…")
-        self.np_note_edit.textChanged.connect(self._on_node_panel_changed)
+        self.np_note_edit = WorkflowMentionNoteEdit()
+        self.np_note_edit.setPlaceholderText("Write remarks… Type @ to jump-link any item")
+        self.np_note_edit.set_canvas_providers(self.search_items, self._lookup_canvas_item_title)
+        self.np_note_edit.note_changed.connect(self._on_node_panel_changed)
+        self.np_note_edit.ref_clicked.connect(self.jump_to_item)
         np_lay.addWidget(self.np_note_edit, 1)
 
         self.np_files_box = QWidget()
@@ -1927,6 +2061,66 @@ class WorkflowCanvasPane(QWidget):
 
         self.np_saved_lbl = QLabel("Saved automatically")
         np_lay.addWidget(self.np_saved_lbl)
+        self.details_stack.addWidget(self.node_panel)
+
+        # Page 3: Group Details
+        self.group_panel = QWidget()
+        gp_lay = QVBoxLayout(self.group_panel)
+        gp_lay.setContentsMargins(10, 10, 10, 10)
+        gp_lay.setSpacing(6)
+
+        gp_hdr = QHBoxLayout()
+        gp_hdr.setSpacing(6)
+        self.gp_ico = QLabel()
+        self.gp_ico.setFixedSize(16, 16)
+        gp_hdr.addWidget(self.gp_ico)
+        gp_title = QLabel("GROUP")
+        gp_title.setObjectName("sectionHdr")
+        gp_hdr.addWidget(gp_title, 1)
+        self.gp_close_btn = QPushButton()
+        self.gp_close_btn.setObjectName("iconBtn")
+        self.gp_close_btn.setFixedSize(22, 22)
+        self.gp_close_btn.setToolTip("Hide details")
+        self.gp_close_btn.clicked.connect(lambda: self.details_panel.setVisible(False))
+        gp_hdr.addWidget(self.gp_close_btn)
+        gp_lay.addLayout(gp_hdr)
+
+        gp_name_row = QHBoxLayout()
+        gp_name_row.setSpacing(6)
+        self.gp_title_edit = QLineEdit()
+        self.gp_title_edit.setPlaceholderText("Group name…")
+        self.gp_title_edit.textChanged.connect(self._on_group_panel_title_changed)
+        gp_name_row.addWidget(self.gp_title_edit, 1)
+        self.gp_color_btn = QPushButton()
+        self.gp_color_btn.setFixedSize(28, 26)
+        self.gp_color_btn.setToolTip("Pick group colour")
+        self.gp_color_btn.clicked.connect(self._pick_group_panel_color)
+        gp_name_row.addWidget(self.gp_color_btn)
+        gp_lay.addLayout(gp_name_row)
+
+        self.gp_progress_pill = WorkflowProgressPill()
+        gp_lay.addWidget(self.gp_progress_pill)
+
+        gp_mem_lbl = QLabel("Members (click to jump)")
+        gp_mem_lbl.setObjectName("mutedLabel")
+        gp_mem_lbl.setStyleSheet("font-size: 8pt; font-weight: 600; margin-top: 2px;")
+        gp_lay.addWidget(gp_mem_lbl)
+        self.gp_members_list = QListWidget()
+        self.gp_members_list.itemClicked.connect(self._on_group_member_clicked)
+        gp_lay.addWidget(self.gp_members_list, 1)
+
+        gp_btns = QHBoxLayout()
+        gp_btns.setSpacing(5)
+        self.gp_sel_btn = QPushButton("Select All")
+        self.gp_sel_btn.setFixedHeight(26)
+        self.gp_sel_btn.clicked.connect(self._select_active_group_members)
+        gp_btns.addWidget(self.gp_sel_btn, 1)
+        self.gp_ung_btn = QPushButton("Ungroup")
+        self.gp_ung_btn.setFixedHeight(26)
+        self.gp_ung_btn.clicked.connect(self.ungroup_selected)
+        gp_btns.addWidget(self.gp_ung_btn, 1)
+        gp_lay.addLayout(gp_btns)
+        self.details_stack.addWidget(self.group_panel)
 
         root.addLayout(body, 1)
         self.canvas_host.installEventFilter(self)
@@ -1981,6 +2175,7 @@ class WorkflowCanvasPane(QWidget):
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
         self.done_btn.setIcon(lucide_icon("arrow-left", color="#FFFFFF", size=14))
 
+        self.progress_pill.apply_theme(eff, c)
         self.mapping_pill.setStyleSheet(pill_stylesheet(muted, font_pt=7.5))
 
         card_bg = "rgba(24, 24, 24, 215)" if eff == "dark" else "rgba(255, 255, 255, 230)"
@@ -2002,19 +2197,25 @@ class WorkflowCanvasPane(QWidget):
         self.minimap.apply_theme(eff, c)
         self.search_bar.apply_theme(eff, c)
         self._schedule_minimap_refresh()
-        self.edge_panel.setStyleSheet(
+        self.details_panel.setStyleSheet(
             f"QFrame#sidePanel {{ background-color: {side}; border-left: 1px solid {border}; }}"
         )
+        self.fp_ico.setPixmap(lucide_pixmap("file", color=accent, size=14))
+        self.fp_close_btn.setIcon(lucide_icon("x", color=text, size=13))
         self.ep_ico.setPixmap(lucide_pixmap("arrow-right", color=accent, size=14))
         self.ep_close_btn.setIcon(lucide_icon("x", color=text, size=13))
         self.ep_route_lbl.setStyleSheet(f"color: {text}; font-size: 8pt; font-weight: 600;")
         self.ep_saved_lbl.setStyleSheet(f"color: {muted}; font-size: 7.5pt;")
-        self.node_panel.setStyleSheet(
-            f"QFrame#sidePanel {{ background-color: {side}; border-left: 1px solid {border}; }}"
-        )
         self.np_close_btn.setIcon(lucide_icon("x", color=text, size=13))
-        self.np_attach_btn.setIcon(lucide_icon("paperclip" if False else "plus", color=accent, size=12))
+        self.np_attach_btn.setIcon(lucide_icon("plus", color=accent, size=12))
         self.np_saved_lbl.setStyleSheet(f"color: {muted}; font-size: 7.5pt;")
+        self.gp_ico.setPixmap(lucide_pixmap("layers", color=accent, size=14))
+        self.gp_close_btn.setIcon(lucide_icon("x", color=text, size=13))
+        self.gp_progress_pill.apply_theme(eff, c)
+        self.ep_note_edit.set_link_color(accent)
+        self.np_note_edit.set_link_color(accent)
+        if self.file_inspector is not None:
+            self.file_inspector.note_edit.set_link_color(accent)
         self.label_popup.apply_theme(eff, c)
         for item in self._nodes_by_id.values():
             item.apply_theme(eff, c)
@@ -2048,19 +2249,17 @@ class WorkflowCanvasPane(QWidget):
         self.empty_card.move(max(12, (w - ew) // 2), max(12, (h - eh) // 2))
         self.zoom_pill.adjustSize()
         self.zoom_pill.move(14, max(10, h - self.zoom_pill.height() - 14))
-        self.edge_panel.setGeometry(max(0, w - 256), 0, 256, h)
-        self.node_panel.setGeometry(max(0, w - 256), 0, 256, h)
-        right_inset = 256 if (self.edge_panel.isVisible() or self.node_panel.isVisible()) else 0
+        dp_w = self.details_panel.width()
+        self.details_panel.setGeometry(max(0, w - dp_w), 0, dp_w, h)
+        right_inset = dp_w if self.details_panel.isVisible() else 0
         self.minimap.move(
             max(12, w - right_inset - self.minimap.width() - 14),
             max(12, h - self.minimap.height() - 14),
         )
         self.search_bar.adjustSize()
         self.search_bar.move(max(12, (w - right_inset - self.search_bar.width()) // 2), 12)
-        if self.edge_panel.isVisible():
-            self.edge_panel.raise_()
-        if self.node_panel.isVisible():
-            self.node_panel.raise_()
+        if self.details_panel.isVisible():
+            self.details_panel.raise_()
         if self.minimap.isVisible():
             self.minimap.raise_()
         if self.search_bar.isVisible():
@@ -2729,27 +2928,287 @@ class WorkflowCanvasPane(QWidget):
             edge.set_label_placement(best_pt, zoom)
             placed.append(QRectF(best_pt.x() - hw - 4.0, best_pt.y() - hh - 3.0, sz.width() + 8.0, sz.height() + 6.0))
 
+    def _lookup_canvas_item_title(self, kind: str, item_id: str) -> str | None:
+        if kind == "node":
+            it = self._nodes_by_id.get(item_id)
+            return it.title() if it is not None else None
+        if kind == "edge":
+            e = self._edges_by_id.get(item_id)
+            if e is None:
+                return None
+            return e.label.strip() or f"{e._source_node.title()} → {e._target_node.title()}"
+        if kind == "group":
+            g = self._groups_by_id.get(item_id)
+            return g.title() if g is not None else None
+        return None
+
+    def _refresh_progress_pill(self) -> None:
+        total = 0
+        done = 0
+        in_prog = 0
+        issues = 0
+        for it in self._nodes_by_id.values():
+            if isinstance(it, _FileNodeItem):
+                total += 1
+                if it.is_missing():
+                    issues += 1
+                st = it.status()
+                if st == "done":
+                    done += 1
+                elif st == "in_progress":
+                    in_prog += 1
+            elif isinstance(it, StepNodeItem):
+                total += 1
+                st = it.status()
+                if st == "done":
+                    done += 1
+                elif st == "in_progress":
+                    in_prog += 1
+        self.progress_pill.set_counts(total=total, done=done, in_progress=in_prog, issues=issues)
+
+    def _scan_missing_file_relocations(self) -> None:
+        """Read-only SHA-256 lookup for missing file nodes inside library_root (size-filtered)."""
+        lib_root = self.store.library_root
+        if not lib_root:
+            return
+        for it in self._nodes_by_id.values():
+            if not isinstance(it, _FileNodeItem) or not it.is_missing():
+                continue
+            rec = self.store.get_file_record(it.ref_id) if it.ref_id else None
+            if rec is None:
+                it.set_relocated_path("")
+                continue
+            found = find_relocated_file_for_record(rec, lib_root)
+            it.set_relocated_path(str(found) if found is not None else "")
+
+    def _refresh_relink_banner(self, item: _FileNodeItem) -> None:
+        if not item.is_missing():
+            self.relink_banner.setVisible(False)
+            return
+        reloc = item.relocated_path()
+        if reloc:
+            old_p = item.file_path()
+            is_same_dir = Path(reloc).parent == Path(old_p).parent
+            kind_lbl = "Renamed" if is_same_dir else "Moved"
+            short_loc = f"{Path(reloc).parent.name}\\{Path(reloc).name}"
+            self.relink_banner.setStyleSheet(
+                "QFrame#relinkBanner { background: rgba(226, 147, 74, 34); border: 1px solid #E2934A; border-radius: 6px; }"
+            )
+            self.relink_msg_lbl.setText(
+                f"⇄ {kind_lbl} match found (SHA-256):\n{short_loc}"
+            )
+            self.relink_msg_lbl.setToolTip(f"Exact match at:\n{reloc}")
+            self.relink_confirm_btn.setVisible(True)
+        else:
+            self.relink_banner.setStyleSheet(
+                "QFrame#relinkBanner { background: rgba(241, 76, 76, 30); border: 1px solid #F14C4C; border-radius: 6px; }"
+            )
+            self.relink_msg_lbl.setText(
+                f"! Missing file on disk:\n{item.title()}\nLocate it to relink without losing labels."
+            )
+            self.relink_confirm_btn.setVisible(False)
+        self.relink_banner.setVisible(True)
+
+    def _load_file_panel(self, item: _FileNodeItem) -> None:
+        self._editing_file_node_id = item.node_id
+        self._refresh_relink_banner(item)
+        if self.file_inspector is not None:
+            p_str = item.file_path()
+            if p_str and os.path.isfile(p_str):
+                self.file_inspector.setEnabled(True)
+                self.file_inspector.show_selection([Path(p_str)])
+            else:
+                rec = self.store.get_file_record(item.ref_id) if item.ref_id else None
+                self.file_inspector.setEnabled(False)
+                if rec is not None:
+                    self.file_inspector.file_title.setText(item.title())
+                    self.file_inspector.meta_label.setText(f"Missing · {p_str}")
+        self.details_stack.setCurrentWidget(self.file_panel)
+        self.details_panel.setVisible(True)
+        self.details_panel.raise_()
+
+    def _on_file_inspector_saved(self, file_path: str, _status: str, _ts: str) -> None:
+        self.sync_all_nodes()
+        rec = self.store.get_file_by_path(file_path) if file_path else None
+        if rec is not None:
+            self.file_data_changed.emit(str(rec["id"]))
+
+    def _perform_relink(self, item: _FileNodeItem, target: Path) -> bool:
+        if not item.ref_id or not target.is_file():
+            return False
+        rec = self.store.get_file_record(item.ref_id)
+        if rec is None:
+            return False
+        old_path = item.file_path()
+        if not ask_confirm(
+            self,
+            "Confirm Relink File",
+            f"Update this tracked file record to the new location?\n\n"
+            f"Old path:\n{old_path}\n\n"
+            f"New path:\n{target}\n\n"
+            f"Your real files will NOT be moved, renamed, or modified.",
+            confirm_text="Relink",
+        ):
+            return False
+        updated = self.store.relink_file_path(item.ref_id, target)
+        item.update_from_record(updated, fallback_title=target.name)
+        item.set_relocated_path("")
+        self.sync_all_nodes()
+        self._load_file_panel(item)
+        self.file_data_changed.emit(item.ref_id)
+        self._emit_status_hint(extra=f"Relinked to {target.name}")
+        return True
+
+    def _confirm_relink_detected(self) -> None:
+        item = self._nodes_by_id.get(self._editing_file_node_id)
+        if not isinstance(item, _FileNodeItem) or not item.relocated_path():
+            return
+        self._perform_relink(item, Path(item.relocated_path()))
+
+    def _locate_missing_file_dialog(self) -> None:
+        item = self._nodes_by_id.get(self._editing_file_node_id)
+        if not isinstance(item, _FileNodeItem):
+            return
+        start = self._get_current_folder() if callable(self._get_current_folder) else (self.store.library_root or "")
+        picked, _ = QFileDialog.getOpenFileName(self, f"Locate Missing File: {item.title()}", start)
+        if picked:
+            self._perform_relink(item, Path(picked))
+
+    def _load_group_panel(self, grp: GroupFrameItem) -> None:
+        self._editing_group_id = grp.group_id
+        self._loading_group_panel = True
+        try:
+            self.gp_title_edit.setText(grp.title())
+            self.gp_color_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {grp.color()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+            )
+            self.gp_members_list.clear()
+            total = done = in_prog = issues = 0
+            for mid in grp.member_ids():
+                m = self._nodes_by_id.get(mid)
+                if m is None:
+                    continue
+                if isinstance(m, _FileNodeItem):
+                    total += 1
+                    st = m.status()
+                    if m.is_missing():
+                        issues += 1
+                    if st == "done":
+                        done += 1
+                    elif st == "in_progress":
+                        in_prog += 1
+                    ic = "file"
+                    col = "#E2934A" if (m.is_missing() and m.relocated_path()) else ("#F14C4C" if m.is_missing() else "#4FC1FF")
+                elif isinstance(m, StepNodeItem):
+                    total += 1
+                    st = m.status()
+                    if st == "done":
+                        done += 1
+                    elif st == "in_progress":
+                        in_prog += 1
+                    ic = STEP_SPECS.get(m.step_kind, STEP_SPECS["custom"])[1]
+                    col = m.color()
+                else:
+                    ic = "file-text"
+                    col = "#CCA700"
+                    st = "unlabeled"
+                li = QListWidgetItem(lucide_icon(ic, color=col, size=13), f"{m.title()}  ·  {status_tooltip(st)}")
+                li.setData(Qt.ItemDataRole.UserRole, mid)
+                self.gp_members_list.addItem(li)
+            self.gp_progress_pill.set_counts(total=total, done=done, in_progress=in_prog, issues=issues)
+        finally:
+            self._loading_group_panel = False
+        self.details_stack.setCurrentWidget(self.group_panel)
+        self.details_panel.setVisible(True)
+        self.details_panel.raise_()
+
+    def _on_group_panel_title_changed(self, text: str) -> None:
+        if self._loading_group_panel or not self._editing_group_id:
+            return
+        g = self._groups_by_id.get(self._editing_group_id)
+        new_t = text.strip()
+        if g is None or not new_t or new_t == g.title():
+            return
+        old_t = g.title()
+        g.set_group_meta(title=new_t)
+        self.store.update_workflow_group(g.group_id, title=new_t)
+        self._push_undo({"kind": "group_meta", "group_id": g.group_id, "old": (old_t, g.color()), "new": (new_t, g.color())})
+
+    def _pick_group_panel_color(self) -> None:
+        if not self._editing_group_id:
+            return
+        g = self._groups_by_id.get(self._editing_group_id)
+        if g is None:
+            return
+        col = pick_color(self, QColor(g.color()), "Group Colour")
+        if col is None or not col.isValid():
+            return
+        old_c = g.color()
+        g.set_group_meta(color=col.name())
+        self.gp_color_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {col.name()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+        )
+        self.store.update_workflow_group(g.group_id, color=col.name())
+        self._push_undo({"kind": "group_meta", "group_id": g.group_id, "old": (g.title(), old_c), "new": (g.title(), col.name())})
+        self._schedule_minimap_refresh()
+
+    def _on_group_member_clicked(self, item: QListWidgetItem) -> None:
+        mid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if mid:
+            self.jump_to_item("node", mid)
+
+    def _select_active_group_members(self) -> None:
+        g = self._groups_by_id.get(self._editing_group_id)
+        if g is None:
+            return
+        self.scene.clearSelection()
+        for mid in g.member_ids():
+            m = self._nodes_by_id.get(mid)
+            if m is not None:
+                m.setSelected(True)
+
     def _on_scene_selection_changed(self) -> None:
         sel = self.scene.selectedItems()
         sel_edges = [it for it in sel if isinstance(it, _WorkflowEdgeItem)]
+        sel_files = [it for it in sel if isinstance(it, _FileNodeItem)]
         sel_editable_nodes = [it for it in sel if isinstance(it, (StepNodeItem, StickyNodeItem))]
-        if len(sel_edges) == 1 and not sel_editable_nodes:
+        sel_groups = [it for it in sel if isinstance(it, GroupFrameItem)]
+        total_sel = len(sel_edges) + len(sel_files) + len(sel_editable_nodes) + len(sel_groups)
+
+        if total_sel == 1 and sel_edges:
             self._flush_pending_node_meta()
             self._editing_node_id = ""
-            self.node_panel.setVisible(False)
+            self._editing_file_node_id = ""
+            self._editing_group_id = ""
             self._load_edge_panel(sel_edges[0])
-        elif len(sel_editable_nodes) == 1 and not sel_edges:
+        elif total_sel == 1 and sel_editable_nodes:
             self._flush_pending_edge_meta()
             self._editing_edge_id = ""
-            self.edge_panel.setVisible(False)
+            self._editing_file_node_id = ""
+            self._editing_group_id = ""
             self._load_node_panel(sel_editable_nodes[0])
+        elif total_sel == 1 and sel_files:
+            self._flush_pending_edge_meta()
+            self._flush_pending_node_meta()
+            self._editing_edge_id = ""
+            self._editing_node_id = ""
+            self._editing_group_id = ""
+            self._load_file_panel(sel_files[0])
+        elif total_sel == 1 and sel_groups:
+            self._flush_pending_edge_meta()
+            self._flush_pending_node_meta()
+            self._editing_edge_id = ""
+            self._editing_node_id = ""
+            self._editing_file_node_id = ""
+            self._load_group_panel(sel_groups[0])
         else:
             self._flush_pending_edge_meta()
             self._flush_pending_node_meta()
             self._editing_edge_id = ""
             self._editing_node_id = ""
-            self.edge_panel.setVisible(False)
-            self.node_panel.setVisible(False)
+            self._editing_file_node_id = ""
+            self._editing_group_id = ""
+            self.details_panel.setVisible(False)
         self._reposition_overlays()
 
     def _on_node_edit_requested(self, node_id: str) -> None:
@@ -2776,22 +3235,46 @@ class WorkflowCanvasPane(QWidget):
             ic_name = "file-text" if is_sticky else STEP_SPECS[item.step_kind][1]
             self.np_ico.setPixmap(lucide_pixmap(ic_name, color=item.color(), size=14))
             self.np_title_edit.setText(item.title())
-            self.np_note_edit.setPlainText(item.note())
+            self.np_note_edit.load_note(item.note())
             self.np_color_btn.setStyleSheet(
                 f"QPushButton {{ background-color: {item.color()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
             )
             self.np_kind_combo.setVisible(not is_sticky)
+            self.np_status_row.setVisible(not is_sticky)
             self.np_files_box.setVisible(not is_sticky)
             if not is_sticky:
                 idx = self.np_kind_combo.findData(item.step_kind)
                 if idx >= 0:
                     self.np_kind_combo.setCurrentIndex(idx)
+                s_idx = self.np_status_combo.findData(item.status())
+                if s_idx >= 0:
+                    self.np_status_combo.setCurrentIndex(s_idx)
                 self._refresh_attached_files_list(item)
             self.np_saved_lbl.setText("Saved automatically")
         finally:
             self._loading_node_panel = False
-        self.node_panel.setVisible(True)
-        self.node_panel.raise_()
+        self.details_stack.setCurrentWidget(self.node_panel)
+        self.details_panel.setVisible(True)
+        self.details_panel.raise_()
+
+    def _on_node_panel_status_changed(self) -> None:
+        if self._loading_node_panel or not self._editing_node_id:
+            return
+        item = self._nodes_by_id.get(self._editing_node_id)
+        if not isinstance(item, StepNodeItem):
+            return
+        new_st = str(self.np_status_combo.currentData() or "unlabeled")
+        if new_st == item.status():
+            return
+        old = self._snapshot_node_meta(item)
+        meta = item.meta()
+        meta["status"] = new_st
+        item.set_meta(meta=meta)
+        new = self._snapshot_node_meta(item)
+        self.store.update_workflow_node_meta(item.node_id, meta=meta)
+        self._push_undo({"kind": "node_meta", "node_id": item.node_id, "old": old, "new": new})
+        self._refresh_progress_pill()
+        self._schedule_minimap_refresh()
 
     def _refresh_attached_files_list(self, item: StepNodeItem) -> None:
         self.np_files_list.clear()
@@ -3382,6 +3865,7 @@ class WorkflowCanvasPane(QWidget):
         item.setSelected(True)
         self._set_tool("select")
         self._sync_empty_visibility()
+        self._refresh_progress_pill()
         self._schedule_minimap_refresh()
         self._push_undo({"kind": "add_node", "node_id": item.node_id})
         self._emit_status_hint(extra=f"Added step: {item.title()}")
@@ -3417,6 +3901,7 @@ class WorkflowCanvasPane(QWidget):
         item.setSelected(True)
         self._set_tool("select")
         self._sync_empty_visibility()
+        self._refresh_progress_pill()
         self._schedule_minimap_refresh()
         self._push_undo({"kind": "add_node", "node_id": item.node_id})
         self._emit_status_hint(extra="Added sticky note")
@@ -3432,13 +3917,14 @@ class WorkflowCanvasPane(QWidget):
             tgt_name = edge._target_node.title()
             self.ep_route_lbl.setText(f"{src_name}  →  {tgt_name}")
             self.ep_label_edit.setText(edge.label)
-            self.ep_note_edit.setPlainText(edge.note)
+            self.ep_note_edit.load_note(edge.note)
             self._rebuild_panel_chips()
             self.ep_saved_lbl.setText("Saved automatically")
         finally:
             self._loading_edge_panel = False
-        self.edge_panel.setVisible(True)
-        self.edge_panel.raise_()
+        self.details_stack.setCurrentWidget(self.edge_panel)
+        self.details_panel.setVisible(True)
+        self.details_panel.raise_()
         if self.label_popup.isVisible():
             self.label_popup.raise_()
 
@@ -3628,13 +4114,14 @@ class WorkflowCanvasPane(QWidget):
         self._pending_edge_meta.clear()
         self._pending_node_meta.clear()
         self._redo_stack.clear()
-        self.edge_panel.setVisible(False)
-        self.node_panel.setVisible(False)
+        self.details_panel.setVisible(False)
         self.label_popup.setVisible(False)
         self.search_bar.setVisible(False)
+        self._scan_missing_file_relocations()
         self._relayout_rework_edges()
         self._layout_edge_labels()
         self.refresh_sources()
+        self._refresh_progress_pill()
         self._reposition_overlays()
         self._schedule_minimap_refresh()
         self.view.setFocus()
@@ -3766,6 +4253,11 @@ class WorkflowCanvasPane(QWidget):
             row = idx // 3
             nx = base_x + col * (NODE_W + 30.0)
             ny = base_y + row * (NODE_H + 24.0)
+            try:
+                if p.stat().st_size <= 50 * 1024 * 1024:
+                    self.store.get_or_register_file(p, compute_hash=True)
+            except OSError:
+                pass
             nd, created = self.store.add_workflow_file_node(self._workflow_id, p, x=nx, y=ny)
             if not created:
                 skipped += 1
@@ -3781,6 +4273,7 @@ class WorkflowCanvasPane(QWidget):
                 it.setSelected(True)
             self._set_tool("select")
             self._sync_empty_visibility()
+            self._refresh_progress_pill()
             self._push_undo(
                 {
                     "kind": "batch_add",
@@ -4002,6 +4495,7 @@ class WorkflowCanvasPane(QWidget):
         self._relayout_rework_edges()
         self._layout_edge_labels()
         self._sync_empty_visibility()
+        self._refresh_progress_pill()
         self._schedule_minimap_refresh()
         removed_count = len(node_snaps) + len(group_snaps) + (len(sel_edges) if not sel_nodes else 0)
         parts = []
@@ -4339,6 +4833,8 @@ class WorkflowCanvasPane(QWidget):
                 nid, title=st["title"], note=st["note"], color=st["color"], step_kind=st["step_kind"], meta=st["meta"]
             )
             item.set_meta(title=st["title"], note=st["note"], color=st["color"], step_kind=st["step_kind"], meta=st["meta"])
+            self._refresh_progress_pill()
+            self._schedule_minimap_refresh()
             if self._editing_node_id == nid:
                 self._load_node_panel(item)
             return True
@@ -4472,9 +4968,10 @@ class WorkflowCanvasPane(QWidget):
             self.delete_selected_nodes()
 
     def sync_all_nodes(self) -> None:
-        """Re-read live file records (status, name, missing flag) and keep file nodes synced with the app."""
+        """Re-read live file records (status, name, missing/renamed flags) and keep canvas synced."""
         if not self._workflow_id or not self._nodes_by_id:
             self.refresh_sources()
+            self._refresh_progress_pill()
             return
         self._nodes_by_path.clear()
         for item in self._nodes_by_id.values():
@@ -4487,6 +4984,13 @@ class WorkflowCanvasPane(QWidget):
                 norm = os.path.normcase(os.path.normpath(p_str))
                 self._nodes_by_path.setdefault(norm, []).append(item)
                 self._attach_node_thumbnail(item, Path(p_str))
+        self._scan_missing_file_relocations()
+        self._refresh_progress_pill()
+        self._schedule_minimap_refresh()
+        if self._editing_file_node_id and self.file_panel.isVisible():
+            f_it = self._nodes_by_id.get(self._editing_file_node_id)
+            if isinstance(f_it, _FileNodeItem):
+                self._refresh_relink_banner(f_it)
         self.refresh_sources()
 
     def _on_node_position_changed(self, node_id: str, x: float, y: float) -> None:
@@ -4542,6 +5046,8 @@ class WorkflowCanvasPane(QWidget):
 
     def flush_save(self) -> None:
         self._save_timer.stop()
+        if getattr(self, "file_inspector", None) is not None:
+            self.file_inspector.flush_save()
         self._flush_pending_edge_meta()
         self._flush_pending_node_meta()
         if self._viewport_dirty and self._workflow_id:
@@ -4591,7 +5097,7 @@ class WorkflowCanvasPane(QWidget):
             return
         # Ignore canvas single-key shortcuts while typing in text inputs
         focus = QApplication.focusWidget()
-        in_text = isinstance(focus, (QLineEdit, QPlainTextEdit))
+        in_text = isinstance(focus, (QLineEdit, QPlainTextEdit, WorkflowMentionNoteEdit))
         if key == Qt.Key.Key_Backspace and not in_text:
             if self.delete_selected_nodes() > 0:
                 event.accept()

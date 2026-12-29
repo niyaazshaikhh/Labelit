@@ -1,0 +1,483 @@
+"""Workflow Canvas Phase 8 helpers:
+- WorkflowMentionNoteEdit: clickable @ references jumping straight to canvas items.
+- find_relocated_file_for_record: safe read-only SHA-256 lookup for moved/renamed files.
+- ProgressPill: at-a-glance status & completion bar for files and steps.
+
+Pure PySide6 (LGPL-3.0, zero extra dependencies). Never moves, renames, or modifies real files.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Callable
+
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+)
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QTextEdit,
+    QWidget,
+)
+
+from app.services.filesystem import compute_sha256
+from app.ui.icons import lucide_icon
+
+# Portable token: [[wf:<kind>:<id>|<display_title>]]
+WF_REF_RE = re.compile(r"\[\[wf:(node|edge|group):([^|\]]+)\|([^\]]*)\]\]")
+WF_HREF_PREFIX = "wf-ref://"
+
+
+def format_wf_ref_token(kind: str, item_id: str, title: str) -> str:
+    safe_t = (title or item_id[:8]).replace("]", "").replace("|", " ").strip()
+    return f"[[wf:{kind}:{item_id}|{safe_t}]]"
+
+
+def strip_wf_ref_tokens(text: str) -> str:
+    return WF_REF_RE.sub(lambda m: f"@{m.group(3)}", text or "")
+
+
+class WorkflowMentionNoteEdit(QTextEdit):
+    """Plain-text note editor with clickable `@` links to any file, step, arrow, note, or group on the canvas."""
+
+    ref_clicked = Signal(str, str)  # (kind, item_id)
+    note_changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._loading = False
+        self._mention_start: int | None = None
+        self._items_provider: Callable[[str], list[dict[str, str]]] | None = None
+        self._title_lookup: Callable[[str, str], str | None] | None = None
+        self._link_color = QColor("#4FC1FF")
+        self._placeholder_text = "Write a note… Type @ to link a file, step, arrow, or group"
+
+        self.setAcceptRichText(False)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+
+        self._popup = QListWidget(self)
+        self._popup.setObjectName("wfMentionPopup")
+        self._popup.setWindowFlags(Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self._popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._popup.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._popup.setIconSize(QSize(14, 14))
+        self._popup.itemClicked.connect(self._on_popup_clicked)
+
+        self.textChanged.connect(self._on_text_changed)
+
+    def set_canvas_providers(
+        self,
+        items_provider: Callable[[str], list[dict[str, str]]],
+        title_lookup: Callable[[str, str], str | None] | None = None,
+    ) -> None:
+        self._items_provider = items_provider
+        self._title_lookup = title_lookup
+
+    def set_link_color(self, hex_color: str) -> None:
+        self._link_color = QColor(hex_color)
+
+    def setPlaceholderText(self, text: str) -> None:  # noqa: N802
+        self._placeholder_text = text or ""
+        super().setPlaceholderText("")
+        self.viewport().update()
+
+    def placeholderText(self) -> str:  # noqa: N802
+        return self._placeholder_text
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._placeholder_text and self.document().isEmpty():
+            painter = QPainter(self.viewport())
+            col = self.palette().placeholderText().color()
+            if col.alpha() < 40:
+                col = QColor("#8B8B8B")
+            painter.setPen(col)
+            rect = self.viewport().rect().adjusted(6, 5, -6, -5)
+            painter.drawText(
+                rect,
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap),
+                self._placeholder_text,
+            )
+            painter.end()
+
+    def _ref_fmt(self, kind: str, item_id: str) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setAnchor(True)
+        fmt.setAnchorHref(f"{WF_HREF_PREFIX}{kind}:{item_id}")
+        fmt.setForeground(self._link_color)
+        fmt.setFontUnderline(True)
+        return fmt
+
+    def _plain_fmt(self) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setAnchor(False)
+        fmt.setAnchorHref("")
+        fmt.setFontUnderline(False)
+        fmt.setForeground(self.palette().text().color())
+        return fmt
+
+    def load_note(self, text: str) -> None:
+        """Load canonical note text silently (without emitting note_changed)."""
+        self._loading = True
+        try:
+            self.setPlainText(text)
+        finally:
+            self._loading = False
+
+    def setPlainText(self, text: str) -> None:  # noqa: N802
+        """Parse portable `[[wf:kind:id|title]]` tokens into clickable blue `@Name` anchors."""
+        prev_loading = self._loading
+        self._loading = True
+        self._popup.hide()
+        self._mention_start = None
+        try:
+            raw = text or ""
+            self.clear()
+            cursor = self.textCursor()
+            pos = 0
+            for m in WF_REF_RE.finditer(raw):
+                start, end = m.span()
+                if start > pos:
+                    cursor.setCharFormat(self._plain_fmt())
+                    cursor.insertText(raw[pos:start])
+                kind, iid, fallback = m.group(1), m.group(2), m.group(3)
+                live = self._title_lookup(kind, iid) if callable(self._title_lookup) else None
+                display = (live or fallback or iid[:8]).strip()
+                cursor.setCharFormat(self._ref_fmt(kind, iid))
+                cursor.insertText(f"@{display}")
+                pos = end
+            if pos < len(raw):
+                cursor.setCharFormat(self._plain_fmt())
+                cursor.insertText(raw[pos:])
+            cursor.setCharFormat(self._plain_fmt())
+            self.setTextCursor(cursor)
+        finally:
+            self._loading = prev_loading
+        if not prev_loading:
+            self.note_changed.emit()
+
+    def toPlainText(self) -> str:  # noqa: N802
+        """Serialize clickable anchors back to portable `[[wf:kind:id|title]]` tokens."""
+        doc: QTextDocument = self.document()
+        out_blocks: list[str] = []
+        block = doc.begin()
+        while block.isValid():
+            parts: list[str] = []
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid():
+                    txt = frag.text()
+                    fmt = frag.charFormat()
+                    href = fmt.anchorHref() if fmt.isAnchor() else ""
+                    if href.startswith(WF_HREF_PREFIX):
+                        payload = href[len(WF_HREF_PREFIX) :]
+                        if ":" in payload:
+                            kind, iid = payload.split(":", 1)
+                            parts.append(format_wf_ref_token(kind, iid, txt.lstrip("@")))
+                        else:
+                            parts.append(txt)
+                    else:
+                        parts.append(txt)
+                it += 1
+            out_blocks.append("".join(parts))
+            block = block.next()
+        return "\n".join(out_blocks)
+
+    def _on_text_changed(self) -> None:
+        if self._loading:
+            return
+        self.note_changed.emit()
+        self._update_popup()
+
+    def _active_mention(self) -> tuple[int, str] | None:
+        cur = self.textCursor()
+        if cur.hasSelection():
+            return None
+        btxt = cur.block().text()
+        col = cur.positionInBlock()
+        before = btxt[:col]
+        at_idx = before.rfind("@")
+        if at_idx < 0:
+            return None
+        if at_idx > 0 and before[at_idx - 1].isalnum():
+            return None
+        query = before[at_idx + 1 :]
+        if "\n" in query or len(query) > 40:
+            return None
+        return cur.block().position() + at_idx, query
+
+    def _update_popup(self) -> None:
+        if not callable(self._items_provider):
+            self._popup.hide()
+            return
+        info = self._active_mention()
+        if info is None:
+            self._popup.hide()
+            self._mention_start = None
+            return
+        start_pos, query = info
+        matches = self._items_provider(query)
+        if not matches:
+            self._popup.hide()
+            self._mention_start = None
+            return
+        self._mention_start = start_pos
+        self._popup.clear()
+        for m in matches[:12]:
+            it = QListWidgetItem(
+                lucide_icon(m.get("icon", "file"), color=m.get("color", "#CCCCCC"), size=13),
+                m.get("title", ""),
+            )
+            it.setData(Qt.ItemDataRole.UserRole, (m["kind"], m["id"], m.get("title", "")))
+            it.setToolTip(f"{m.get('kind_label', '')}: {m.get('title', '')}")
+            self._popup.addItem(it)
+        row_h = 24
+        vis = min(self._popup.count(), 7)
+        h = max(28, vis * row_h + 6)
+        w = max(220, min(320, self.width()))
+        cr = self.cursorRect()
+        g = self.viewport().mapToGlobal(QPoint(cr.x(), cr.bottom() + 4))
+        self._popup.setGeometry(g.x(), g.y(), w, h)
+        self._popup.setCurrentRow(0)
+        self._popup.show()
+
+    def _insert_popup_item(self, item: QListWidgetItem) -> None:
+        if self._mention_start is None:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        kind, iid, title = data
+        self._loading = True
+        try:
+            cur = self.textCursor()
+            cur.setPosition(self._mention_start, QTextCursor.MoveMode.MoveAnchor)
+            cur.setPosition(self.textCursor().position(), QTextCursor.MoveMode.KeepAnchor)
+            cur.removeSelectedText()
+            cur.setCharFormat(self._ref_fmt(kind, iid))
+            cur.insertText(f"@{title}")
+            cur.setCharFormat(self._plain_fmt())
+            cur.insertText(" ")
+            self.setTextCursor(cur)
+        finally:
+            self._loading = False
+            self._popup.hide()
+            self._mention_start = None
+        self.note_changed.emit()
+
+    def _on_popup_clicked(self, item: QListWidgetItem) -> None:
+        self._insert_popup_item(item)
+        self.setFocus()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self._popup.isVisible():
+            k = event.key()
+            if k == Qt.Key.Key_Escape:
+                self._popup.hide()
+                self._mention_start = None
+                event.accept()
+                return
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                cur_it = self._popup.currentItem()
+                if cur_it is not None:
+                    self._insert_popup_item(cur_it)
+                    event.accept()
+                    return
+            if k == Qt.Key.Key_Down:
+                self._popup.setCurrentRow(min(self._popup.count() - 1, self._popup.currentRow() + 1))
+                event.accept()
+                return
+            if k == Qt.Key.Key_Up:
+                self._popup.setCurrentRow(max(0, self._popup.currentRow() - 1))
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _href_at(self, pos: QPoint) -> tuple[str, str] | None:
+        cur = self.cursorForPosition(pos)
+        href = cur.charFormat().anchorHref()
+        if not href.startswith(WF_HREF_PREFIX):
+            # Check char immediately before cursor (right-edge click on anchor)
+            if cur.position() > 0:
+                cur2 = QTextCursor(cur)
+                cur2.movePosition(QTextCursor.MoveOperation.PreviousCharacter)
+                href = cur2.charFormat().anchorHref()
+        if href.startswith(WF_HREF_PREFIX):
+            payload = href[len(WF_HREF_PREFIX) :]
+            if ":" in payload:
+                kind, iid = payload.split(":", 1)
+                return kind, iid
+        return None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        hit = self._href_at(event.position().toPoint())
+        self.viewport().setCursor(
+            Qt.CursorShape.PointingHandCursor if hit is not None else Qt.CursorShape.IBeamCursor
+        )
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection():
+            hit = self._href_at(event.position().toPoint())
+            if hit is not None:
+                self.ref_clicked.emit(hit[0], hit[1])
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._popup.hide()
+        super().focusOutEvent(event)
+
+
+# ----------------------------------------------------------------------
+# Safe Read-Only Moved/Renamed File Lookup (never modifies originals)
+# ----------------------------------------------------------------------
+
+
+def find_relocated_file_for_record(
+    rec: dict[str, Any],
+    search_root: str | Path,
+    *,
+    max_scanned_files: int = 8000,
+    max_hash_bytes: int = 250 * 1024 * 1024,
+) -> Path | None:
+    """Scan `search_root` read-only for a renamed/moved file matching `rec`'s exact byte size & SHA-256."""
+    if not rec or not search_root:
+        return None
+    root = Path(search_root)
+    if not root.is_dir():
+        return None
+    want_size = int(rec.get("size_bytes") or 0)
+    want_hash = str(rec.get("sha256") or "").strip().lower()
+    if want_size <= 0 or not want_hash or want_size > max_hash_bytes:
+        return None
+    want_name = str(rec.get("name") or "").lower()
+
+    scanned = 0
+    stack: list[Path] = [root]
+    candidates: list[Path] = []
+    while stack and scanned < max_scanned_files:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > max_scanned_files:
+                        break
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            name_l = entry.name.lower()
+                            if name_l not in ("$recycle.bin", "system volume information", ".git", "__pycache__"):
+                                stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_size == want_size:
+                                candidates.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    # Check exact filename match first (instant for moved-without-rename)
+    candidates.sort(key=lambda p: (0 if p.name.lower() == want_name else 1, len(str(p))))
+    for cand in candidates:
+        try:
+            if compute_sha256(cand).lower() == want_hash:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+# ----------------------------------------------------------------------
+# Top-Bar Progress Pill (at-a-glance status bar for files & steps)
+# ----------------------------------------------------------------------
+
+
+class WorkflowProgressPill(QFrame):
+    """Compact progress bar pill showing Done / In Progress / Missing counts live."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("wfProgressPill")
+        self.setFixedHeight(24)
+        self._total = 0
+        self._done = 0
+        self._in_prog = 0
+        self._issues = 0
+        self._eff_theme = "dark"
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(6)
+        self._lbl = QLabel("0/0 done")
+        self._lbl.setStyleSheet("font-size: 7.5pt; font-weight: 600; background: transparent; border: none;")
+        lay.addWidget(self._lbl)
+
+    def apply_theme(self, eff: str, c: dict[str, str]) -> None:
+        self._eff_theme = eff
+        self.setStyleSheet(
+            f"QFrame#wfProgressPill {{ background: {c['chip_bg']}; border: 1px solid {c['chip_border']}; border-radius: 12px; }}"
+            f"QFrame#wfProgressPill QLabel {{ color: {c['text']}; background: transparent; border: none; }}"
+        )
+        self.update()
+
+    def set_counts(self, *, total: int, done: int, in_progress: int, issues: int = 0) -> None:
+        self._total = max(0, int(total))
+        self._done = max(0, int(done))
+        self._in_prog = max(0, int(in_progress))
+        self._issues = max(0, int(issues))
+        if self._total == 0:
+            self._lbl.setText("0 items")
+            self.setToolTip("No file or step nodes yet")
+        else:
+            pct = int(round((self._done / self._total) * 100))
+            txt = f"{self._done}/{self._total} done ({pct}%)"
+            if self._issues:
+                txt += f" · {self._issues} !"
+            self._lbl.setText(txt)
+            unlab = max(0, self._total - self._done - self._in_prog)
+            tip = (
+                f"Workflow progress: {self._done}/{self._total} Done ({pct}%)\n"
+                f"In Progress: {self._in_prog} · Unlabeled: {unlab}"
+            )
+            if self._issues:
+                tip += f"\nMissing / Renamed files: {self._issues}"
+            self.setToolTip(tip)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._total <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        inner = self.rect().adjusted(2, self.height() - 4, -2, -2)
+        bar_w = max(1, inner.width())
+        done_w = bar_w * (self._done / self._total)
+        prog_w = bar_w * (self._in_prog / self._total)
+        if done_w > 0.5:
+            painter.fillRect(QRectF(inner.x(), inner.y(), done_w, inner.height()), QColor("#73C991"))
+        if prog_w > 0.5:
+            painter.fillRect(QRectF(inner.x() + done_w, inner.y(), prog_w, inner.height()), QColor("#CCA700"))
+        painter.end()

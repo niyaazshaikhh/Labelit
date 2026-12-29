@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject
 
 from app.ui.icons import lucide_pixmap
 from app.ui.theme import theme_colors
+from app.ui.visuals import status_shape_pixmap, status_tooltip
 
 STEP_W = 216.0
 STEP_H = 78.0
@@ -109,6 +110,10 @@ class StepNodeItem(QGraphicsObject):
             return []
         return [dict(x) for x in raw if isinstance(x, dict) and (x.get("path") or x.get("name"))]
 
+    def status(self) -> str:
+        st = str(self._meta.get("status") or "unlabeled").lower()
+        return st if st in ("unlabeled", "in_progress", "done") else "unlabeled"
+
     def set_meta(
         self,
         *,
@@ -138,7 +143,7 @@ class StepNodeItem(QGraphicsObject):
 
     def _refresh_tooltip(self) -> None:
         files = self.attached_files()
-        parts = [f"{self._title} ({STEP_SPECS[self.step_kind][0]})"]
+        parts = [f"{self._title} ({STEP_SPECS[self.step_kind][0]}) · {status_tooltip(self.status())}"]
         if files:
             names = ", ".join(str(f.get("name") or "") for f in files[:4] if f.get("name"))
             if len(files) > 4:
@@ -228,6 +233,14 @@ class StepNodeItem(QGraphicsObject):
         painter.fillRect(QRectF(0.0, 0.0, STEP_W, 3.5), accent)
         painter.restore()
 
+        # Live status dot badge (top-left, matching file nodes)
+        st = self.status()
+        badge_pm = status_shape_pixmap(st, size=12, dpr=2.0)
+        painter.setBrush(QColor(24, 24, 24, 225) if is_dark else QColor(255, 255, 255, 235))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QRectF(4.0, 6.0, 16.0, 16.0))
+        painter.drawPixmap(QPointF(6.0, 8.0), badge_pm)
+
         # Tinted icon tile
         tile = QRectF(12.0, 20.0, 40.0, 40.0)
         painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 46 if is_dark else 34))
@@ -259,12 +272,13 @@ class StepNodeItem(QGraphicsObject):
         painter.setPen(accent)
         painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
 
-        # Subtitle: attached files count or step hint
+        # Subtitle: status + attached files count or step hint
         files = self.attached_files()
+        st_txt = status_tooltip(self.status())
         sub_txt = (
-            f"{len(files)} file{'s' if len(files) != 1 else ''} attached"
+            f"{st_txt} · {len(files)} file{'s' if len(files) != 1 else ''}"
             if files
-            else ("Branch: approved / changes" if self.step_kind == "approval" else spec_lbl)
+            else (f"{st_txt} · approved / changes" if self.step_kind == "approval" else st_txt)
         )
         sf = QFont("Segoe UI", 7)
         painter.setFont(sf)

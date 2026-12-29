@@ -2073,6 +2073,7 @@ class MainWindow(QMainWindow):
             wc.closed.connect(self.return_to_files)
             wc.status_hint.connect(self._on_workflow_status_hint)
             wc.minimap_toggled.connect(self._on_workflow_minimap_toggled)
+            wc.file_data_changed.connect(lambda fid: self.bus.labels_changed.emit(fid))
             self._workflow_canvas = wc
             self.center_stack.addWidget(wc)  # index 5
         return self._workflow_canvas
