@@ -256,6 +256,8 @@ class _EditorCanvas(QWidget):
         self._move_snapshots: dict[str, dict[str, Any]] = {}
         self._resize_snapshot: dict[str, Any] | None = None
         self._crop_snapshot: dict[str, Any] | None = None
+        self._drag_undo_marks: list[dict[str, Any]] | None = None
+        self._drag_undo_crop: dict[str, float] | None = None
         self._temp_mark: dict[str, Any] | None = None
         self._polygon_pts: list[list[float]] = []
 
@@ -299,6 +301,8 @@ class _EditorCanvas(QWidget):
         self._move_snapshots.clear()
         self._resize_snapshot = None
         self._crop_snapshot = None
+        self._drag_undo_marks = None
+        self._drag_undo_crop = None
         self._restore_tool_cursor()
         self.update()
 
@@ -528,7 +532,9 @@ class _EditorCanvas(QWidget):
         if tool == "select":
             cur = self.editor.find_mark(self._selected_id)
             if cur and self._hit_resize_handle(cur, ipt):
-                self.editor.push_undo()
+                self.editor._flush_nudge_undo()
+                self._drag_undo_marks = copy.deepcopy(self.editor._marks)
+                self._drag_undo_crop = copy.deepcopy(self.editor._crop)
                 self._dragging = True
                 self._drag_mode = "resize"
                 self._drag_start_img = ipt
@@ -546,7 +552,9 @@ class _EditorCanvas(QWidget):
                     if m["id"] in self._selected_ids and not (m.get("style") or {}).get("locked")
                 ]
                 if unlocked and not shift:
-                    self.editor.push_undo()
+                    self.editor._flush_nudge_undo()
+                    self._drag_undo_marks = copy.deepcopy(self.editor._marks)
+                    self._drag_undo_crop = copy.deepcopy(self.editor._crop)
                     self._dragging = True
                     self._drag_mode = "move"
                     self._drag_start_img = ipt
@@ -597,7 +605,9 @@ class _EditorCanvas(QWidget):
             return
 
         if tool == "crop":
-            self.editor.push_undo()
+            self.editor._flush_nudge_undo()
+            self._drag_undo_marks = copy.deepcopy(self.editor._marks)
+            self._drag_undo_crop = copy.deepcopy(self.editor._crop)
             self._dragging = True
             self._drag_mode = "crop"
             self._drag_start_img = ipt
@@ -698,23 +708,46 @@ class _EditorCanvas(QWidget):
         if not self._dragging:
             return
         mode = self._drag_mode
+        move_snaps = dict(self._move_snapshots)
+        resize_snap = self._resize_snapshot
+        crop_snap = self._crop_snapshot
+        undo_marks = self._drag_undo_marks
+        undo_crop = self._drag_undo_crop
         self._dragging = False
         self._drag_mode = ""
         self._move_snapshots.clear()
         self._resize_snapshot = None
         self._crop_snapshot = None
+        self._drag_undo_marks = None
+        self._drag_undo_crop = None
         if mode == "pan":
             self.setCursor(Qt.CursorShape.OpenHandCursor if self._active_tool == "pan" else Qt.CursorShape.ArrowCursor)
             return
-        if mode in ("move", "resize"):
-            self.state_committed.emit()
+        if mode == "move":
+            changed = any(
+                (cur := self.editor.find_mark(mid)) is not None and cur.get("geometry") != snap.get("geometry")
+                for mid, snap in move_snaps.items()
+            )
+            if changed and undo_marks is not None:
+                self.editor._push_undo_entry(undo_marks, undo_crop)
+                self.state_committed.emit()
+            return
+        if mode == "resize":
+            cur = self.editor.find_mark(str(resize_snap.get("id") or "")) if resize_snap else None
+            changed = bool(cur is not None and resize_snap is not None and cur.get("geometry") != resize_snap.get("geometry"))
+            if changed and undo_marks is not None:
+                self.editor._push_undo_entry(undo_marks, undo_crop)
+                self.state_committed.emit()
             return
         if mode == "crop":
             c = self.editor._crop
             if c and (c["w"] < 6 or c["h"] < 6):
-                self.editor._crop = None
+                # Tiny zero-drag click restores prior crop rather than pushing a no-op or erasing it
+                self.editor._crop = copy.deepcopy(crop_snap)
+            if self.editor._crop != crop_snap and undo_marks is not None:
+                self.editor._push_undo_entry(undo_marks, undo_crop)
+                self.state_committed.emit()
             self.editor._refresh_options_bar()
-            self.state_committed.emit()
             self.update()
             return
         if mode == "draw" and self._temp_mark:
@@ -789,18 +822,38 @@ class _EditorCanvas(QWidget):
         event.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._polygon_pts:
+        key = event.key()
+        mods = event.modifiers()
+        ctrl_only = bool(mods & Qt.KeyboardModifier.ControlModifier) and not (
+            mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier)
+        )
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._polygon_pts:
             self.finish_polygon()
+            event.accept()
             return
-        if event.key() == Qt.Key.Key_Escape and self._polygon_pts:
-            self._polygon_pts.clear()
-            self.update()
+        if key == Qt.Key.Key_Escape:
+            self.editor.handle_escape()
+            event.accept()
+            return
+        if ctrl_only and key == Qt.Key.Key_A:
+            self.editor.select_all_marks()
+            event.accept()
+            return
+        if ctrl_only and key == Qt.Key.Key_S:
+            self.editor.flush_all()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and not (
+            mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+        ):
+            self.editor.delete_selected_mark()
+            event.accept()
             return
         # Arrow keys nudge selected unlocked mark(s) (1 px, Shift+Arrow = 10 px)
-        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
-            step = 10.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1.0
-            dx = -step if event.key() == Qt.Key.Key_Left else (step if event.key() == Qt.Key.Key_Right else 0.0)
-            dy = -step if event.key() == Qt.Key.Key_Up else (step if event.key() == Qt.Key.Key_Down else 0.0)
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            step = 10.0 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1.0
+            dx = -step if key == Qt.Key.Key_Left else (step if key == Qt.Key.Key_Right else 0.0)
+            dy = -step if key == Qt.Key.Key_Up else (step if key == Qt.Key.Key_Down else 0.0)
             if self.editor.nudge_selected(dx, dy):
                 event.accept()
                 return
@@ -860,6 +913,7 @@ class ScreenshotEditorPane(QWidget):
         self._crop: dict[str, float] | None = None
         self._undo_stack: list[tuple[list[dict[str, Any]], dict[str, float] | None]] = []
         self._redo_stack: list[tuple[list[dict[str, Any]], dict[str, float] | None]] = []
+        self._redo_sel_stack: list[tuple[str, set[str]]] = []
         self._clipboard_mark: dict[str, Any] | None = None
         self._loading_mark = False
         self._loading_item_meta = False
@@ -871,6 +925,11 @@ class ScreenshotEditorPane(QWidget):
         self._meta_timer.setSingleShot(True)
         self._meta_timer.setInterval(400)
         self._meta_timer.timeout.connect(self.flush_meta)
+        self._nudge_burst_active = False
+        self._nudge_timer = QTimer(self)
+        self._nudge_timer.setSingleShot(True)
+        self._nudge_timer.setInterval(450)
+        self._nudge_timer.timeout.connect(self._flush_nudge_undo)
 
         self._build_ui()
 
@@ -1529,16 +1588,20 @@ class ScreenshotEditorPane(QWidget):
 
     def release_images(self) -> None:
         """Drop full-resolution canvas image & undo buffers after closing the editor."""
+        self._nudge_timer.stop()
+        self._nudge_burst_active = False
         self.canvas._image = QImage()
         self.canvas._temp_mark = None
         self.canvas.update()
         self._undo_stack.clear()
         self._redo_stack.clear()
+        self._redo_sel_stack.clear()
         self._marks.clear()
         self._crop = None
         self._source_path = None
 
     def open_item(self, owner_kind: str, owner_id: str, image_path: Path, title: str) -> None:
+        self._flush_nudge_undo()
         self.flush_meta()
         self._owner_kind = owner_kind
         self._owner_id = owner_id
@@ -1548,6 +1611,7 @@ class ScreenshotEditorPane(QWidget):
         self._crop = self.store.get_image_crop(owner_kind, owner_id)
         self._undo_stack.clear()
         self._redo_stack.clear()
+        self._redo_sel_stack.clear()
         self._reload_element_types()
 
         self._loading_item_meta = True
@@ -1584,6 +1648,7 @@ class ScreenshotEditorPane(QWidget):
         self.elem_type_combo.blockSignals(False)
 
     def set_tool(self, tool_key: str) -> None:
+        self._flush_nudge_undo()
         if tool_key not in ("select", "zoom") and tool_key != self.canvas._active_tool:
             self._prev_tool = tool_key
         elif self.canvas._active_tool != "select" and tool_key == "select":
@@ -1704,6 +1769,10 @@ class ScreenshotEditorPane(QWidget):
                 return m
         return None
 
+    def _flush_nudge_undo(self) -> None:
+        self._nudge_timer.stop()
+        self._nudge_burst_active = False
+
     def nudge_selected(self, dx: float, dy: float) -> bool:
         targets = [
             m for m in self._marks
@@ -1711,12 +1780,53 @@ class ScreenshotEditorPane(QWidget):
         ]
         if not targets:
             return False
-        self.push_undo()
+        if not self._nudge_burst_active:
+            self._push_undo_entry(copy.deepcopy(self._marks), copy.deepcopy(self._crop))
+            self._nudge_burst_active = True
+        self._nudge_timer.start()
         for m in targets:
             _translate_mark(m, dx, dy)
         self._persist()
         self.canvas.update()
         return True
+
+    def select_all_marks(self) -> int:
+        """Select all visible, unlocked marks on the canvas."""
+        self._flush_nudge_undo()
+        eligible = [
+            m for m in self._marks
+            if not (m.get("style") or {}).get("locked") and not (m.get("style") or {}).get("hidden")
+        ]
+        self.canvas._selected_ids = {m["id"] for m in eligible}
+        self.canvas._selected_id = eligible[-1]["id"] if eligible else ""
+        self._on_mark_selected(self.canvas._selected_id)
+        self.canvas.update()
+        return len(eligible)
+
+    def handle_escape(self) -> bool:
+        """Layered Esc: polygon -> active drag -> clear selection -> close editor."""
+        if self.canvas._polygon_pts:
+            self.canvas._polygon_pts.clear()
+            self.canvas.update()
+            return True
+        if self.canvas._dragging or self.canvas._temp_mark is not None:
+            self.canvas._abort_active_drag()
+            return True
+        if self.canvas._selected_id or self.canvas._selected_ids:
+            self.canvas._selected_id = ""
+            self.canvas._selected_ids.clear()
+            self._on_mark_selected("")
+            self.canvas.update()
+            return True
+        self.close_editor()
+        return True
+
+    def flush_all(self) -> None:
+        """Immediately flush pending nudges, metadata, and mark state (Ctrl+S)."""
+        self._flush_nudge_undo()
+        self.flush_meta()
+        self._persist()
+        self.item_saved_label.setText("Saved")
 
     def toggle_lock_selected(self) -> None:
         cur = self.find_mark(self.canvas._selected_id)
@@ -1874,34 +1984,51 @@ class ScreenshotEditorPane(QWidget):
         menu.exec(global_pos)
 
     # ---------------- Undo / Redo / Clipboard ----------------
-    def push_undo(self) -> None:
-        self._undo_stack.append((copy.deepcopy(self._marks), copy.deepcopy(self._crop)))
+    def _push_undo_entry(
+        self, marks_snap: list[dict[str, Any]], crop_snap: dict[str, float] | None
+    ) -> None:
+        self._undo_stack.append((marks_snap, crop_snap))
         if len(self._undo_stack) > 50:
             del self._undo_stack[:-50]
-        if len(self._undo_stack) > 50:
-            self._undo_stack.pop(0)
         self._redo_stack.clear()
+        self._redo_sel_stack.clear()
+
+    def _prune_selection_and_sync(self) -> None:
+        valid_ids = {str(m.get("id") or "") for m in self._marks}
+        self.canvas._selected_ids = {mid for mid in self.canvas._selected_ids if mid in valid_ids}
+        if self.canvas._selected_id not in self.canvas._selected_ids:
+            self.canvas._selected_id = next(iter(self.canvas._selected_ids), "")
+        self._on_mark_selected(self.canvas._selected_id)
+
+    def push_undo(self) -> None:
+        self._flush_nudge_undo()
+        self._push_undo_entry(copy.deepcopy(self._marks), copy.deepcopy(self._crop))
 
     def undo(self) -> None:
+        self._flush_nudge_undo()
         if not self._undo_stack:
             return
         self._redo_stack.append((copy.deepcopy(self._marks), copy.deepcopy(self._crop)))
+        self._redo_sel_stack.append((self.canvas._selected_id, set(self.canvas._selected_ids)))
         self._marks, self._crop = self._undo_stack.pop()
         self._persist()
-        self._refresh_marks_list()
-        self._refresh_options_bar()
+        self._prune_selection_and_sync()
         self.canvas.update()
 
     def redo(self) -> None:
+        self._flush_nudge_undo()
         if not self._redo_stack:
             return
         self._undo_stack.append((copy.deepcopy(self._marks), copy.deepcopy(self._crop)))
         if len(self._undo_stack) > 50:
             del self._undo_stack[:-50]
         self._marks, self._crop = self._redo_stack.pop()
+        if self._redo_sel_stack:
+            sel_id, sel_ids = self._redo_sel_stack.pop()
+            self.canvas._selected_id = sel_id
+            self.canvas._selected_ids = set(sel_ids)
         self._persist()
-        self._refresh_marks_list()
-        self._refresh_options_bar()
+        self._prune_selection_and_sync()
         self.canvas.update()
 
     def copy_selected_mark(self) -> None:
@@ -2138,6 +2265,7 @@ class ScreenshotEditorPane(QWidget):
         self.state_saved.emit(self._owner_kind, self._owner_id)
 
     def close_editor(self) -> None:
+        self._flush_nudge_undo()
         self.flush_meta()
         self._persist()
         self.closed.emit()

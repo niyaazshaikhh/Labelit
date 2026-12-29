@@ -213,17 +213,18 @@ class _EditorShortcutFilter(QObject):
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         if event.type() != QEvent.Type.KeyPress:
             return False
-        if not self.win.is_editor_active():
+        if not self.win.isVisible() or not self.win.is_editor_active():
+            return False
+        if isinstance(obj, QWidget) and obj.window() is not self.win:
             return False
         if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             return False
         if self._is_typing_focus(QApplication.focusWidget()):
             return False
 
-        # Esc cancels in-progress polygon first before closing editor
-        if event.key() == Qt.Key.Key_Escape and self.win.shot_editor.canvas._polygon_pts:
-            self.win.shot_editor.canvas._polygon_pts.clear()
-            self.win.shot_editor.canvas.update()
+        # Layered Esc: polygon -> active drag -> clear selection -> close editor
+        if event.key() == Qt.Key.Key_Escape:
+            self.win.shot_editor.handle_escape()
             return True
 
         pressed = self._event_to_seq(event)
@@ -1487,6 +1488,11 @@ class MainWindow(QMainWindow):
 
     def _redo_last_edit(self) -> None:
         if self.is_editor_active():
+            focus = QApplication.focusWidget()
+            if _EditorShortcutFilter._is_typing_focus(focus):
+                if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focus.isReadOnly():
+                    focus.redo()
+                return
             self.shot_editor.redo()
             return
         if self.is_workflow_active():
@@ -1517,6 +1523,8 @@ class MainWindow(QMainWindow):
 
     def _on_duplicate_action(self) -> None:
         if self.is_editor_active():
+            if _EditorShortcutFilter._is_typing_focus(QApplication.focusWidget()):
+                return
             self.shot_editor.duplicate_selected_mark()
             return
         if self.is_workflow_active():
@@ -1527,6 +1535,8 @@ class MainWindow(QMainWindow):
 
     def _on_delete_action(self) -> None:
         if self.is_editor_active():
+            if _EditorShortcutFilter._is_typing_focus(QApplication.focusWidget()):
+                return
             self.shot_editor.delete_selected_mark()
             return
         if self.is_workflow_active():
@@ -1539,6 +1549,11 @@ class MainWindow(QMainWindow):
         focus = QApplication.focusWidget()
         if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
             focus.selectAll()
+            return
+        if self.is_editor_active():
+            if _EditorShortcutFilter._is_typing_focus(focus):
+                return
+            self.shot_editor.select_all_marks()
             return
         if self.is_workflow_active():
             self._workflow_canvas.select_all()
@@ -2788,11 +2803,7 @@ class MainWindow(QMainWindow):
 
     def _on_escape(self) -> None:
         if self.center_stack.currentIndex() == 4:
-            if self.shot_editor.canvas._polygon_pts:
-                self.shot_editor.canvas._polygon_pts.clear()
-                self.shot_editor.canvas.update()
-                return
-            self.shot_editor.close_editor()
+            self.shot_editor.handle_escape()
             return
         if self.is_workflow_active():
             overlay = getattr(self.inspector, "_large_overlay", None)
@@ -2873,6 +2884,11 @@ class MainWindow(QMainWindow):
 
     def _undo_last_edit(self) -> None:
         if self.is_editor_active():
+            focus = QApplication.focusWidget()
+            if _EditorShortcutFilter._is_typing_focus(focus):
+                if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focus.isReadOnly():
+                    focus.undo()
+                return
             self.shot_editor.undo()
             return
         if self.is_workflow_active():
@@ -3421,6 +3437,9 @@ class MainWindow(QMainWindow):
         self.nav_back()
 
     def _on_ctrl_s(self) -> None:
+        if self.is_editor_active():
+            self.shot_editor.flush_all()
+            return
         if self.is_workflow_active() and self._workflow_canvas is not None:
             self._workflow_canvas.flush_save()
             return
