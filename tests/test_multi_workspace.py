@@ -304,7 +304,7 @@ def test_workspace_ui_sidebar_vertical_scroll_menu_and_undo(tmp_path: Path, monk
     ws_temp = win.workspace.create_temporary_workspace()
     win.workspace.add_files(files[:2])
     app.processEvents()
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr("app.ui.dialog_base.ask_confirm", lambda *a, **kw: True)
     assert win.workspace.delete_workspace_with_confirm(ws_temp["id"]) is True
     app.processEvents()
     assert win.workspace.undo_banner.isVisible()

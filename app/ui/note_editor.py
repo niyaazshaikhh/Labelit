@@ -171,7 +171,7 @@ class RichNoteEditor(QTextEdit):
         self._popup.setIconSize(QSize(16, 16))
         self._popup.itemClicked.connect(self._on_popup_item_clicked)
 
-        self._hover_card = HoverPreviewCard()
+        self._hover_card = HoverPreviewCard(self)
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setInterval(260)

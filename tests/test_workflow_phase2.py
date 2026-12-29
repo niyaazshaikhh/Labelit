@@ -198,5 +198,7 @@ def test_workflow_phase2_file_nodes_sources_paste_move_sync(tmp_path: Path):
         for p in (f_ws, f_dir, f_paste):
             assert _sha256(p) == hashes[p]
     finally:
+        if app.platformName() == "offscreen":
+            app.clipboard().clear()
         win.close()
         app.processEvents()

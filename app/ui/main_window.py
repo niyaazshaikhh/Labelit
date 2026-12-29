@@ -3142,6 +3142,30 @@ class MainWindow(QMainWindow):
         self.config.save(self.data_paths["root"])
         if hasattr(self, "corel_preview"):
             self.corel_preview.cancel_active()
+        # Stop background timers & wait briefly for owned thread pools before closing DB
+        if hasattr(self, "nav_pane"):
+            if hasattr(self.nav_pane, "_refresh_timer"):
+                self.nav_pane._refresh_timer.stop()
+            if hasattr(self.nav_pane, "_pool"):
+                self.nav_pane._pool.clear()
+                self.nav_pane._pool.waitForDone(1500)
+        if hasattr(self, "explorer"):
+            if hasattr(self.explorer, "_search_cancel") and self.explorer._search_cancel is not None:
+                self.explorer._search_cancel.set()
+            if hasattr(self.explorer, "_search_pool"):
+                self.explorer._search_pool.clear()
+                self.explorer._search_pool.waitForDone(1500)
+        if hasattr(self, "thumbnails"):
+            self.thumbnails.clear_pending()
+            if hasattr(self.thumbnails, "_pool"):
+                self.thumbnails._pool.clear()
+                self.thumbnails._pool.waitForDone(1500)
+            if hasattr(self.thumbnails, "win_icons") and hasattr(self.thumbnails.win_icons, "_pool"):
+                self.thumbnails.win_icons._pool.clear()
+                self.thumbnails.win_icons._pool.waitForDone(1500)
+        QThreadPool.globalInstance().waitForDone(500)
+        if hasattr(self, "inspector") and self.inspector is not None:
+            self.inspector.close()
         self.store.checkpoint()
 
         app = QApplication.instance()

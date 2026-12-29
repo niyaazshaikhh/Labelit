@@ -116,7 +116,7 @@ class InspectorPane(QWidget):
         self._autosave_timer.setInterval(500)
         self._autosave_timer.timeout.connect(self.flush_save)
 
-        self._chip_hover = HoverPreviewCard()
+        self._chip_hover = HoverPreviewCard(self)
         self._large_overlay = LargePreviewOverlay(self)
         self._custom_widgets: dict[str, tuple[str, QWidget]] = {}
         self._builtin_label_widgets: dict[str, QLabel] = {}

@@ -125,6 +125,8 @@ def test_copy_cut_paste_files_duplicates_and_undo(tmp_path: Path) -> None:
         assert any("Cut treated as copy" in m for m in msgs)
         assert f1.is_file() and f2.is_file()
     finally:
+        if app.platformName() == "offscreen":
+            app.clipboard().clear()
         win.close()
         app.processEvents()
         store.close()
@@ -167,6 +169,8 @@ def test_screenshot_paste_textbox_paste_and_wrapped_hint(tmp_path: Path) -> None
 
         assert QTextEdit.placeholderText(ne) == ""
     finally:
+        if app.platformName() == "offscreen":
+            app.clipboard().clear()
         win.close()
         app.processEvents()
         store.close()
