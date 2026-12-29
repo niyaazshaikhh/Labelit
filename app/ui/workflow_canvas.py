@@ -40,15 +40,18 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
+from app.ui.widgets import FlowLayout
 
 from app.db.store import DataStore
 from app.services.filesystem import open_in_coreldraw, open_in_default_app
@@ -66,6 +69,13 @@ NODE_H = 74.0
 PORT_HIT_RADIUS = 14.0
 PORT_SNAP_RADIUS = 28.0
 MAX_UNDO = 50
+COMMON_EDGE_LABELS = (
+    "approved",
+    "changes needed",
+    "send to Dai",
+    "send to Punch",
+    "send to Sheet",
+)
 
 
 def _current_palette_colors() -> tuple[str, dict[str, str]]:
@@ -417,10 +427,129 @@ class _FileNodeItem(QGraphicsObject):
         event.accept()
 
 
+class _EdgeLabelPopup(QFrame):
+    """Floating inline edge-label editor shown on arrow double-click (Enter saves, Esc cancels)."""
+
+    saved = Signal(str, str)  # (edge_id, new_label)
+    cancelled = Signal()
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.edge_id = ""
+        self.setVisible(False)
+        self.setFixedWidth(300)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("e.g. approved, send to Dai")
+        self.edit.returnPressed.connect(self._commit)
+        self.edit.installEventFilter(self)
+        row.addWidget(self.edit, 1)
+
+        self.save_btn = QPushButton()
+        self.save_btn.setObjectName("primaryBtn")
+        self.save_btn.setFixedSize(26, 26)
+        self.save_btn.setToolTip("Save label (Enter)")
+        self.save_btn.clicked.connect(self._commit)
+        row.addWidget(self.save_btn)
+
+        self.cancel_btn = QPushButton()
+        self.cancel_btn.setObjectName("iconBtn")
+        self.cancel_btn.setFixedSize(26, 26)
+        self.cancel_btn.setToolTip("Cancel (Esc)")
+        self.cancel_btn.clicked.connect(self.cancel)
+        row.addWidget(self.cancel_btn)
+        lay.addLayout(row)
+
+        self.chips_host = QWidget()
+        self.chips_flow = FlowLayout(self.chips_host, margin=0, h_spacing=4, v_spacing=4)
+        lay.addWidget(self.chips_host)
+
+    def apply_theme(self, eff: str, c: dict[str, str]) -> None:
+        bg = "#1E1F22" if eff == "dark" else "#FFFFFF"
+        self.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border: 1px solid {c['primary']}; border-radius: 7px; }}"
+        )
+        self.save_btn.setIcon(lucide_icon("check", color="#FFFFFF", size=14))
+        self.cancel_btn.setIcon(lucide_icon("x", color=c["text"], size=14))
+
+    def open_for(self, edge_id: str, current_label: str, suggestions: list[str], anchor: QPoint, host_size: QSize) -> None:
+        self.edge_id = edge_id
+        self.edit.setText(current_label)
+        self._rebuild_chips(suggestions)
+        self.adjustSize()
+        w = max(290, self.width())
+        chips_h = self.chips_flow.heightForWidth(w - 16)
+        if chips_h > 0:
+            self.chips_host.setFixedHeight(chips_h)
+        h = max(72, 16 + 28 + 6 + max(20, chips_h))
+        x = max(10, min(host_size.width() - w - 10, anchor.x() - w // 2))
+        y = max(10, min(host_size.height() - h - 10, anchor.y() - h // 2))
+        self.setGeometry(x, y, w, h)
+        self.setVisible(True)
+        self.raise_()
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def _rebuild_chips(self, suggestions: list[str]) -> None:
+        while self.chips_flow.count():
+            ch = self.chips_flow.takeAt(0)
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        eff, c = _current_palette_colors()
+        qss = (
+            f"QPushButton {{ background: {c['chip_bg']}; color: {c['chip_fg']}; "
+            f"border: 1px solid {c['chip_border']}; border-radius: 10px; padding: 1px 7px; font-size: 7.5pt; }}"
+            f"QPushButton:hover {{ background: {c['sel_bg']}; border-color: {c['primary']}; color: {c['text_strong']}; }}"
+        )
+        for text in suggestions[:8]:
+            b = QPushButton(text)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(qss)
+            b.setToolTip(f"Use label '{text}'")
+            b.clicked.connect(lambda _ck=False, t=text: self._pick_chip(t))
+            self.chips_flow.addWidget(b)
+
+    def _pick_chip(self, text: str) -> None:
+        self.edit.setText(text)
+        self.edit.setFocus()
+        self.edit.setCursorPosition(len(text))
+
+    def _commit(self) -> None:
+        if not self.isVisible():
+            return
+        eid = self.edge_id
+        txt = " ".join(self.edit.text().splitlines()).strip()
+        self.setVisible(False)
+        self.saved.emit(eid, txt)
+
+    def cancel(self) -> None:
+        if not self.isVisible():
+            return
+        self.setVisible(False)
+        self.cancelled.emit()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.cancel()
+                return True
+        return super().eventFilter(obj, event)
+
+
 class _WorkflowEdgeItem(QGraphicsObject):
-    """Curved directional Bezier connection with arrowhead, hover/selection glow, and reconnect handles."""
+    """Curved directional Bezier connection with readable label pill, note icon, and reconnect handles."""
 
     context_menu_requested = Signal(str, object)  # (edge_id, global_pos)
+    edit_label_requested = Signal(str)  # (edge_id)
 
     def __init__(
         self,
@@ -438,6 +567,8 @@ class _WorkflowEdgeItem(QGraphicsObject):
         self.target_node_id = str(target_node.node_id)
         self.source_port = str(edge_data.get("source_port") or "out")
         self.target_port = str(edge_data.get("target_port") or "in")
+        self.label: str = str(edge_data.get("label") or "")
+        self.note: str = str(edge_data.get("note") or "")
         self._source_node = source_node
         self._target_node = target_node
         self._theme_eff = theme_eff
@@ -447,12 +578,37 @@ class _WorkflowEdgeItem(QGraphicsObject):
         self._p2 = QPointF()
         self._path = QPainterPath()
         self._arrow = QPolygonF()
+        self._label_center: QPointF | None = None
+        self._pill_scale: float = 1.0
+        self._pill_rect = QRectF()
 
         self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setAcceptHoverEvents(True)
         self.setZValue(0.5)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update_geometry()
+
+    def has_badge(self) -> bool:
+        return bool(self.label.strip() or self.note.strip())
+
+    def set_meta(self, label: str, note: str) -> None:
+        self.prepareGeometryChange()
+        self.label = " ".join(str(label or "").splitlines()).strip()
+        self.note = str(note or "")
+        self._refresh_tooltip()
+        self._recompute_pill_rect()
+        self.update()
+
+    def _refresh_tooltip(self) -> None:
+        parts = []
+        if self.label.strip():
+            parts.append(self.label.strip())
+        if self.note.strip():
+            snippet = self.note.strip().replace("\n", " ")[:180]
+            parts.append(f"Note: {snippet}")
+        if not parts:
+            parts.append("Double-click to add label")
+        self.setToolTip("\n".join(parts))
 
     def set_endpoints(self, source_node: _FileNodeItem, target_node: _FileNodeItem) -> None:
         self._source_node = source_node
@@ -465,6 +621,48 @@ class _WorkflowEdgeItem(QGraphicsObject):
         self._theme_eff = theme_eff
         self._colors = colors
         self.update()
+
+    def midpoint_scene_pos(self) -> QPointF:
+        return self._path.pointAtPercent(0.5)
+
+    def estimate_pill_size(self, zoom: float) -> QSize:
+        """Return pill dimensions in scene coords, keeping text readable at any zoom."""
+        if not self.has_badge():
+            return QSize(0, 0)
+        scale = max(0.75, min(2.4, 1.0 / max(0.25, float(zoom or 1.0))))
+        f = QFont("Segoe UI", 8)
+        f.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(f)
+        txt = self.label.strip()
+        text_w = fm.horizontalAdvance(txt) if txt else 0
+        icon_w = 15 if self.note.strip() else 0
+        gap = 5 if (txt and icon_w) else 0
+        raw_w = max(28, min(230, text_w + icon_w + gap + 24))
+        raw_h = 22
+        return QSize(int(math.ceil(raw_w * scale)), int(math.ceil(raw_h * scale)))
+
+    def set_label_placement(self, center: QPointF | None, zoom: float) -> None:
+        new_scale = max(0.75, min(2.4, 1.0 / max(0.25, float(zoom or 1.0))))
+        if self._label_center == center and abs(self._pill_scale - new_scale) < 1e-3:
+            return
+        self.prepareGeometryChange()
+        self._label_center = center
+        self._pill_scale = new_scale
+        self._recompute_pill_rect()
+        self.update()
+
+    def _recompute_pill_rect(self) -> None:
+        if not self.has_badge():
+            self._pill_rect = QRectF()
+            return
+        center = self._label_center if self._label_center is not None else self.midpoint_scene_pos()
+        sz = self.estimate_pill_size(1.0 / max(0.25, self._pill_scale))
+        self._pill_rect = QRectF(
+            center.x() - sz.width() / 2.0,
+            center.y() - sz.height() / 2.0,
+            float(sz.width()),
+            float(sz.height()),
+        )
 
     def handle_scene_pos(self, end: str) -> QPointF:
         """Offset reconnect handle position along the curve so it never collides with node ports."""
@@ -490,16 +688,23 @@ class _WorkflowEdgeItem(QGraphicsObject):
         self._p1 = self._source_node.port_scene_pos(self.source_port)
         self._p2 = self._target_node.port_scene_pos(self.target_port)
         self._path, self._arrow = _bezier_edge_geometry(self._p1, self._p2)
+        self._refresh_tooltip()
+        self._recompute_pill_rect()
         self.update()
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return self._path.boundingRect().united(self._arrow.boundingRect()).adjusted(-18.0, -18.0, 18.0, 18.0)
+        r = self._path.boundingRect().united(self._arrow.boundingRect())
+        if not self._pill_rect.isEmpty():
+            r = r.united(self._pill_rect)
+        return r.adjusted(-18.0, -18.0, 18.0, 18.0)
 
     def shape(self) -> QPainterPath:  # noqa: N802
         stroker = QPainterPathStroker()
         stroker.setWidth(14.0)
         p = stroker.createStroke(self._path)
         p.addPolygon(self._arrow)
+        if not self._pill_rect.isEmpty():
+            p.addRoundedRect(self._pill_rect.adjusted(-2, -2, 2, 2), 8, 8)
         if self.isSelected():
             p.addEllipse(self.handle_scene_pos("source"), 11.0, 11.0)
             p.addEllipse(self.handle_scene_pos("target"), 11.0, 11.0)
@@ -533,7 +738,54 @@ class _WorkflowEdgeItem(QGraphicsObject):
         painter.setBrush(stroke_col)
         painter.drawPolygon(self._arrow)
 
-        # Offset reconnect handles keep node ports free for instant multi-branching!
+        # Draw readable label pill + optional note icon (leader dash if nudged away from midpoint)
+        if self.has_badge() and not self._pill_rect.isEmpty():
+            mid = self.midpoint_scene_pos()
+            pc = self._pill_rect.center()
+            if math.hypot(pc.x() - mid.x(), pc.y() - mid.y()) > 18.0:
+                lpen = QPen(stroke_col, 1.0, Qt.PenStyle.DotLine)
+                lpen.setColor(QColor(stroke_col.red(), stroke_col.green(), stroke_col.blue(), 150))
+                painter.setPen(lpen)
+                painter.drawLine(mid, pc)
+
+            painter.save()
+            painter.translate(pc)
+            painter.scale(self._pill_scale, self._pill_scale)
+            raw_w = self._pill_rect.width() / max(0.01, self._pill_scale)
+            raw_h = self._pill_rect.height() / max(0.01, self._pill_scale)
+            local_r = QRectF(-raw_w / 2.0, -raw_h / 2.0, raw_w, raw_h)
+            pill_bg = QColor("#181818" if is_dark else "#FFFFFF")
+            pill_bg.setAlpha(242)
+            pill_bd = stroke_col if (selected or self._hovered) else QColor("#4A4D52" if is_dark else "#94A3B8")
+            painter.setBrush(pill_bg)
+            painter.setPen(QPen(pill_bd, 1.2))
+            painter.drawRoundedRect(local_r, 9.0, 9.0)
+
+            txt = self.label.strip()
+            has_note = bool(self.note.strip())
+            cur_x = local_r.x() + 7.0
+            if txt:
+                f = QFont("Segoe UI", 8)
+                f.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(f)
+                painter.setPen(QColor("#F1F5F9" if is_dark else "#0F172A"))
+                avail_tx = raw_w - 14.0 - (18.0 if has_note else 0.0)
+                elided = QFontMetrics(f).elidedText(txt, Qt.TextElideMode.ElideRight, int(max(12, avail_tx)))
+                painter.drawText(
+                    QRectF(cur_x, local_r.y(), max(12, avail_tx), raw_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    elided,
+                )
+                cur_x = local_r.right() - 18.0
+            else:
+                cur_x = local_r.center().x() - 6.0
+
+            if has_note:
+                pm = lucide_pixmap("file-text", color="#4FC1FF" if is_dark else "#0066CC", size=12, dpr=2.0)
+                if not pm.isNull():
+                    painter.drawPixmap(QPointF(cur_x, local_r.center().y() - 6.0), pm)
+            painter.restore()
+
         if selected:
             painter.setBrush(QColor("#0078D4"))
             painter.setPen(QPen(QColor("#FFFFFF"), 1.8))
@@ -551,6 +803,13 @@ class _WorkflowEdgeItem(QGraphicsObject):
         self._hovered = False
         self.update()
         super().hoverLeaveEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.edit_label_requested.emit(self.edge_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         self.context_menu_requested.emit(self.edge_id, event.screenPos())
@@ -1079,6 +1338,9 @@ class WorkflowCanvasPane(QWidget):
         self._sources_open = True
         self._sources_mode = "workspace"
         self._drawer_items_by_path: dict[str, list[QListWidgetItem]] = {}
+        self._editing_edge_id: str = ""
+        self._loading_edge_panel = False
+        self._pending_edge_meta: dict[str, tuple[str, str, str, str]] = {}  # id -> (old_l, old_n, new_l, new_n)
 
         if self.thumbnails is not None:
             self.thumbnails.thumbnail_ready.connect(self._on_thumbnail_ready)
@@ -1241,12 +1503,18 @@ class WorkflowCanvasPane(QWidget):
         host_lay.setSpacing(0)
 
         self.scene = QGraphicsScene(SCENE_RECT, self)
+        self.scene.selectionChanged.connect(self._on_scene_selection_changed)
         self.view = _WorkflowGraphicsView(self.scene, self.canvas_host)
         self.view.viewport_changed.connect(self._on_viewport_changed)
         self.view.zoom_changed.connect(self._on_zoom_changed)
         self.view.files_dropped.connect(self._on_files_dropped)
         self.view.connection_dropped.connect(self._on_connection_dropped)
         host_lay.addWidget(self.view, 1)
+
+        # Inline floating popup for double-clicking an arrow
+        self.label_popup = _EdgeLabelPopup(self.canvas_host)
+        self.label_popup.saved.connect(self._on_inline_label_saved)
+        self.label_popup.cancelled.connect(lambda: self.view.setFocus())
 
         self.empty_card = QFrame(self.canvas_host)
         self.empty_card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -1313,6 +1581,63 @@ class WorkflowCanvasPane(QWidget):
         zp.addWidget(self.fit_pill_btn)
 
         body.addWidget(self.canvas_host, 1)
+
+        # ---- Right Edge Details Panel (floating overlay so clicking an arrow never shifts the canvas!) ----
+        self.edge_panel = QFrame(self.canvas_host)
+        self.edge_panel.setObjectName("sidePanel")
+        self.edge_panel.setFixedWidth(256)
+        self.edge_panel.setVisible(False)
+        ep_lay = QVBoxLayout(self.edge_panel)
+        ep_lay.setContentsMargins(10, 10, 10, 10)
+        ep_lay.setSpacing(6)
+
+        ep_hdr = QHBoxLayout()
+        ep_hdr.setSpacing(6)
+        self.ep_ico = QLabel()
+        self.ep_ico.setFixedSize(16, 16)
+        ep_hdr.addWidget(self.ep_ico)
+        ep_title = QLabel("CONNECTION")
+        ep_title.setObjectName("sectionHdr")
+        ep_hdr.addWidget(ep_title, 1)
+        self.ep_close_btn = QPushButton()
+        self.ep_close_btn.setObjectName("iconBtn")
+        self.ep_close_btn.setFixedSize(22, 22)
+        self.ep_close_btn.setToolTip("Hide connection details")
+        self.ep_close_btn.clicked.connect(lambda: self.edge_panel.setVisible(False))
+        ep_hdr.addWidget(self.ep_close_btn)
+        ep_lay.addLayout(ep_hdr)
+
+        self.ep_route_lbl = QLabel("")
+        self.ep_route_lbl.setWordWrap(True)
+        ep_lay.addWidget(self.ep_route_lbl)
+
+        lbl_cap = QLabel("Label")
+        lbl_cap.setObjectName("mutedLabel")
+        lbl_cap.setStyleSheet("font-size: 8pt; font-weight: 600;")
+        ep_lay.addWidget(lbl_cap)
+
+        self.ep_label_edit = QLineEdit()
+        self.ep_label_edit.setPlaceholderText("e.g. approved, send to Dai")
+        self.ep_label_edit.textChanged.connect(self._on_panel_meta_changed)
+        ep_lay.addWidget(self.ep_label_edit)
+
+        self.ep_chips_host = QWidget()
+        self.ep_chips_flow = FlowLayout(self.ep_chips_host, margin=0, h_spacing=4, v_spacing=4)
+        ep_lay.addWidget(self.ep_chips_host)
+
+        note_cap = QLabel("Note")
+        note_cap.setObjectName("mutedLabel")
+        note_cap.setStyleSheet("font-size: 8pt; font-weight: 600; margin-top: 4px;")
+        ep_lay.addWidget(note_cap)
+
+        self.ep_note_edit = QPlainTextEdit()
+        self.ep_note_edit.setPlaceholderText("Add longer handoff note for this connection…")
+        self.ep_note_edit.textChanged.connect(self._on_panel_meta_changed)
+        ep_lay.addWidget(self.ep_note_edit, 1)
+
+        self.ep_saved_lbl = QLabel("Saved automatically")
+        ep_lay.addWidget(self.ep_saved_lbl)
+
         root.addLayout(body, 1)
         self.canvas_host.installEventFilter(self)
 
@@ -1378,10 +1703,19 @@ class WorkflowCanvasPane(QWidget):
         )
         self.zoom_out_btn.setIcon(lucide_icon("minus", color=text, size=14))
         self.zoom_in_btn.setIcon(lucide_icon("plus", color=text, size=14))
+        self.edge_panel.setStyleSheet(
+            f"QFrame#sidePanel {{ background-color: {side}; border-left: 1px solid {border}; }}"
+        )
+        self.ep_ico.setPixmap(lucide_pixmap("arrow-right", color=accent, size=14))
+        self.ep_close_btn.setIcon(lucide_icon("x", color=text, size=13))
+        self.ep_route_lbl.setStyleSheet(f"color: {text}; font-size: 8pt; font-weight: 600;")
+        self.ep_saved_lbl.setStyleSheet(f"color: {muted}; font-size: 7.5pt;")
+        self.label_popup.apply_theme(eff, c)
         for item in self._nodes_by_id.values():
             item.apply_theme(eff, c)
         for edge in self._edges_by_id.values():
             edge.apply_theme(eff, c)
+        self._layout_edge_labels()
         self._reposition_overlays()
 
     def _toggle_sources_drawer(self) -> None:
@@ -1407,6 +1741,10 @@ class WorkflowCanvasPane(QWidget):
         self.empty_card.move(max(12, (w - ew) // 2), max(12, (h - eh) // 2))
         self.zoom_pill.adjustSize()
         self.zoom_pill.move(14, max(10, h - self.zoom_pill.height() - 14))
+        self.edge_panel.setGeometry(max(0, w - 256), 0, 256, h)
+        self.edge_panel.raise_()
+        if self.label_popup.isVisible():
+            self.label_popup.raise_()
         self._sync_empty_visibility()
 
     def _sync_empty_visibility(self) -> None:
@@ -1450,7 +1788,227 @@ class WorkflowCanvasPane(QWidget):
         self._edges_by_node.setdefault(edge.source_node_id, []).append(edge)
         self._edges_by_node.setdefault(edge.target_node_id, []).append(edge)
         edge.context_menu_requested.connect(self._show_edge_context_menu)
+        edge.edit_label_requested.connect(self.open_inline_label_editor)
         self.scene.addItem(edge)
+
+    def _edge_label_suggestions(self) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        try:
+            recent = self.store.list_recent_workflow_edge_labels(limit=8)
+        except Exception:
+            recent = []
+        for s in list(recent) + list(COMMON_EDGE_LABELS):
+            cleaned = s.strip()
+            k = cleaned.lower()
+            if cleaned and k not in seen:
+                seen.add(k)
+                out.append(cleaned)
+        return out
+
+    def _layout_edge_labels(self) -> None:
+        """Keep every edge label pill legible and clear of files, ports, and other labels."""
+        edges = [e for e in self._edges_by_id.values() if e.has_badge()]
+        if not edges:
+            return
+        zoom = max(MIN_ZOOM, float(self.view.zoom_level() or 1.0))
+        obstacles: list[QRectF] = []
+        for node in self._nodes_by_id.values():
+            p = node.pos()
+            # Protect the card body PLUS left/right ports!
+            obstacles.append(QRectF(p.x() - 20.0, p.y() - 10.0, NODE_W + 40.0, NODE_H + 20.0))
+
+        placed: list[QRectF] = []
+        t_candidates = (0.50, 0.36, 0.64, 0.28, 0.72)
+        y_offsets = (0.0, -24.0, 24.0, -48.0, 48.0, -76.0, 76.0, -104.0, 104.0, -136.0, 136.0, -172.0, 172.0, -212.0, 212.0)
+
+        for edge in sorted(edges, key=lambda e: e.edge_id):
+            sz = edge.estimate_pill_size(zoom)
+            hw = sz.width() / 2.0
+            hh = sz.height() / 2.0
+            best_pt: QPointF | None = None
+            best_area = float("inf")
+            found_clean = False
+            step_scale = max(1.0, max(0.75, min(2.4, 1.0 / max(0.25, zoom))))
+            for t in t_candidates:
+                base = edge._path.pointAtPercent(t)
+                for dy in y_offsets:
+                    cand_pt = QPointF(base.x(), base.y() + dy * step_scale)
+                    cand_rect = QRectF(cand_pt.x() - hw - 4.0, cand_pt.y() - hh - 3.0, sz.width() + 8.0, sz.height() + 6.0)
+                    overlap = 0.0
+                    for obs in obstacles + placed:
+                        inter = cand_rect.intersected(obs)
+                        if not inter.isEmpty():
+                            overlap += inter.width() * inter.height()
+                    if overlap <= 0.01:
+                        best_pt = cand_pt
+                        best_area = 0.0
+                        found_clean = True
+                        break
+                    if overlap < best_area:
+                        best_area = overlap
+                        best_pt = cand_pt
+                if found_clean:
+                    break
+            # Fallback ring search if densely packed (e.g. very zoomed out 40%)
+            if not found_clean:
+                mid = edge.midpoint_scene_pos()
+                for ring_r in (260.0, 340.0, 440.0):
+                    for deg in (270, 90, 240, 300, 120, 60, 180, 0):
+                        rad = math.radians(deg)
+                        cand_pt = QPointF(mid.x() + math.cos(rad) * ring_r * step_scale, mid.y() + math.sin(rad) * ring_r * step_scale)
+                        cand_rect = QRectF(cand_pt.x() - hw - 4.0, cand_pt.y() - hh - 3.0, sz.width() + 8.0, sz.height() + 6.0)
+                        if all(cand_rect.intersected(obs).isEmpty() for obs in obstacles + placed):
+                            best_pt = cand_pt
+                            found_clean = True
+                            break
+                    if found_clean:
+                        break
+            if best_pt is None:
+                best_pt = edge.midpoint_scene_pos()
+            edge.set_label_placement(best_pt, zoom)
+            placed.append(QRectF(best_pt.x() - hw - 4.0, best_pt.y() - hh - 3.0, sz.width() + 8.0, sz.height() + 6.0))
+
+    def _on_scene_selection_changed(self) -> None:
+        sel_edges = [it for it in self.scene.selectedItems() if isinstance(it, _WorkflowEdgeItem)]
+        if len(sel_edges) == 1:
+            self._load_edge_panel(sel_edges[0])
+        else:
+            self._flush_pending_edge_meta()
+            self._editing_edge_id = ""
+            self.edge_panel.setVisible(False)
+
+    def _load_edge_panel(self, edge: _WorkflowEdgeItem) -> None:
+        if self._editing_edge_id and self._editing_edge_id != edge.edge_id:
+            self._flush_pending_edge_meta()
+        self._editing_edge_id = edge.edge_id
+        self._loading_edge_panel = True
+        try:
+            src_name = edge._source_node.title()
+            tgt_name = edge._target_node.title()
+            self.ep_route_lbl.setText(f"{src_name}  →  {tgt_name}")
+            self.ep_label_edit.setText(edge.label)
+            self.ep_note_edit.setPlainText(edge.note)
+            self._rebuild_panel_chips()
+            self.ep_saved_lbl.setText("Saved automatically")
+        finally:
+            self._loading_edge_panel = False
+        self.edge_panel.setVisible(True)
+        self.edge_panel.raise_()
+        if self.label_popup.isVisible():
+            self.label_popup.raise_()
+
+    def _rebuild_panel_chips(self) -> None:
+        while self.ep_chips_flow.count():
+            ch = self.ep_chips_flow.takeAt(0)
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        _eff, c = _current_palette_colors()
+        qss = (
+            f"QPushButton {{ background: {c['chip_bg']}; color: {c['chip_fg']}; "
+            f"border: 1px solid {c['chip_border']}; border-radius: 10px; padding: 1px 7px; font-size: 7.2pt; }}"
+            f"QPushButton:hover {{ background: {c['sel_bg']}; border-color: {c['primary']}; color: {c['text_strong']}; }}"
+        )
+        for text in self._edge_label_suggestions()[:8]:
+            b = QPushButton(text)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(qss)
+            b.setToolTip(f"Set label to '{text}'")
+            b.clicked.connect(lambda _ck=False, t=text: self._apply_panel_chip(t))
+            self.ep_chips_flow.addWidget(b)
+
+    def _apply_panel_chip(self, text: str) -> None:
+        self.ep_label_edit.setText(text)
+        self._flush_pending_edge_meta()
+
+    def _on_panel_meta_changed(self) -> None:
+        if self._loading_edge_panel or not self._editing_edge_id:
+            return
+        edge = self._edges_by_id.get(self._editing_edge_id)
+        if edge is None:
+            return
+        new_l = " ".join(self.ep_label_edit.text().splitlines()).strip()
+        new_n = self.ep_note_edit.toPlainText()
+        prev = self._pending_edge_meta.get(edge.edge_id)
+        old_l = prev[0] if prev is not None else edge.label
+        old_n = prev[1] if prev is not None else edge.note
+        self._pending_edge_meta[edge.edge_id] = (old_l, old_n, new_l, new_n)
+        edge.set_meta(new_l, new_n)
+        self._layout_edge_labels()
+        self.ep_saved_lbl.setText("Saving…")
+        self._save_timer.start()
+
+    def _flush_pending_edge_meta(self) -> None:
+        if not self._pending_edge_meta:
+            return
+        items = list(self._pending_edge_meta.items())
+        self._pending_edge_meta.clear()
+        for eid, (old_l, old_n, new_l, new_n) in items:
+            if (old_l, old_n) == (new_l, new_n):
+                continue
+            try:
+                self.store.update_workflow_edge_meta(eid, label=new_l, note=new_n)
+                self._push_undo(
+                    {
+                        "kind": "edge_meta",
+                        "edge_id": eid,
+                        "old": (old_l, old_n),
+                        "new": (new_l, new_n),
+                    }
+                )
+            except Exception:
+                pass
+        if self._editing_edge_id:
+            self.ep_saved_lbl.setText("✓ Saved")
+
+    def open_inline_label_editor(self, edge_id: str) -> None:
+        edge = self._edges_by_id.get(edge_id)
+        if edge is None:
+            return
+        self._flush_pending_edge_meta()
+        self.scene.clearSelection()
+        edge.setSelected(True)
+        mid = edge._pill_rect.center() if not edge._pill_rect.isEmpty() else edge.midpoint_scene_pos()
+        vp = self.view.mapFromScene(mid)
+        anchor = self.view.mapTo(self.canvas_host, vp)
+        self.label_popup.open_for(
+            edge_id,
+            edge.label,
+            self._edge_label_suggestions(),
+            anchor,
+            self.canvas_host.size(),
+        )
+
+    def _on_inline_label_saved(self, edge_id: str, new_label: str) -> None:
+        edge = self._edges_by_id.get(edge_id)
+        if edge is None:
+            return
+        old_l, old_n = edge.label, edge.note
+        if new_label != old_l:
+            self.store.update_workflow_edge_meta(edge_id, label=new_label)
+            edge.set_meta(new_label, old_n)
+            self._push_undo(
+                {
+                    "kind": "edge_meta",
+                    "edge_id": edge_id,
+                    "old": (old_l, old_n),
+                    "new": (new_label, old_n),
+                }
+            )
+            self._layout_edge_labels()
+            if self._editing_edge_id == edge_id:
+                self._loading_edge_panel = True
+                try:
+                    self.ep_label_edit.setText(new_label)
+                    self._rebuild_panel_chips()
+                    self.ep_saved_lbl.setText("✓ Saved")
+                finally:
+                    self._loading_edge_panel = False
+            self._emit_status_hint(extra=f"Label saved: '{new_label}'" if new_label else "Label cleared")
+        self.view.setFocus()
 
     def _unregister_edge_item(self, edge: _WorkflowEdgeItem) -> None:
         self._edges_by_id.pop(edge.edge_id, None)
@@ -1467,6 +2025,7 @@ class WorkflowCanvasPane(QWidget):
                 edge.update_geometry()
             except RuntimeError:
                 pass
+        self._layout_edge_labels()
 
     def _attach_node_thumbnail(self, item: _FileNodeItem, path: Path) -> None:
         if self.thumbnails is None or not path.is_file():
@@ -1517,6 +2076,10 @@ class WorkflowCanvasPane(QWidget):
         self.view.set_viewport_state(wf.get("viewport") or {})
         self._viewport_dirty = False
         self._pending_positions.clear()
+        self._pending_edge_meta.clear()
+        self.edge_panel.setVisible(False)
+        self.label_popup.setVisible(False)
+        self._layout_edge_labels()
         self.refresh_sources()
         self._reposition_overlays()
         self.view.setFocus()
@@ -1708,6 +2271,9 @@ class WorkflowCanvasPane(QWidget):
                 self._emit_status_hint(extra="Could not reconnect (duplicate or same file)")
                 return
             self._apply_edge_endpoints_in_scene(edge, src_id, tgt_id)
+            self._layout_edge_labels()
+            if self._editing_edge_id == reconnect_edge_id:
+                self.ep_route_lbl.setText(f"{edge._source_node.title()}  →  {edge._target_node.title()}")
             self._push_undo(
                 {
                     "kind": "reconnect_edge",
@@ -1785,6 +2351,8 @@ class WorkflowCanvasPane(QWidget):
                         "source_port": edge.source_port,
                         "target_node_id": edge.target_node_id,
                         "target_port": edge.target_port,
+                        "label": edge.label,
+                        "note": edge.note,
                     }
                 )
                 self.store.delete_workflow_edge(edge.edge_id)
@@ -1847,10 +2415,13 @@ class WorkflowCanvasPane(QWidget):
                     source_port=str(ed.get("source_port") or "out"),
                     target_port=str(ed.get("target_port") or "in"),
                     edge_id=str(ed["id"]),
+                    label=str(ed.get("label") or ""),
+                    note=str(ed.get("note") or ""),
                 )
                 if ok and saved is not None:
                     self._register_edge_item(_WorkflowEdgeItem(saved, src, tgt, theme_eff=eff, colors=c))
                     restored += 1
+            self._layout_edge_labels()
             self._emit_status_hint(extra=f"Restored {restored} connection(s)")
             return restored > 0
         if kind == "reconnect_edge":
@@ -1862,8 +2433,28 @@ class WorkflowCanvasPane(QWidget):
             edge = self._edges_by_id.get(eid)
             if ok and updated is not None and edge is not None:
                 self._apply_edge_endpoints_in_scene(edge, old_src, old_tgt)
+                self._layout_edge_labels()
                 self._emit_status_hint(extra="Undid reconnect")
                 return True
+        if kind == "edge_meta":
+            eid = str(act["edge_id"])
+            old_l, old_n = act["old"]
+            edge = self._edges_by_id.get(eid)
+            if edge is None:
+                return False
+            self.store.update_workflow_edge_meta(eid, label=old_l, note=old_n)
+            edge.set_meta(old_l, old_n)
+            self._layout_edge_labels()
+            if self._editing_edge_id == eid:
+                self._loading_edge_panel = True
+                try:
+                    self.ep_label_edit.setText(old_l)
+                    self.ep_note_edit.setPlainText(old_n)
+                    self.ep_saved_lbl.setText("✓ Saved")
+                finally:
+                    self._loading_edge_panel = False
+            self._emit_status_hint(extra="Undid label / note change")
+            return True
         return False
 
     def _show_node_context_menu(self, node_id: str, global_pos) -> None:
@@ -1904,9 +2495,13 @@ class WorkflowCanvasPane(QWidget):
             self.scene.clearSelection()
             edge.setSelected(True)
         menu = QMenu(self)
+        a_edit = menu.addAction(lucide_icon("pencil", size=14), "Edit Label…")
+        menu.addSeparator()
         a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Connection")
         chosen = menu.exec(global_pos)
-        if chosen is a_del:
+        if chosen is a_edit:
+            self.open_inline_label_editor(edge_id)
+        elif chosen is a_del:
             self.delete_selected_nodes()
 
     def sync_all_nodes(self) -> None:
@@ -1954,6 +2549,7 @@ class WorkflowCanvasPane(QWidget):
 
     def _on_zoom_changed(self, zoom: float) -> None:
         self.zoom_pct_btn.setText(f"{int(round(zoom * 100))}%")
+        self._layout_edge_labels()
         self._emit_status_hint()
 
     def _on_viewport_changed(self) -> None:
@@ -1975,6 +2571,7 @@ class WorkflowCanvasPane(QWidget):
 
     def flush_save(self) -> None:
         self._save_timer.stop()
+        self._flush_pending_edge_meta()
         if self._viewport_dirty and self._workflow_id:
             try:
                 self.store.save_workflow_viewport(self._workflow_id, self.view.get_viewport_state())
@@ -1997,6 +2594,10 @@ class WorkflowCanvasPane(QWidget):
         key = event.key()
         mods = event.modifiers()
         if key == Qt.Key.Key_Escape:
+            if self.label_popup.isVisible():
+                self.label_popup.cancel()
+                event.accept()
+                return
             if self.view._wire_active:
                 self.view._cancel_wire_drag()
                 event.accept()

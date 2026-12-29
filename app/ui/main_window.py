@@ -1300,6 +1300,9 @@ class MainWindow(QMainWindow):
             self.shot_editor.delete_selected_mark()
             return
         if self.is_workflow_active():
+            focus = QApplication.focusWidget()
+            if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                return
             self._workflow_canvas.delete_selected_nodes()
 
     def _on_select_all_action(self) -> None:
@@ -2204,6 +2207,9 @@ class MainWindow(QMainWindow):
             self.shot_editor.close_editor()
             return
         if self.is_workflow_active():
+            if self._workflow_canvas.label_popup.isVisible():
+                self._workflow_canvas.label_popup.cancel()
+                return
             if self._workflow_canvas.view._wire_active:
                 self._workflow_canvas.view._cancel_wire_drag()
                 return
@@ -2240,6 +2246,11 @@ class MainWindow(QMainWindow):
             self.shot_editor.undo()
             return
         if self.is_workflow_active():
+            focus = QApplication.focusWidget()
+            if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+                if not focus.isReadOnly():
+                    focus.undo()
+                return
             self._workflow_canvas.undo()
             return
         focus = QApplication.focusWidget()

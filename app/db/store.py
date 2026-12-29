@@ -1814,6 +1814,8 @@ class DataStore:
         source_port: str = "out",
         target_port: str = "in",
         edge_id: str | None = None,
+        label: str = "",
+        note: str = "",
     ) -> tuple[dict[str, Any] | None, bool]:
         """Add a directional connection between two distinct nodes (allows branch & join)."""
         if not workflow_id or not source_node_id or not target_node_id:
@@ -1834,8 +1836,8 @@ class DataStore:
             "INSERT INTO workflow_edges("
             "id, workflow_id, source_node_id, source_port, target_node_id, target_port, "
             "label, note, style_json, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, '', '', '{}', ?)",
-            (eid, workflow_id, source_node_id, source_port, target_node_id, target_port, now),
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)",
+            (eid, workflow_id, source_node_id, source_port, target_node_id, target_port, str(label or ""), str(note or ""), now),
         )
         self.conn.commit()
         row = self.conn.execute("SELECT * FROM workflow_edges WHERE id = ?", (eid,)).fetchone()
@@ -1874,6 +1876,38 @@ class DataStore:
     def delete_workflow_edge(self, edge_id: str) -> None:
         self.conn.execute("DELETE FROM workflow_edges WHERE id = ?", (edge_id,))
         self.conn.commit()
+
+    def update_workflow_edge_meta(
+        self,
+        edge_id: str,
+        *,
+        label: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update an edge's short label and/or longer note without touching endpoints."""
+        cur = self.conn.execute("SELECT * FROM workflow_edges WHERE id = ?", (edge_id,)).fetchone()
+        if cur is None:
+            return None
+        new_label = str(cur["label"] or "") if label is None else " ".join(str(label).splitlines()).strip()
+        new_note = str(cur["note"] or "") if note is None else str(note)
+        self.conn.execute(
+            "UPDATE workflow_edges SET label = ?, note = ?, updated_at = ? WHERE id = ?",
+            (new_label, new_note, utc_now_iso(), edge_id),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_edges WHERE id = ?", (edge_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_recent_workflow_edge_labels(self, limit: int = 12) -> list[str]:
+        """Return distinct non-empty edge labels ordered most-recent first."""
+        rows = self.conn.execute(
+            "SELECT label, MAX(updated_at) AS last_used FROM workflow_edges "
+            "WHERE TRIM(COALESCE(label, '')) != '' "
+            "GROUP BY LOWER(TRIM(label)) "
+            "ORDER BY last_used DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [str(r["label"]).strip() for r in rows if str(r["label"]).strip()]
 
     def add_workspace_file(self, file_path: str | Path, *, workspace_id: str | None = None) -> dict[str, Any]:
         target_ws = workspace_id or self.get_active_workspace_id()
