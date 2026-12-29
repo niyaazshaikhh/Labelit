@@ -324,3 +324,20 @@ CREATE TABLE IF NOT EXISTS workflow_nodes (
 
 CREATE INDEX IF NOT EXISTS idx_workflow_nodes_wf ON workflow_nodes(workflow_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_nodes_ref ON workflow_nodes(ref_type, ref_id);
+
+CREATE TABLE IF NOT EXISTS workflow_edges (
+    id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+    source_node_id TEXT NOT NULL REFERENCES workflow_nodes(id) ON DELETE CASCADE,
+    source_port TEXT NOT NULL DEFAULT 'out',
+    target_node_id TEXT NOT NULL REFERENCES workflow_nodes(id) ON DELETE CASCADE,
+    target_port TEXT NOT NULL DEFAULT 'in',
+    label TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    style_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_edges_wf ON workflow_edges(workflow_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_edges_unique
+    ON workflow_edges(workflow_id, source_node_id, source_port, target_node_id, target_port);

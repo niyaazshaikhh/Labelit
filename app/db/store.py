@@ -1452,6 +1452,15 @@ class DataStore:
                     (workspace_id,),
                 ).fetchall()
             ],
+            "workflow_edges": [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT we.* FROM workflow_edges we "
+                    "JOIN workflows w ON w.id = we.workflow_id "
+                    "WHERE w.workspace_id = ?",
+                    (workspace_id,),
+                ).fetchall()
+            ],
             "was_active": prev_active == workspace_id,
             "prev_active_id": prev_active,
         }
@@ -1544,6 +1553,25 @@ class DataStore:
                     wn.get("updated_at") or utc_now_iso(),
                 ),
             )
+        for we in snapshot.get("workflow_edges", []):
+            self.conn.execute(
+                "INSERT OR IGNORE INTO workflow_edges("
+                "id, workflow_id, source_node_id, source_port, target_node_id, target_port, "
+                "label, note, style_json, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    we["id"],
+                    we["workflow_id"],
+                    we["source_node_id"],
+                    we.get("source_port", "out"),
+                    we["target_node_id"],
+                    we.get("target_port", "in"),
+                    we.get("label", ""),
+                    we.get("note", ""),
+                    we.get("style_json", "{}"),
+                    we.get("updated_at") or utc_now_iso(),
+                ),
+            )
         self.conn.commit()
         if snapshot.get("was_active", True):
             self.set_meta("active_workspace_id", ws_id)
@@ -1596,6 +1624,26 @@ class DataStore:
         )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_workflow_nodes_ref ON workflow_nodes(ref_type, ref_id)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS workflow_edges ("
+            "id TEXT PRIMARY KEY, "
+            "workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE, "
+            "source_node_id TEXT NOT NULL REFERENCES workflow_nodes(id) ON DELETE CASCADE, "
+            "source_port TEXT NOT NULL DEFAULT 'out', "
+            "target_node_id TEXT NOT NULL REFERENCES workflow_nodes(id) ON DELETE CASCADE, "
+            "target_port TEXT NOT NULL DEFAULT 'in', "
+            "label TEXT NOT NULL DEFAULT '', "
+            "note TEXT NOT NULL DEFAULT '', "
+            "style_json TEXT NOT NULL DEFAULT '{}', "
+            "updated_at TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_edges_wf ON workflow_edges(workflow_id)"
+        )
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_edges_unique "
+            "ON workflow_edges(workflow_id, source_node_id, source_port, target_node_id, target_port)"
         )
 
     @staticmethod
@@ -1741,7 +1789,90 @@ class DataStore:
         self.conn.commit()
 
     def delete_workflow_node(self, node_id: str) -> None:
+        self.conn.execute(
+            "DELETE FROM workflow_edges WHERE source_node_id = ? OR target_node_id = ?",
+            (node_id, node_id),
+        )
         self.conn.execute("DELETE FROM workflow_nodes WHERE id = ?", (node_id,))
+        self.conn.commit()
+
+    def list_workflow_edges(self, workflow_id: str) -> list[dict[str, Any]]:
+        if not workflow_id:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM workflow_edges WHERE workflow_id = ? ORDER BY updated_at ASC, id ASC",
+            (workflow_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_workflow_edge(
+        self,
+        workflow_id: str,
+        source_node_id: str,
+        target_node_id: str,
+        *,
+        source_port: str = "out",
+        target_port: str = "in",
+        edge_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Add a directional connection between two distinct nodes (allows branch & join)."""
+        if not workflow_id or not source_node_id or not target_node_id:
+            return None, False
+        if source_node_id == target_node_id:
+            return None, False
+        existing = self.conn.execute(
+            "SELECT * FROM workflow_edges "
+            "WHERE workflow_id = ? AND source_node_id = ? AND source_port = ? "
+            "AND target_node_id = ? AND target_port = ? LIMIT 1",
+            (workflow_id, source_node_id, source_port, target_node_id, target_port),
+        ).fetchone()
+        if existing is not None:
+            return dict(existing), False
+        eid = edge_id or str(uuid.uuid4())
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO workflow_edges("
+            "id, workflow_id, source_node_id, source_port, target_node_id, target_port, "
+            "label, note, style_json, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, '', '', '{}', ?)",
+            (eid, workflow_id, source_node_id, source_port, target_node_id, target_port, now),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_edges WHERE id = ?", (eid,)).fetchone()
+        return (dict(row) if row is not None else None), True
+
+    def update_workflow_edge_endpoints(
+        self,
+        edge_id: str,
+        source_node_id: str,
+        target_node_id: str,
+        *,
+        source_port: str = "out",
+        target_port: str = "in",
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Reconnect an existing edge to new endpoints (rejects self-loop or duplicate)."""
+        cur = self.conn.execute("SELECT * FROM workflow_edges WHERE id = ?", (edge_id,)).fetchone()
+        if cur is None or not source_node_id or not target_node_id or source_node_id == target_node_id:
+            return None, False
+        dup = self.conn.execute(
+            "SELECT id FROM workflow_edges "
+            "WHERE workflow_id = ? AND source_node_id = ? AND source_port = ? "
+            "AND target_node_id = ? AND target_port = ? AND id != ? LIMIT 1",
+            (cur["workflow_id"], source_node_id, source_port, target_node_id, target_port, edge_id),
+        ).fetchone()
+        if dup is not None:
+            return None, False
+        self.conn.execute(
+            "UPDATE workflow_edges SET source_node_id = ?, source_port = ?, "
+            "target_node_id = ?, target_port = ?, updated_at = ? WHERE id = ?",
+            (source_node_id, source_port, target_node_id, target_port, utc_now_iso(), edge_id),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_edges WHERE id = ?", (edge_id,)).fetchone()
+        return (dict(row) if row is not None else None), True
+
+    def delete_workflow_edge(self, edge_id: str) -> None:
+        self.conn.execute("DELETE FROM workflow_edges WHERE id = ?", (edge_id,))
         self.conn.commit()
 
     def add_workspace_file(self, file_path: str | Path, *, workspace_id: str | None = None) -> dict[str, Any]:

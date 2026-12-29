@@ -1,4 +1,4 @@
-"""Workflow Canvas (Phases 1–2): grid, pan, zoom, Fit, autosave, and synced file nodes.
+"""Workflow Canvas (Phases 1–3): grid, pan, zoom, Fit, autosave, file nodes, and connections.
 
 Mapping only — never executes, automates, moves, renames, or modifies real files.
 Built purely on PySide6 QGraphicsView / QGraphicsScene (LGPL-3.0, zero extra dependencies).
@@ -13,7 +13,6 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QBrush,
     QColor,
     QDrag,
     QDragEnterEvent,
@@ -24,8 +23,10 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPainterPath,
+    QPainterPathStroker,
     QPen,
     QPixmap,
+    QPolygonF,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -62,6 +63,9 @@ MAX_ZOOM = 4.0
 SCENE_RECT = QRectF(-4000.0, -3000.0, 8000.0, 6000.0)
 NODE_W = 216.0
 NODE_H = 74.0
+PORT_HIT_RADIUS = 14.0
+PORT_SNAP_RADIUS = 28.0
+MAX_UNDO = 50
 
 
 def _current_palette_colors() -> tuple[str, dict[str, str]]:
@@ -89,10 +93,51 @@ def _can_accept_mime(mime: QMimeData | None) -> bool:
     return bool(mime is not None and (mime.hasFormat(LABELIT_PATHS_MIME) or mime.hasUrls()))
 
 
+def _bezier_edge_geometry(p1: QPointF, p2: QPointF) -> tuple[QPainterPath, QPolygonF]:
+    """Compute smooth directional cubic Bezier path and target arrowhead polygon."""
+    dx = p2.x() - p1.x()
+    if dx >= -12.0:
+        ctrl = max(56.0, min(220.0, abs(dx) * 0.5))
+        c1 = QPointF(p1.x() + ctrl, p1.y())
+        c2 = QPointF(p2.x() - ctrl, p2.y())
+    else:
+        # Backward loop bows gently outward so the arrowhead stays crisp & legible
+        ctrl = max(90.0, min(220.0, abs(dx) * 0.45 + 56.0))
+        y_off = 54.0 if p2.y() >= p1.y() else -54.0
+        c1 = QPointF(p1.x() + ctrl, p1.y() + y_off)
+        c2 = QPointF(p2.x() - ctrl, p2.y() + y_off)
+
+    path = QPainterPath(p1)
+    path.cubicTo(c1, c2, p2)
+
+    # Tangent at t=1 is (p2 - c2); fallback to chord if degenerate
+    tx = p2.x() - c2.x()
+    ty = p2.y() - c2.y()
+    if math.hypot(tx, ty) < 1e-3:
+        tx = p2.x() - p1.x()
+        ty = p2.y() - p1.y()
+    angle = math.atan2(ty, tx)
+    arrow_len = 10.5
+    arrow_half_w = 5.0
+    # Seat tip cleanly against the outer rim of the 5.5px port circle (never overlaps the port)
+    tip = QPointF(p2.x() - 6.0 * math.cos(angle), p2.y() - 6.0 * math.sin(angle))
+    left = QPointF(
+        tip.x() - arrow_len * math.cos(angle) + arrow_half_w * math.sin(angle),
+        tip.y() - arrow_len * math.sin(angle) - arrow_half_w * math.cos(angle),
+    )
+    right = QPointF(
+        tip.x() - arrow_len * math.cos(angle) - arrow_half_w * math.sin(angle),
+        tip.y() - arrow_len * math.sin(angle) + arrow_half_w * math.cos(angle),
+    )
+    arrow = QPolygonF([tip, left, right])
+    return path, arrow
+
+
 class _FileNodeItem(QGraphicsObject):
-    """n8n-inspired rounded file node showing thumbnail, name, status dot, and port stubs."""
+    """n8n-inspired rounded file node with thumbnail, status dot, and easy-to-grab ports."""
 
     position_changed = Signal(str, float, float)  # (node_id, x, y)
+    geometry_changed = Signal(str)  # (node_id) — live wire follow
     context_menu_requested = Signal(str, object)  # (node_id, global_pos)
 
     def __init__(
@@ -115,6 +160,9 @@ class _FileNodeItem(QGraphicsObject):
         self._theme_eff = theme_eff
         self._colors = colors or theme_colors("dark")
         self._suppress_pos_signal = True
+        self._hovered = False
+        self._hovered_port: str | None = None
+        self._snap_port: str | None = None
 
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
@@ -122,9 +170,8 @@ class _FileNodeItem(QGraphicsObject):
             | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
         )
         self.setAcceptHoverEvents(True)
-        self._hovered = False
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setZValue(1.0)
+        self.setZValue(2.0)
         self.setPos(float(node_data.get("x", 0.0) or 0.0), float(node_data.get("y", 0.0) or 0.0))
         self.update_from_record(node_data.get("file_record"), fallback_title=self._title)
         self._suppress_pos_signal = False
@@ -140,6 +187,26 @@ class _FileNodeItem(QGraphicsObject):
 
     def is_missing(self) -> bool:
         return self._missing
+
+    def port_local_pos(self, port: str) -> QPointF:
+        return QPointF(NODE_W if port == "out" else 0.0, NODE_H / 2.0)
+
+    def port_scene_pos(self, port: str) -> QPointF:
+        return self.mapToScene(self.port_local_pos(port))
+
+    def port_at(self, local_pos: QPointF) -> str | None:
+        p_out = self.port_local_pos("out")
+        if math.hypot(local_pos.x() - p_out.x(), local_pos.y() - p_out.y()) <= PORT_HIT_RADIUS:
+            return "out"
+        p_in = self.port_local_pos("in")
+        if math.hypot(local_pos.x() - p_in.x(), local_pos.y() - p_in.y()) <= PORT_HIT_RADIUS:
+            return "in"
+        return None
+
+    def set_snap_port(self, port: str | None) -> None:
+        if self._snap_port != port:
+            self._snap_port = port
+            self.update()
 
     def apply_theme(self, theme_eff: str, colors: dict[str, str]) -> None:
         self._theme_eff = theme_eff
@@ -176,11 +243,13 @@ class _FileNodeItem(QGraphicsObject):
         self.update()
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return QRectF(-8.0, -4.0, NODE_W + 16.0, NODE_H + 8.0)
+        return QRectF(-16.0, -8.0, NODE_W + 32.0, NODE_H + 16.0)
 
     def shape(self) -> QPainterPath:  # noqa: N802
         p = QPainterPath()
         p.addRoundedRect(QRectF(0.0, 0.0, NODE_W, NODE_H), 8.0, 8.0)
+        p.addEllipse(self.port_local_pos("in"), PORT_HIT_RADIUS, PORT_HIT_RADIUS)
+        p.addEllipse(self.port_local_pos("out"), PORT_HIT_RADIUS, PORT_HIT_RADIUS)
         return p
 
     def paint(self, painter: QPainter, _option, _widget=None) -> None:  # noqa: N802
@@ -207,17 +276,14 @@ class _FileNodeItem(QGraphicsObject):
             border_col = QColor("#3C3C3C" if is_dark else "#CBD5E1")
             border_w = 1.0
 
-        # Subtle drop shadow
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 68 if is_dark else 26))
         painter.drawRoundedRect(card_rect.translated(0.0, 2.0), 8.0, 8.0)
 
-        # Card body
         painter.setBrush(bg)
         painter.setPen(QPen(border_col, border_w))
         painter.drawRoundedRect(card_rect, 8.0, 8.0)
 
-        # Clipped top status accent bar (matches mockup)
         accent_hex = _status_accent_hex(self._status, self._missing)
         if self._missing or self._status in ("done", "in_progress"):
             clip = QPainterPath()
@@ -227,7 +293,6 @@ class _FileNodeItem(QGraphicsObject):
             painter.fillRect(QRectF(0.0, 0.0, NODE_W, 3.0), QColor(accent_hex))
             painter.restore()
 
-        # Left thumbnail tile
         tile_rect = QRectF(12.0, 14.0, 48.0, 48.0)
         painter.setBrush(tile_bg)
         painter.setPen(QPen(QColor("#2F2F31" if is_dark else "#E2E8F0"), 1.0))
@@ -250,7 +315,6 @@ class _FileNodeItem(QGraphicsObject):
             painter.setPen(QColor("#F14C4C" if self._missing else self._colors["muted"]))
             painter.drawText(tile_rect, Qt.AlignmentFlag.AlignCenter, "!" if self._missing else self._ext_label)
 
-        # Top-left status shape badge overlaid on thumbnail corner (never colour alone)
         badge_pm = status_shape_pixmap(self._status, size=13, dpr=2.0)
         badge_bg_rect = QRectF(6.0, 8.0, 18.0, 18.0)
         painter.setBrush(QColor(24, 24, 24, 225) if is_dark else QColor(255, 255, 255, 235))
@@ -267,7 +331,6 @@ class _FileNodeItem(QGraphicsObject):
         else:
             painter.drawPixmap(QPointF(8.5, 10.5), badge_pm)
 
-        # Title + subtitle
         text_x = 70.0
         text_w = NODE_W - text_x - 14.0
         title_font = QFont("Segoe UI", 9)
@@ -288,21 +351,196 @@ class _FileNodeItem(QGraphicsObject):
         elided_sub = QFontMetrics(sub_font).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(text_w))
         painter.drawText(QRectF(text_x, 40.0, text_w, 16.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_sub)
 
-        # Subtle input/output port stubs (Phase 3 turns these into draggable connectors)
-        port_bg = QColor("#1F1F1F" if is_dark else "#F8FAFC")
-        port_bd = QColor(self._colors["primary"] if selected else ("#6E727A" if is_dark else "#94A3B8"))
-        painter.setBrush(port_bg)
-        painter.setPen(QPen(port_bd, 1.5))
-        painter.drawEllipse(QPointF(0.0, NODE_H / 2.0), 5.0, 5.0)
-        painter.drawEllipse(QPointF(NODE_W, NODE_H / 2.0), 5.0, 5.0)
+        # Easy-to-grab input/output ports with hover & snap glow highlight
+        for port_name in ("in", "out"):
+            pt = self.port_local_pos(port_name)
+            hot = (self._hovered_port == port_name) or (self._snap_port == port_name)
+            if hot:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(0, 120, 212, 78))
+                painter.drawEllipse(pt, 12.0, 12.0)
+                painter.setBrush(QColor("#0078D4"))
+                painter.setPen(QPen(QColor("#4FC1FF" if is_dark else "#FFFFFF"), 2.0))
+                painter.drawEllipse(pt, 7.0, 7.0)
+            else:
+                port_bg = QColor("#1F1F1F" if is_dark else "#F8FAFC")
+                port_bd = QColor(
+                    self._colors["primary"] if (selected or self._hovered) else ("#8A909B" if is_dark else "#64748B")
+                )
+                painter.setBrush(port_bg)
+                painter.setPen(QPen(port_bd, 1.8))
+                painter.drawEllipse(pt, 5.5, 5.5)
 
         painter.restore()
 
     def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:  # noqa: N802
-        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged and not self._suppress_pos_signal:
-            pos = value
-            self.position_changed.emit(self.node_id, float(pos.x()), float(pos.y()))
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            self.geometry_changed.emit(self.node_id)
+            if not self._suppress_pos_signal:
+                pos = value
+                self.position_changed.emit(self.node_id, float(pos.x()), float(pos.y()))
         return super().itemChange(change, value)
+
+    def hoverEnterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._hovered_port = self.port_at(event.pos())
+        self.setCursor(Qt.CursorShape.CrossCursor if self._hovered_port else Qt.CursorShape.OpenHandCursor)
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverMoveEvent(self, event) -> None:  # noqa: N802
+        np = self.port_at(event.pos())
+        if np != self._hovered_port:
+            self._hovered_port = np
+            self.setCursor(Qt.CursorShape.CrossCursor if np else Qt.CursorShape.OpenHandCursor)
+            self.update()
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._hovered_port = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self.setCursor(Qt.CursorShape.CrossCursor if self._hovered_port else Qt.CursorShape.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self.context_menu_requested.emit(self.node_id, event.screenPos())
+        event.accept()
+
+
+class _WorkflowEdgeItem(QGraphicsObject):
+    """Curved directional Bezier connection with arrowhead, hover/selection glow, and reconnect handles."""
+
+    context_menu_requested = Signal(str, object)  # (edge_id, global_pos)
+
+    def __init__(
+        self,
+        edge_data: dict[str, Any],
+        source_node: _FileNodeItem,
+        target_node: _FileNodeItem,
+        *,
+        theme_eff: str = "dark",
+        colors: dict[str, str] | None = None,
+        parent: QGraphicsItem | None = None,
+    ):
+        super().__init__(parent)
+        self.edge_id = str(edge_data["id"])
+        self.source_node_id = str(source_node.node_id)
+        self.target_node_id = str(target_node.node_id)
+        self.source_port = str(edge_data.get("source_port") or "out")
+        self.target_port = str(edge_data.get("target_port") or "in")
+        self._source_node = source_node
+        self._target_node = target_node
+        self._theme_eff = theme_eff
+        self._colors = colors or theme_colors("dark")
+        self._hovered = False
+        self._p1 = QPointF()
+        self._p2 = QPointF()
+        self._path = QPainterPath()
+        self._arrow = QPolygonF()
+
+        self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+        self.setAcceptHoverEvents(True)
+        self.setZValue(0.5)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_geometry()
+
+    def set_endpoints(self, source_node: _FileNodeItem, target_node: _FileNodeItem) -> None:
+        self._source_node = source_node
+        self._target_node = target_node
+        self.source_node_id = source_node.node_id
+        self.target_node_id = target_node.node_id
+        self.update_geometry()
+
+    def apply_theme(self, theme_eff: str, colors: dict[str, str]) -> None:
+        self._theme_eff = theme_eff
+        self._colors = colors
+        self.update()
+
+    def handle_scene_pos(self, end: str) -> QPointF:
+        """Offset reconnect handle position along the curve so it never collides with node ports."""
+        total = max(1.0, self._path.length())
+        offset = min(0.22, 22.0 / total)
+        t = offset if end == "source" else (1.0 - offset)
+        return self._path.pointAtPercent(t)
+
+    def endpoint_handle_at(self, scene_pos: QPointF) -> str | None:
+        """Return 'source' or 'target' when clicking either draggable handle of a selected edge."""
+        if not self.isSelected():
+            return None
+        hs = self.handle_scene_pos("source")
+        if math.hypot(scene_pos.x() - hs.x(), scene_pos.y() - hs.y()) <= 11.0:
+            return "source"
+        ht = self.handle_scene_pos("target")
+        if math.hypot(scene_pos.x() - ht.x(), scene_pos.y() - ht.y()) <= 11.0:
+            return "target"
+        return None
+
+    def update_geometry(self) -> None:
+        self.prepareGeometryChange()
+        self._p1 = self._source_node.port_scene_pos(self.source_port)
+        self._p2 = self._target_node.port_scene_pos(self.target_port)
+        self._path, self._arrow = _bezier_edge_geometry(self._p1, self._p2)
+        self.update()
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return self._path.boundingRect().united(self._arrow.boundingRect()).adjusted(-18.0, -18.0, 18.0, 18.0)
+
+    def shape(self) -> QPainterPath:  # noqa: N802
+        stroker = QPainterPathStroker()
+        stroker.setWidth(14.0)
+        p = stroker.createStroke(self._path)
+        p.addPolygon(self._arrow)
+        if self.isSelected():
+            p.addEllipse(self.handle_scene_pos("source"), 11.0, 11.0)
+            p.addEllipse(self.handle_scene_pos("target"), 11.0, 11.0)
+        return p
+
+    def paint(self, painter: QPainter, _option, _widget=None) -> None:  # noqa: N802
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_dark = self._theme_eff == "dark"
+        selected = self.isSelected()
+
+        if selected:
+            glow_pen = QPen(QColor(0, 120, 212, 75), 6.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(glow_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self._path)
+            stroke_col = QColor(self._colors["primary"])
+            stroke_w = 2.8
+        elif self._hovered:
+            stroke_col = QColor("#4FC1FF" if is_dark else "#0078D4")
+            stroke_w = 2.5
+        else:
+            stroke_col = QColor("#8A909B" if is_dark else "#64748B")
+            stroke_w = 2.0
+
+        painter.setPen(QPen(stroke_col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(self._path)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(stroke_col)
+        painter.drawPolygon(self._arrow)
+
+        # Offset reconnect handles keep node ports free for instant multi-branching!
+        if selected:
+            painter.setBrush(QColor("#0078D4"))
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.8))
+            painter.drawEllipse(self.handle_scene_pos("source"), 5.5, 5.5)
+            painter.drawEllipse(self.handle_scene_pos("target"), 5.5, 5.5)
+
+        painter.restore()
 
     def hoverEnterEvent(self, event) -> None:  # noqa: N802
         self._hovered = True
@@ -314,17 +552,8 @@ class _FileNodeItem(QGraphicsObject):
         self.update()
         super().hoverLeaveEvent(event)
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        super().mouseReleaseEvent(event)
-
     def contextMenuEvent(self, event) -> None:  # noqa: N802
-        self.context_menu_requested.emit(self.node_id, event.screenPos())
+        self.context_menu_requested.emit(self.edge_id, event.screenPos())
         event.accept()
 
 
@@ -390,11 +619,12 @@ class _DraggableSourceList(QListWidget):
 
 
 class _WorkflowGraphicsView(QGraphicsView):
-    """Crisp dot-grid QGraphicsView with smooth pan, wheel zoom, and file drag-and-drop."""
+    """Crisp dot-grid QGraphicsView with smooth pan, zoom, drop, wire drag & reconnect."""
 
     viewport_changed = Signal()
     zoom_changed = Signal(float)
     files_dropped = Signal(list, object)  # (list[Path], QPointF scene_pos)
+    connection_dropped = Signal(str, str, str, str, str)  # (fixed_node, fixed_port, target_node, target_port, reconnect_edge_id)
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None):
         super().__init__(scene, parent)
@@ -407,6 +637,14 @@ class _WorkflowGraphicsView(QGraphicsView):
         self._drop_active = False
         self._eff_theme = "dark"
         self._colors: dict[str, str] = theme_colors("dark")
+
+        # Active wire drag state (new connection OR reconnecting an existing edge end)
+        self._wire_active = False
+        self._wire_fixed_node: _FileNodeItem | None = None
+        self._wire_fixed_port: str = "out"
+        self._wire_reconnect_edge_id: str = ""
+        self._wire_cursor_scene = QPointF()
+        self._wire_snap_target: tuple[_FileNodeItem, str] | None = None
 
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing
@@ -442,6 +680,10 @@ class _WorkflowGraphicsView(QGraphicsView):
         self._update_drag_mode()
 
     def _update_drag_mode(self) -> None:
+        if self._wire_active:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
         if self._mid_panning or self._space_held or self._tool == "pan":
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             if not self._mid_panning:
@@ -527,6 +769,46 @@ class _WorkflowGraphicsView(QGraphicsView):
         self.zoom_changed.emit(self._zoom)
         self.viewport_changed.emit()
 
+    def _find_port_near(
+        self,
+        scene_pos: QPointF,
+        *,
+        radius: float,
+        require_port: str | None = None,
+        exclude_node_id: str = "",
+    ) -> tuple[_FileNodeItem, str] | None:
+        best: tuple[float, _FileNodeItem, str] | None = None
+        ports = (require_port,) if require_port else ("out", "in")
+        for it in self.scene().items():
+            if not isinstance(it, _FileNodeItem):
+                continue
+            if exclude_node_id and it.node_id == exclude_node_id:
+                continue
+            for p_name in ports:
+                pp = it.port_scene_pos(p_name)
+                d = math.hypot(scene_pos.x() - pp.x(), scene_pos.y() - pp.y())
+                if d <= radius and (best is None or d < best[0]):
+                    best = (d, it, p_name)
+        if best is None:
+            return None
+        return best[1], best[2]
+
+    def _clear_snap_highlight(self) -> None:
+        if self._wire_snap_target is not None:
+            try:
+                self._wire_snap_target[0].set_snap_port(None)
+            except RuntimeError:
+                pass
+            self._wire_snap_target = None
+
+    def _cancel_wire_drag(self) -> None:
+        self._clear_snap_highlight()
+        self._wire_active = False
+        self._wire_fixed_node = None
+        self._wire_reconnect_edge_id = ""
+        self._update_drag_mode()
+        self.viewport().update()
+
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:  # noqa: N802
         bg_hex = self._colors.get("bg", "#1F1F1F")
         painter.fillRect(rect, QColor(bg_hex))
@@ -574,16 +856,35 @@ class _WorkflowGraphicsView(QGraphicsView):
         painter.restore()
 
     def drawForeground(self, painter: QPainter, _rect: QRectF) -> None:  # noqa: N802
-        if not self._drop_active:
-            return
-        painter.save()
-        painter.resetTransform()
-        vr = self.viewport().rect().adjusted(4, 4, -4, -4)
-        pen = QPen(QColor("#0078D4"), 2.5, Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(QColor(0, 120, 212, 24))
-        painter.drawRoundedRect(vr, 8, 8)
-        painter.restore()
+        if self._wire_active and self._wire_fixed_node is not None:
+            painter.save()
+            fixed_pos = self._wire_fixed_node.port_scene_pos(self._wire_fixed_port)
+            end_pos = (
+                self._wire_snap_target[0].port_scene_pos(self._wire_snap_target[1])
+                if self._wire_snap_target is not None
+                else self._wire_cursor_scene
+            )
+            p1, p2 = (fixed_pos, end_pos) if self._wire_fixed_port == "out" else (end_pos, fixed_pos)
+            path, arrow = _bezier_edge_geometry(p1, p2)
+            col = QColor("#4FC1FF" if self._eff_theme == "dark" else "#0078D4")
+            pen = QPen(col, 2.4, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+            painter.drawPolygon(arrow)
+            painter.restore()
+
+        if self._drop_active:
+            painter.save()
+            painter.resetTransform()
+            vr = self.viewport().rect().adjusted(4, 4, -4, -4)
+            pen = QPen(QColor("#0078D4"), 2.5, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(0, 120, 212, 24))
+            painter.drawRoundedRect(vr, 8, 8)
+            painter.restore()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         if _can_accept_mime(event.mimeData()):
@@ -634,9 +935,59 @@ class _WorkflowGraphicsView(QGraphicsView):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
             return
+        if event.button() == Qt.MouseButton.LeftButton:
+            scene_pos = self.mapToScene(event.pos())
+            # 1) Check selected edge endpoint handles first (easy reconnect!)
+            for it in self.scene().selectedItems():
+                if isinstance(it, _WorkflowEdgeItem):
+                    handle = it.endpoint_handle_at(scene_pos)
+                    if handle is not None:
+                        if handle == "target":
+                            self._wire_fixed_node = it._source_node
+                            self._wire_fixed_port = it.source_port
+                        else:
+                            self._wire_fixed_node = it._target_node
+                            self._wire_fixed_port = it.target_port
+                        self._wire_reconnect_edge_id = it.edge_id
+                        self._wire_active = True
+                        self._wire_cursor_scene = scene_pos
+                        self._update_drag_mode()
+                        self.viewport().update()
+                        event.accept()
+                        return
+            # 2) Check node port hit (easy wire drag in BOTH Select & Pan modes!)
+            hit = self._find_port_near(scene_pos, radius=PORT_HIT_RADIUS)
+            if hit is not None:
+                node, port = hit
+                self._wire_active = True
+                self._wire_fixed_node = node
+                self._wire_fixed_port = port
+                self._wire_reconnect_edge_id = ""
+                self._wire_cursor_scene = scene_pos
+                self._update_drag_mode()
+                self.viewport().update()
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._wire_active and self._wire_fixed_node is not None:
+            scene_pos = self.mapToScene(event.pos())
+            self._wire_cursor_scene = scene_pos
+            want_port = "in" if self._wire_fixed_port == "out" else "out"
+            snap = self._find_port_near(
+                scene_pos,
+                radius=PORT_SNAP_RADIUS,
+                require_port=want_port,
+                exclude_node_id=self._wire_fixed_node.node_id,
+            )
+            self._clear_snap_highlight()
+            if snap is not None:
+                self._wire_snap_target = snap
+                snap[0].set_snap_port(snap[1])
+            self.viewport().update()
+            event.accept()
+            return
         if self._mid_panning:
             delta = event.pos() - self._pan_start
             self._pan_start = event.pos()
@@ -649,6 +1000,30 @@ class _WorkflowGraphicsView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._wire_active and event.button() == Qt.MouseButton.LeftButton:
+            fixed_node = self._wire_fixed_node
+            fixed_port = self._wire_fixed_port
+            reconnect_id = self._wire_reconnect_edge_id
+            snap = self._wire_snap_target
+            if snap is None and fixed_node is not None:
+                want_port = "in" if fixed_port == "out" else "out"
+                snap = self._find_port_near(
+                    self.mapToScene(event.pos()),
+                    radius=PORT_SNAP_RADIUS,
+                    require_port=want_port,
+                    exclude_node_id=fixed_node.node_id,
+                )
+            self._cancel_wire_drag()
+            if fixed_node is not None and snap is not None:
+                self.connection_dropped.emit(
+                    fixed_node.node_id,
+                    fixed_port,
+                    snap[0].node_id,
+                    snap[1],
+                    reconnect_id,
+                )
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.MiddleButton and self._mid_panning:
             self._mid_panning = False
             self._update_drag_mode()
@@ -674,7 +1049,7 @@ class _WorkflowGraphicsView(QGraphicsView):
 
 
 class WorkflowCanvasPane(QWidget):
-    """Embedded n8n-inspired Workflow Canvas panel (Phases 1–2: shell + synced file nodes)."""
+    """Embedded n8n-inspired Workflow Canvas panel (Phases 1–3: shell, file nodes, connections)."""
 
     closed = Signal()
     status_hint = Signal(str)
@@ -698,8 +1073,11 @@ class WorkflowCanvasPane(QWidget):
         self._pending_positions: dict[str, tuple[float, float]] = {}
         self._nodes_by_id: dict[str, _FileNodeItem] = {}
         self._nodes_by_path: dict[str, list[_FileNodeItem]] = {}
+        self._edges_by_id: dict[str, _WorkflowEdgeItem] = {}
+        self._edges_by_node: dict[str, list[_WorkflowEdgeItem]] = {}
+        self._undo_stack: list[dict[str, Any]] = []
         self._sources_open = True
-        self._sources_mode = "workspace"  # "workspace" | "files"
+        self._sources_mode = "workspace"
         self._drawer_items_by_path: dict[str, list[QListWidgetItem]] = {}
 
         if self.thumbnails is not None:
@@ -725,12 +1103,20 @@ class WorkflowCanvasPane(QWidget):
     def node_count(self) -> int:
         return len(self._nodes_by_id)
 
+    def edge_count(self) -> int:
+        return len(self._edges_by_id)
+
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def has_selection(self) -> bool:
+        return bool(self.scene.selectedItems())
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ---- Top toolbar (flat, icons-first, single Back/Done button) ----
         self.top_bar = QFrame()
         self.top_bar.setObjectName("sidePanel")
         self.top_bar.setFixedHeight(42)
@@ -765,7 +1151,7 @@ class WorkflowCanvasPane(QWidget):
         self.select_btn.setCheckable(True)
         self.select_btn.setChecked(True)
         self.select_btn.setFixedHeight(28)
-        self.select_btn.setToolTip("Select & move nodes (V)")
+        self.select_btn.setToolTip("Select & move nodes / connections (V)")
         self.select_btn.clicked.connect(lambda: self._set_tool("select"))
         tb.addWidget(self.select_btn)
 
@@ -793,7 +1179,6 @@ class WorkflowCanvasPane(QWidget):
 
         root.addWidget(self.top_bar)
 
-        # ---- Main body: slim Sources drawer + dot-grid canvas ----
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -849,7 +1234,6 @@ class WorkflowCanvasPane(QWidget):
 
         body.addWidget(self.sources_drawer)
 
-        # ---- Canvas host with empty-state & bottom-left zoom pill ----
         self.canvas_host = QWidget()
         self.canvas_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         host_lay = QVBoxLayout(self.canvas_host)
@@ -861,6 +1245,7 @@ class WorkflowCanvasPane(QWidget):
         self.view.viewport_changed.connect(self._on_viewport_changed)
         self.view.zoom_changed.connect(self._on_zoom_changed)
         self.view.files_dropped.connect(self._on_files_dropped)
+        self.view.connection_dropped.connect(self._on_connection_dropped)
         host_lay.addWidget(self.view, 1)
 
         self.empty_card = QFrame(self.canvas_host)
@@ -881,13 +1266,12 @@ class WorkflowCanvasPane(QWidget):
 
         self.empty_sub = QLabel(
             "Drag files from Workspace, Files, or Explorer — or press Ctrl+V\n"
-            "Drag to pan (middle-mouse or Space) · Scroll to zoom"
+            "Drag from a node's port to connect · Scroll to zoom"
         )
         self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_sub.setWordWrap(True)
         ec_lay.addWidget(self.empty_sub)
 
-        # Floating bottom-left zoom pill
         self.zoom_pill = QFrame(self.canvas_host)
         self.zoom_pill.setFixedHeight(32)
         zp = QHBoxLayout(self.zoom_pill)
@@ -996,6 +1380,8 @@ class WorkflowCanvasPane(QWidget):
         self.zoom_in_btn.setIcon(lucide_icon("plus", color=text, size=14))
         for item in self._nodes_by_id.values():
             item.apply_theme(eff, c)
+        for edge in self._edges_by_id.values():
+            edge.apply_theme(eff, c)
         self._reposition_overlays()
 
     def _toggle_sources_drawer(self) -> None:
@@ -1032,12 +1418,19 @@ class WorkflowCanvasPane(QWidget):
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------
-    # Loading, Nodes, Drag/Drop, Paste, Delete
+    # Loading, Nodes, Edges, Drag/Drop, Paste, Delete, Undo
     # ------------------------------------------------------------------
 
-    def _clear_scene_nodes(self) -> None:
+    def _push_undo(self, action: dict[str, Any]) -> None:
+        self._undo_stack.append(action)
+        if len(self._undo_stack) > MAX_UNDO:
+            del self._undo_stack[:-MAX_UNDO]
+
+    def _clear_scene_items(self) -> None:
         self._nodes_by_id.clear()
         self._nodes_by_path.clear()
+        self._edges_by_id.clear()
+        self._edges_by_node.clear()
         self.scene.clear()
 
     def _register_node_item(self, item: _FileNodeItem) -> None:
@@ -1048,8 +1441,32 @@ class WorkflowCanvasPane(QWidget):
             self._nodes_by_path.setdefault(norm, []).append(item)
             self._attach_node_thumbnail(item, Path(p_str))
         item.position_changed.connect(self._on_node_position_changed)
+        item.geometry_changed.connect(self._on_node_geometry_changed)
         item.context_menu_requested.connect(self._show_node_context_menu)
         self.scene.addItem(item)
+
+    def _register_edge_item(self, edge: _WorkflowEdgeItem) -> None:
+        self._edges_by_id[edge.edge_id] = edge
+        self._edges_by_node.setdefault(edge.source_node_id, []).append(edge)
+        self._edges_by_node.setdefault(edge.target_node_id, []).append(edge)
+        edge.context_menu_requested.connect(self._show_edge_context_menu)
+        self.scene.addItem(edge)
+
+    def _unregister_edge_item(self, edge: _WorkflowEdgeItem) -> None:
+        self._edges_by_id.pop(edge.edge_id, None)
+        for nid in (edge.source_node_id, edge.target_node_id):
+            lst = self._edges_by_node.get(nid)
+            if lst and edge in lst:
+                lst.remove(edge)
+        if edge.scene() is self.scene:
+            self.scene.removeItem(edge)
+
+    def _on_node_geometry_changed(self, node_id: str) -> None:
+        for edge in self._edges_by_node.get(node_id, []):
+            try:
+                edge.update_geometry()
+            except RuntimeError:
+                pass
 
     def _attach_node_thumbnail(self, item: _FileNodeItem, path: Path) -> None:
         if self.thumbnails is None or not path.is_file():
@@ -1076,20 +1493,26 @@ class WorkflowCanvasPane(QWidget):
                 pass
 
     def open_for_workspace(self, workspace_id: str, workspace_name: str | None = None) -> dict[str, Any]:
-        """Load (or create) the default workflow for a workspace, its viewport, and all file nodes."""
+        """Load (or create) the default workflow for a workspace, its viewport, nodes, and edges."""
         self.flush_save()
         wf = self.store.get_or_create_default_workflow(workspace_id, name=workspace_name)
         self._workspace_id = workspace_id
         self._workflow_id = str(wf["id"])
+        self._undo_stack.clear()
         display_name = (workspace_name or str(wf.get("name") or "") or "Main Workflow").strip()
         self._workflow_name = display_name
         self.wf_title_lbl.setText(display_name)
 
         eff, c = _current_palette_colors()
-        self._clear_scene_nodes()
+        self._clear_scene_items()
         for nd in self.store.list_workflow_nodes(self._workflow_id):
             item = _FileNodeItem(nd, theme_eff=eff, colors=c)
             self._register_node_item(item)
+        for ed in self.store.list_workflow_edges(self._workflow_id):
+            src = self._nodes_by_id.get(str(ed["source_node_id"]))
+            tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
+            if src is not None and tgt is not None:
+                self._register_edge_item(_WorkflowEdgeItem(ed, src, tgt, theme_eff=eff, colors=c))
 
         self.view.set_viewport_state(wf.get("viewport") or {})
         self._viewport_dirty = False
@@ -1120,7 +1543,7 @@ class WorkflowCanvasPane(QWidget):
                 if self.thumbnails is not None:
                     pm = self.thumbnails.cached_or_win_icon_pixmap(path, QSize(48, 48))
                     if pm is not None and not pm.isNull():
-                        it.setIcon(lucide_icon("file", size=18) if pm.isNull() else self._qicon_from_pm_and_status(pm, status))
+                        it.setIcon(self._qicon_from_pm_and_status(pm, status))
                     self.thumbnails.request_thumbnail(path, size=48)
                 else:
                     it.setIcon(lucide_icon("file", size=16))
@@ -1206,10 +1629,7 @@ class WorkflowCanvasPane(QWidget):
     def add_files(
         self, paths: list[Path], *, scene_pos: QPointF | None = None
     ) -> tuple[int, int]:
-        """Add file nodes pointing at real paths (never copies/moves/modifies originals).
-
-        Returns `(added_count, skipped_existing_count)`.
-        """
+        """Add file nodes pointing at real paths (never copies/moves/modifies originals)."""
         if not self._workflow_id or not paths:
             return 0, 0
         if scene_pos is None:
@@ -1256,6 +1676,82 @@ class WorkflowCanvasPane(QWidget):
     def _on_files_dropped(self, paths: list[Path], scene_pos: QPointF) -> None:
         self.add_files(paths, scene_pos=scene_pos)
 
+    def _on_connection_dropped(
+        self,
+        fixed_node_id: str,
+        fixed_port: str,
+        dropped_node_id: str,
+        dropped_port: str,
+        reconnect_edge_id: str,
+    ) -> None:
+        if not self._workflow_id:
+            return
+        if fixed_port == "out":
+            src_id, src_port = fixed_node_id, "out"
+            tgt_id, tgt_port = dropped_node_id, dropped_port
+        else:
+            src_id, src_port = dropped_node_id, dropped_port
+            tgt_id, tgt_port = fixed_node_id, "in"
+
+        if reconnect_edge_id:
+            edge = self._edges_by_id.get(reconnect_edge_id)
+            if edge is None:
+                return
+            old_src, old_sp = edge.source_node_id, edge.source_port
+            old_tgt, old_tp = edge.target_node_id, edge.target_port
+            if (old_src, old_tgt) == (src_id, tgt_id):
+                return
+            updated, ok = self.store.update_workflow_edge_endpoints(
+                reconnect_edge_id, src_id, tgt_id, source_port=src_port, target_port=tgt_port
+            )
+            if not ok or updated is None:
+                self._emit_status_hint(extra="Could not reconnect (duplicate or same file)")
+                return
+            self._apply_edge_endpoints_in_scene(edge, src_id, tgt_id)
+            self._push_undo(
+                {
+                    "kind": "reconnect_edge",
+                    "edge_id": reconnect_edge_id,
+                    "old": (old_src, old_sp, old_tgt, old_tp),
+                    "new": (src_id, src_port, tgt_id, tgt_port),
+                }
+            )
+            self._emit_status_hint(extra="Connection updated")
+            return
+
+        ed, created = self.store.add_workflow_edge(
+            self._workflow_id, src_id, tgt_id, source_port=src_port, target_port=tgt_port
+        )
+        if not created or ed is None:
+            self._emit_status_hint(extra="Already connected")
+            return
+        src = self._nodes_by_id.get(src_id)
+        tgt = self._nodes_by_id.get(tgt_id)
+        if src is None or tgt is None:
+            return
+        eff, c = _current_palette_colors()
+        item = _WorkflowEdgeItem(ed, src, tgt, theme_eff=eff, colors=c)
+        self._register_edge_item(item)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self._push_undo({"kind": "add_edge", "edge": dict(ed)})
+        self._emit_status_hint(extra="Connected")
+
+    def _apply_edge_endpoints_in_scene(
+        self, edge: _WorkflowEdgeItem, new_src_id: str, new_tgt_id: str
+    ) -> None:
+        src = self._nodes_by_id.get(new_src_id)
+        tgt = self._nodes_by_id.get(new_tgt_id)
+        if src is None or tgt is None:
+            return
+        for nid in (edge.source_node_id, edge.target_node_id):
+            lst = self._edges_by_node.get(nid)
+            if lst and edge in lst:
+                lst.remove(edge)
+        edge.set_endpoints(src, tgt)
+        self._edges_by_node.setdefault(new_src_id, []).append(edge)
+        self._edges_by_node.setdefault(new_tgt_id, []).append(edge)
+
     def paste_from_clipboard(self) -> int:
         """Paste file paths (even after Ctrl+X) as canvas nodes without moving or altering originals."""
         cb = QApplication.clipboard()
@@ -1271,24 +1767,104 @@ class WorkflowCanvasPane(QWidget):
         return added
 
     def delete_selected_nodes(self) -> int:
-        """Remove selected node(s) from the canvas only (never deletes real files or labels)."""
-        selected = [it for it in self.scene.selectedItems() if isinstance(it, _FileNodeItem)]
-        if not selected:
+        """Delete selected connection(s) and/or file node(s) from canvas only (never touches real files)."""
+        sel_edges = [it for it in self.scene.selectedItems() if isinstance(it, _WorkflowEdgeItem)]
+        sel_nodes = [it for it in self.scene.selectedItems() if isinstance(it, _FileNodeItem)]
+        if not sel_edges and not sel_nodes:
             return 0
-        for item in selected:
-            self.store.delete_workflow_node(item.node_id)
-            self._nodes_by_id.pop(item.node_id, None)
-            self._pending_positions.pop(item.node_id, None)
-            p_str = item.file_path()
-            if p_str:
-                norm = os.path.normcase(os.path.normpath(p_str))
-                lst = self._nodes_by_path.get(norm)
-                if lst and item in lst:
-                    lst.remove(item)
-            self.scene.removeItem(item)
-        self._sync_empty_visibility()
-        self._emit_status_hint(extra=f"Removed {len(selected)} node(s) from canvas")
-        return len(selected)
+
+        removed_count = 0
+        if sel_edges:
+            deleted_snaps: list[dict[str, Any]] = []
+            for edge in sel_edges:
+                deleted_snaps.append(
+                    {
+                        "id": edge.edge_id,
+                        "workflow_id": self._workflow_id,
+                        "source_node_id": edge.source_node_id,
+                        "source_port": edge.source_port,
+                        "target_node_id": edge.target_node_id,
+                        "target_port": edge.target_port,
+                    }
+                )
+                self.store.delete_workflow_edge(edge.edge_id)
+                self._unregister_edge_item(edge)
+                removed_count += 1
+            if deleted_snaps and not sel_nodes:
+                self._push_undo({"kind": "delete_edges", "edges": deleted_snaps})
+                self._emit_status_hint(
+                    extra=f"Removed {len(deleted_snaps)} connection(s) (Ctrl+Z to undo)"
+                )
+                return removed_count
+
+        if sel_nodes:
+            for item in sel_nodes:
+                for edge in list(self._edges_by_node.get(item.node_id, [])):
+                    self._unregister_edge_item(edge)
+                self.store.delete_workflow_node(item.node_id)
+                self._nodes_by_id.pop(item.node_id, None)
+                self._pending_positions.pop(item.node_id, None)
+                p_str = item.file_path()
+                if p_str:
+                    norm = os.path.normcase(os.path.normpath(p_str))
+                    lst = self._nodes_by_path.get(norm)
+                    if lst and item in lst:
+                        lst.remove(item)
+                self.scene.removeItem(item)
+                removed_count += 1
+            self._sync_empty_visibility()
+            self._emit_status_hint(extra=f"Removed {len(sel_nodes)} node(s) from canvas")
+        return removed_count
+
+    def undo(self) -> bool:
+        """Undo the last connection action (add, delete, or reconnect)."""
+        if not self._undo_stack:
+            self._emit_status_hint(extra="Nothing to undo")
+            return False
+        act = self._undo_stack.pop()
+        kind = act.get("kind")
+        if kind == "add_edge":
+            ed = act["edge"]
+            eid = str(ed["id"])
+            self.store.delete_workflow_edge(eid)
+            edge = self._edges_by_id.get(eid)
+            if edge is not None:
+                self._unregister_edge_item(edge)
+            self._emit_status_hint(extra="Undid connection")
+            return True
+        if kind == "delete_edges":
+            eff, c = _current_palette_colors()
+            restored = 0
+            for ed in act.get("edges", []):
+                src = self._nodes_by_id.get(str(ed["source_node_id"]))
+                tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
+                if src is None or tgt is None:
+                    continue
+                saved, ok = self.store.add_workflow_edge(
+                    self._workflow_id,
+                    src.node_id,
+                    tgt.node_id,
+                    source_port=str(ed.get("source_port") or "out"),
+                    target_port=str(ed.get("target_port") or "in"),
+                    edge_id=str(ed["id"]),
+                )
+                if ok and saved is not None:
+                    self._register_edge_item(_WorkflowEdgeItem(saved, src, tgt, theme_eff=eff, colors=c))
+                    restored += 1
+            self._emit_status_hint(extra=f"Restored {restored} connection(s)")
+            return restored > 0
+        if kind == "reconnect_edge":
+            eid = str(act["edge_id"])
+            old_src, old_sp, old_tgt, old_tp = act["old"]
+            updated, ok = self.store.update_workflow_edge_endpoints(
+                eid, old_src, old_tgt, source_port=old_sp, target_port=old_tp
+            )
+            edge = self._edges_by_id.get(eid)
+            if ok and updated is not None and edge is not None:
+                self._apply_edge_endpoints_in_scene(edge, old_src, old_tgt)
+                self._emit_status_hint(extra="Undid reconnect")
+                return True
+        return False
 
     def _show_node_context_menu(self, node_id: str, global_pos) -> None:
         item = self._nodes_by_id.get(node_id)
@@ -1318,6 +1894,19 @@ class WorkflowCanvasPane(QWidget):
             _ok, msg = open_in_default_app(p)
             self.status_hint.emit(msg)
         elif chosen is a_rem:
+            self.delete_selected_nodes()
+
+    def _show_edge_context_menu(self, edge_id: str, global_pos) -> None:
+        edge = self._edges_by_id.get(edge_id)
+        if edge is None:
+            return
+        if not edge.isSelected():
+            self.scene.clearSelection()
+            edge.setSelected(True)
+        menu = QMenu(self)
+        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Connection")
+        chosen = menu.exec(global_pos)
+        if chosen is a_del:
             self.delete_selected_nodes()
 
     def sync_all_nodes(self) -> None:
@@ -1377,7 +1966,11 @@ class WorkflowCanvasPane(QWidget):
         tool_name = "Pan" if self.pan_btn.isChecked() else "Select"
         pct = int(round(self.view.zoom_level() * 100))
         node_count = len(self._nodes_by_id)
-        base = f"{tool_name} · {pct}% · {node_count} node(s) · Mapping only (no automation)"
+        edge_count = len(self._edges_by_id)
+        base = (
+            f"{tool_name} · {pct}% · {node_count} node(s) · {edge_count} connection(s) "
+            "· Mapping only (no automation)"
+        )
         self.status_hint.emit(f"{extra}  ·  {base}" if extra else base)
 
     def flush_save(self) -> None:
@@ -1404,6 +1997,10 @@ class WorkflowCanvasPane(QWidget):
         key = event.key()
         mods = event.modifiers()
         if key == Qt.Key.Key_Escape:
+            if self.view._wire_active:
+                self.view._cancel_wire_drag()
+                event.accept()
+                return
             self.close_canvas()
             event.accept()
             return
@@ -1411,6 +2008,10 @@ class WorkflowCanvasPane(QWidget):
             if self.delete_selected_nodes() > 0:
                 event.accept()
                 return
+        if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_Z:
+            self.undo()
+            event.accept()
+            return
         if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_V:
             self.paste_from_clipboard()
             event.accept()

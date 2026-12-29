@@ -1158,14 +1158,15 @@ class MainWindow(QMainWindow):
         focus = QApplication.focusWidget()
         in_text = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
         has_mark = editing_img and bool(self.shot_editor.canvas._selected_id)
-        has_wf_sel = self.is_workflow_active() and any(
-            it.isSelected() for it in self._workflow_canvas._nodes_by_id.values()
-        )
+        has_wf_sel = self.is_workflow_active() and self._workflow_canvas.has_selection()
+        has_wf_undo = self.is_workflow_active() and self._workflow_canvas.can_undo()
         has_files = bool(self.explorer.selected_file_paths()) or (self.workspace.selected_file_path() is not None)
         self.act_undo.setEnabled(
             (editing_img and bool(self.shot_editor._undo_stack))
+            or has_wf_undo
             or (
                 not editing_img
+                and not self.is_workflow_active()
                 and (in_text or bool(self.inspector._undo_stack) or self.workspace.can_undo_delete())
             )
         )
@@ -2203,6 +2204,9 @@ class MainWindow(QMainWindow):
             self.shot_editor.close_editor()
             return
         if self.is_workflow_active():
+            if self._workflow_canvas.view._wire_active:
+                self._workflow_canvas.view._cancel_wire_drag()
+                return
             self._workflow_canvas.close_canvas()
             return
         if self.center_stack.currentIndex() != 0:
@@ -2234,6 +2238,9 @@ class MainWindow(QMainWindow):
     def _undo_last_edit(self) -> None:
         if self.is_editor_active():
             self.shot_editor.undo()
+            return
+        if self.is_workflow_active():
+            self._workflow_canvas.undo()
             return
         focus = QApplication.focusWidget()
         if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
