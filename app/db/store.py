@@ -1353,6 +1353,35 @@ class DataStore:
         self.conn.commit()
         return self.get_workspace(workspace_id)  # type: ignore[return-value]
 
+    def reorder_workspaces(self, ordered_ids: list[str]) -> None:
+        """Persist explicit workspace order in `workspaces.sort_order`."""
+        now = utc_now_iso()
+        seen: set[str] = set()
+        idx = 0
+        for wid in ordered_ids:
+            s = str(wid)
+            if s in seen:
+                continue
+            seen.add(s)
+            self.conn.execute(
+                "UPDATE workspaces SET sort_order = ?, updated_at = ? WHERE id = ?",
+                (idx, now, s),
+            )
+            idx += 1
+        # Keep any unlisted workspaces cleanly at the end in existing order
+        rem = self.conn.execute(
+            "SELECT id FROM workspaces ORDER BY sort_order, created_at, name COLLATE NOCASE"
+        ).fetchall()
+        for r in rem:
+            rid = str(r["id"])
+            if rid not in seen:
+                self.conn.execute(
+                    "UPDATE workspaces SET sort_order = ?, updated_at = ? WHERE id = ?",
+                    (idx, now, rid),
+                )
+                idx += 1
+        self.conn.commit()
+
     def set_workspace_temp(self, workspace_id: str, is_temp: bool) -> dict[str, Any]:
         cur = self.get_workspace(workspace_id)
         if cur is None:

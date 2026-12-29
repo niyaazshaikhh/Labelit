@@ -1614,6 +1614,12 @@ class MainWindow(QMainWindow):
         # keep only non-menu shortcuts here.
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
         QShortcut(QKeySequence("Alt+D"), self, activated=self._on_alt_d_shortcut)
+        for _ws_idx in range(9):
+            QShortcut(
+                QKeySequence(f"Alt+{_ws_idx + 1}"),
+                self,
+                activated=lambda idx=_ws_idx: self._on_alt_workspace_shortcut(idx),
+            )
         self.apply_shortcuts()
 
     def _build_status_bar(self) -> None:
@@ -2558,6 +2564,16 @@ class MainWindow(QMainWindow):
         self.shot_editor.open_item("file", item_id, fpath, rec["name"])
         self._enter_fullscreen_editor()
 
+    def _on_alt_workspace_shortcut(self, index: int) -> None:
+        if self.is_editor_active() or self.is_workflow_active():
+            return
+        if QApplication.activeModalWidget() is not None:
+            return
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return
+        self.workspace.switch_workspace_by_index(index)
+
     def _on_alt_d_shortcut(self) -> None:
         if self.is_editor_active() or self.is_workflow_active():
             return
@@ -2678,6 +2694,9 @@ class MainWindow(QMainWindow):
         overlay = getattr(self.inspector, "_large_overlay", None)
         if overlay is not None and overlay.isVisible():
             overlay.close_overlay()
+            return
+        if self.workspace.is_renaming_workspace():
+            self.workspace.cancel_ws_inline_rename()
             return
         if self.explorer.is_renaming():
             self.explorer.cancel_inline_rename()
@@ -3000,16 +3019,22 @@ class MainWindow(QMainWindow):
         ws_id = self.workspace.active_workspace_id()
         ws = self.store.get_workspace(ws_id)
         if ws is not None:
+            ws_name = str(ws.get("name") or "")
             count = int(ws.get("item_count") or 0)
             kind_txt = "Temporary workspace" if ws.get("is_temp") else "Saved workspace"
+            if hasattr(self.workspace_inspector, "title_edit") and not self.workspace_inspector.title_edit.hasFocus():
+                if self.workspace_inspector.title_edit.text() != ws_name:
+                    self.workspace_inspector.title_edit.blockSignals(True)
+                    self.workspace_inspector.title_edit.setText(ws_name)
+                    self.workspace_inspector.title_edit.blockSignals(False)
             self.workspace_inspector.meta_label.setText(str(count))
             self.workspace_inspector.meta_label.setToolTip(
                 f"{kind_txt} · {count} item{'s' if count != 1 else ''}"
             )
             if self._workflow_canvas is not None:
-                self._workflow_canvas.sync_workspace_name(str(ws.get("name") or ""))
+                self._workflow_canvas.sync_workspace_name(ws_name)
             if hasattr(self, "explorer"):
-                self.explorer.set_active_workspace_name(str(ws.get("name") or ""))
+                self.explorer.set_active_workspace_name(ws_name)
         self._sync_window_title()
 
     def _on_active_workspace_changed(self, workspace_id: str) -> None:
@@ -3026,9 +3051,10 @@ class MainWindow(QMainWindow):
         self.config.preview_height = max(110, min(520, int(height)))
 
     def _on_ws_sidebar_state_changed(self, visible: bool, width: int) -> None:
-        self.config.ws_list_visible = visible
+        self.config.ws_list_visible = bool(visible)
         if width >= 150:
-            self.config.ws_list_width = width
+            self.config.ws_list_width = int(width)
+        self.config.save(self.data_paths["root"])
 
     def _on_active_file_id_changed(self, file_id: str) -> None:
         self._active_file_id = file_id

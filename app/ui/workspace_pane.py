@@ -20,8 +20,8 @@ from pathlib import Path
 
 from typing import Literal
 
-from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPixmap
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -61,6 +62,8 @@ from app.ui.visuals import (
 from app.ui.widgets import FlowLayout
 
 LABELIT_PATHS_MIME = "application/x-labelit-paths"
+_WS_REORDER_MIME = "application/x-labelit-ws-reorder"
+_MAX_WS_NAME_LEN = 64
 
 
 def compute_workspace_initials(workspaces: list[dict]) -> dict[str, str]:
@@ -150,6 +153,177 @@ def extract_drop_paths(mime) -> list[Path]:
 
 def _can_accept_mime(mime) -> bool:
     return bool(mime is not None and (mime.hasFormat(LABELIT_PATHS_MIME) or mime.hasUrls()))
+
+
+class _WsInlineRenameEdit(QLineEdit):
+    """Inline workspace rename editor strictly isolated from rail shortcuts."""
+
+    commit_requested = Signal()
+    cancel_requested = Signal()
+
+    def event(self, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.ShortcutOverride:
+            k = event.key()
+            mods = event.modifiers()
+            if k in (
+                Qt.Key.Key_Escape,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Backspace,
+                Qt.Key.Key_Delete,
+                Qt.Key.Key_F2,
+                Qt.Key.Key_Space,
+            ) or (
+                (mods & Qt.KeyboardModifier.ControlModifier)
+                and k in (Qt.Key.Key_Z, Qt.Key.Key_A, Qt.Key.Key_C, Qt.Key.Key_X, Qt.Key.Key_V)
+            ):
+                event.accept()
+                return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        k = event.key()
+        if k == Qt.Key.Key_Escape:
+            self.cancel_requested.emit()
+            event.accept()
+            return
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.commit_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if event.reason() in (
+            Qt.FocusReason.MouseFocusReason,
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+        ):
+            self.cancel_requested.emit()
+        super().focusOutEvent(event)
+
+
+class _WsReorderListWidget(QListWidget):
+    """Workspace rail list supporting vertical drag-to-reorder AND file drops onto rows."""
+
+    reordered = Signal(list)  # ordered ws_ids
+    files_dropped = Signal(str, list)  # (target_ws_id, list[Path])
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._drag_start_pos: QPoint | None = None
+        self._drag_ws_id: str = ""
+        self._insert_row: int = -1
+        self._accent_hex: str = "#0078D4"
+
+    def set_accent_color(self, color_hex: str) -> None:
+        self._accent_hex = color_hex or "#0078D4"
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            it = self.itemAt(pos)
+            self._drag_start_pos = pos if it is not None else None
+            self._drag_ws_id = str(it.data(Qt.ItemDataRole.UserRole) or "") if it is not None else ""
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._drag_start_pos is not None
+            and self._drag_ws_id
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start_pos).manhattanLength() >= 8
+        ):
+            ws_id = self._drag_ws_id
+            self._drag_start_pos = None
+            self._drag_ws_id = ""
+            mime = QMimeData()
+            mime.setData(_WS_REORDER_MIME, ws_id.encode("utf-8"))
+            drag = QDrag(self)
+            drag.setMimeData(mime)
+            drag.exec(Qt.DropAction.MoveAction)
+            self._insert_row = -1
+            self.viewport().update()
+            return
+        super().mouseMoveEvent(event)
+
+    def _compute_insert_row(self, pos: QPoint) -> int:
+        for r in range(self.count()):
+            vr = self.visualRect(self.model().index(r, 0))
+            if pos.y() < vr.center().y():
+                return r
+        return self.count()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and (mime.hasFormat(_WS_REORDER_MIME) or _can_accept_mime(mime)):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
+            self._insert_row = self._compute_insert_row(event.position().toPoint())
+            self.viewport().update()
+            event.acceptProposedAction()
+            return
+        if _can_accept_mime(mime):
+            self._insert_row = -1
+            self.viewport().update()
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._insert_row = -1
+        self.viewport().update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        mime = event.mimeData()
+        pos = event.position().toPoint()
+        if mime is not None and mime.hasFormat(_WS_REORDER_MIME):
+            src_id = bytes(mime.data(_WS_REORDER_MIME)).decode("utf-8", errors="ignore").strip()
+            insert_at = self._compute_insert_row(pos)
+            self._insert_row = -1
+            self.viewport().update()
+            ids = [str(self.item(r).data(Qt.ItemDataRole.UserRole) or "") for r in range(self.count())]
+            if src_id in ids:
+                old_idx = ids.index(src_id)
+                ids.pop(old_idx)
+                if old_idx < insert_at:
+                    insert_at -= 1
+                insert_at = max(0, min(len(ids), insert_at))
+                ids.insert(insert_at, src_id)
+                self.reordered.emit(ids)
+            event.acceptProposedAction()
+            return
+        if _can_accept_mime(mime):
+            paths = extract_drop_paths(mime)
+            it = self.itemAt(pos)
+            if paths and it is not None:
+                target_id = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                if target_id:
+                    self.files_dropped.emit(target_id, paths)
+                    event.acceptProposedAction()
+                    return
+        super().dropEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._insert_row >= 0 and self.count() > 0:
+            if self._insert_row < self.count():
+                vr = self.visualRect(self.model().index(self._insert_row, 0))
+                y = vr.top()
+            else:
+                vr = self.visualRect(self.model().index(self.count() - 1, 0))
+                y = vr.bottom()
+            p = QPainter(self.viewport())
+            p.setPen(QPen(QColor(self._accent_hex), 2))
+            p.drawLine(4, y, max(8, self.viewport().width() - 4), y)
+            p.end()
 
 
 class _WsInitialsTile(QFrame):
@@ -511,6 +685,8 @@ class WorkspacePane(QWidget):
         self._pending_fade_in_ids: set[str] = set()
         self._thumb_scale: float = 1.0
         self._colors: dict[str, str] = dict(theme_colors("dark"))
+        self._ws_rename_edit: _WsInlineRenameEdit | None = None
+        self._ws_rename_id: str = ""
         self.get_selected_explorer_paths = get_selected_explorer_paths
         self._selected_row_ids: set[str] = set()
         self._selection_order: list[str] = []
@@ -547,11 +723,58 @@ class WorkspacePane(QWidget):
 
     def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
         etype = event.type()
+        if obj is getattr(self, "ws_list", None):
+            if etype == QEvent.Type.ShortcutOverride:
+                key = event.key()
+                mods = event.modifiers()
+                has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                if key in (Qt.Key.Key_F2, Qt.Key.Key_Delete, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Menu):
+                    event.accept()
+                    return True
+                if key == Qt.Key.Key_F10 and has_shift:
+                    event.accept()
+                    return True
+                if key == Qt.Key.Key_N and has_ctrl and has_shift:
+                    event.accept()
+                    return True
+            elif etype == QEvent.Type.KeyPress:
+                key = event.key()
+                mods = event.modifiers()
+                has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                cur_it = self.ws_list.currentItem()
+                cur_id = str(cur_it.data(Qt.ItemDataRole.UserRole) or "") if cur_it is not None else self.active_workspace_id()
+                if key == Qt.Key.Key_F2 and not has_ctrl:
+                    self.begin_ws_inline_rename(cur_id)
+                    return True
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not has_ctrl:
+                    if cur_id:
+                        self.switch_workspace(cur_id)
+                    return True
+                if key == Qt.Key.Key_Delete and not has_ctrl:
+                    self.delete_workspace_with_confirm(cur_id)
+                    return True
+                if key == Qt.Key.Key_N and has_ctrl and has_shift:
+                    self.create_new_workspace_inline(is_temp=False)
+                    return True
+                if (key == Qt.Key.Key_F10 and has_shift) or key == Qt.Key.Key_Menu:
+                    if cur_it is not None:
+                        vr = self.ws_list.visualItemRect(cur_it)
+                        gpos = self.ws_list.viewport().mapToGlobal(vr.center())
+                    else:
+                        gpos = self.ws_list.viewport().mapToGlobal(QPoint(16, 16))
+                    self._show_ws_menu_at(cur_id, gpos)
+                    return True
         if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            if event.mimeData() is not None and event.mimeData().hasFormat(_WS_REORDER_MIME):
+                return False
             if _can_accept_mime(event.mimeData()):
                 event.acceptProposedAction()
                 return True
         elif etype == QEvent.Type.Drop:
+            if event.mimeData() is not None and event.mimeData().hasFormat(_WS_REORDER_MIME):
+                return False
             if _can_accept_mime(event.mimeData()):
                 paths = extract_drop_paths(event.mimeData())
                 if paths:
@@ -586,6 +809,8 @@ class WorkspacePane(QWidget):
 
     def apply_theme(self, effective: Literal["light", "dark"]) -> None:
         self._colors = dict(theme_colors(effective))
+        if hasattr(self, "ws_list") and hasattr(self.ws_list, "set_accent_color"):
+            self.ws_list.set_accent_color(self._colors["primary"])
         self.refresh()
 
     def set_store(self, store: DataStore) -> None:
@@ -721,14 +946,18 @@ class WorkspacePane(QWidget):
         sb_hdr.addStretch()
         sb_lay.addLayout(sb_hdr)
 
-        self.ws_list = QListWidget()
+        self.ws_list = _WsReorderListWidget()
         self.ws_list.setObjectName("wsList")
         self.ws_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.ws_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.ws_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.ws_list.set_accent_color(self._colors["primary"])
         self.ws_list.currentItemChanged.connect(self._on_ws_list_selection_changed)
-        self.ws_list.itemDoubleClicked.connect(lambda _it: self.rename_workspace_dialog())
+        self.ws_list.itemDoubleClicked.connect(lambda it: self.begin_ws_inline_rename(str(it.data(Qt.ItemDataRole.UserRole) or "")))
         self.ws_list.customContextMenuRequested.connect(self._show_ws_context_menu)
+        self.ws_list.reordered.connect(self._on_ws_reordered)
+        self.ws_list.files_dropped.connect(self._on_files_dropped_on_tile)
+        self.ws_list.installEventFilter(self)
         sb_lay.addWidget(self.ws_list, 1)
 
         sb_actions = QHBoxLayout()
@@ -737,7 +966,7 @@ class WorkspacePane(QWidget):
         self.sb_new_btn.setObjectName("iconBtn")
         self.sb_new_btn.setIcon(lucide_icon("plus", size=14))
         self.sb_new_btn.setToolTip("New Workspace")
-        self.sb_new_btn.clicked.connect(lambda: self.create_workspace_dialog(is_temp=False))
+        self.sb_new_btn.clicked.connect(lambda: self.create_new_workspace_inline(is_temp=False))
 
         self.sb_more_btn = QToolButton()
         self.sb_more_btn.setObjectName("iconBtn")
@@ -776,7 +1005,7 @@ class WorkspacePane(QWidget):
         self.strip_new_btn.setIcon(lucide_icon("plus", size=14))
         self.strip_new_btn.setFixedSize(36, 26)
         self.strip_new_btn.setToolTip("New Workspace")
-        self.strip_new_btn.clicked.connect(lambda: self.create_workspace_dialog(is_temp=False))
+        self.strip_new_btn.clicked.connect(lambda: self.create_new_workspace_inline(is_temp=False))
         col_lay.addWidget(self.strip_new_btn, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.strip_more_btn = QToolButton()
@@ -1185,6 +1414,159 @@ class WorkspacePane(QWidget):
         self.workspace_changed.emit()
         self.status_message.emit(f"Switched to workspace: {ws['name']}")
 
+    def _on_ws_reordered(self, ordered_ids: list[str]) -> None:
+        if not ordered_ids:
+            return
+        self.store.reorder_workspaces(ordered_ids)
+        self.refresh()
+        self.workspace_changed.emit()
+
+    def is_renaming_workspace(self) -> bool:
+        return self._ws_rename_edit is not None
+
+    def cancel_ws_inline_rename(self) -> bool:
+        edit = self._ws_rename_edit
+        if edit is None:
+            return False
+        self._ws_rename_edit = None
+        self._ws_rename_id = ""
+        edit.hide()
+        edit.deleteLater()
+        if self._sidebar_expanded:
+            self.ws_list.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        return True
+
+    def begin_ws_inline_rename(self, workspace_id: str | None = None) -> bool:
+        ws_id = workspace_id or self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is None:
+            return False
+        if not self._sidebar_expanded:
+            return self.rename_workspace_dialog(ws_id) is not None
+        self.cancel_ws_inline_rename()
+        target_row = -1
+        for r in range(self.ws_list.count()):
+            it = self.ws_list.item(r)
+            if it is not None and str(it.data(Qt.ItemDataRole.UserRole) or "") == ws_id:
+                target_row = r
+                break
+        if target_row < 0:
+            return False
+        it = self.ws_list.item(target_row)
+        self.ws_list.scrollToItem(it)
+        vr = self.ws_list.visualItemRect(it).adjusted(22, 2, -28, -2)
+        if vr.width() < 40:
+            vr.setWidth(max(80, self.ws_list.viewport().width() - 30))
+        edit = _WsInlineRenameEdit(self.ws_list.viewport())
+        edit.setText(str(ws["name"]))
+        edit.setGeometry(vr)
+        edit.setStyleSheet(
+            "QLineEdit { background-color: #252526; color: #FFFFFF; border: 1px solid #0078D4; "
+            "border-radius: 3px; padding: 0 4px; font-size: 8.5pt; }"
+        )
+        edit.commit_requested.connect(self._commit_ws_inline_rename)
+        edit.cancel_requested.connect(self.cancel_ws_inline_rename)
+        self._ws_rename_edit = edit
+        self._ws_rename_id = ws_id
+        edit.show()
+        edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        edit.selectAll()
+        return True
+
+    def _commit_ws_inline_rename(self) -> None:
+        edit = self._ws_rename_edit
+        ws_id = self._ws_rename_id
+        if edit is None or not ws_id:
+            return
+        cleaned = edit.text().strip()
+        if not cleaned:
+            edit.setToolTip("Workspace name cannot be empty.")
+            edit.setStyleSheet(
+                "QLineEdit { background-color: #252526; color: #FFFFFF; border: 1px solid #E57373; "
+                "border-radius: 3px; padding: 0 4px; font-size: 8.5pt; }"
+            )
+            self.status_message.emit("Workspace name cannot be empty.")
+            return
+        if len(cleaned) > _MAX_WS_NAME_LEN:
+            err = f"Workspace name must be {_MAX_WS_NAME_LEN} characters or fewer."
+            edit.setToolTip(err)
+            edit.setStyleSheet(
+                "QLineEdit { background-color: #252526; color: #FFFFFF; border: 1px solid #E57373; "
+                "border-radius: 3px; padding: 0 4px; font-size: 8.5pt; }"
+            )
+            self.status_message.emit(err)
+            return
+        self.cancel_ws_inline_rename()
+        updated = self.store.rename_workspace(ws_id, cleaned)
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Renamed workspace to: {updated['name']}")
+
+    def create_new_workspace_inline(self, *, is_temp: bool = False) -> dict:
+        name = self.store.next_workspace_name(is_temp=is_temp)
+        ws = self.store.create_workspace(name, is_temp=is_temp, activate=True)
+        self._active_ws_id = ws["id"]
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.active_workspace_changed.emit(ws["id"])
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Created workspace: {ws['name']}")
+        if self._sidebar_expanded:
+            self.begin_ws_inline_rename(ws["id"])
+        return ws
+
+    def copy_workspace_paths(self, workspace_id: str | None = None) -> int:
+        ws_id = workspace_id or self.active_workspace_id()
+        paths: list[str] = []
+        for it in self.store.list_workspace_items(ws_id):
+            if it.get("item_type") == "file":
+                rec = it.get("record") or {}
+                rp = str(rec.get("resolved_path") or "")
+                if rp:
+                    paths.append(rp)
+        if not paths:
+            self.status_message.emit("No disk file paths in this workspace.")
+            return 0
+        QApplication.clipboard().setText("\n".join(paths))
+        n = len(paths)
+        self.status_message.emit(f"Copied {n} path{'s' if n != 1 else ''} from workspace")
+        return n
+
+    def clear_workspace_references_with_confirm(self, workspace_id: str | None = None) -> bool:
+        ws_id = workspace_id or self.active_workspace_id()
+        ws = self.store.get_workspace(ws_id)
+        if ws is None:
+            return False
+        count = int(ws.get("item_count", 0))
+        if count == 0:
+            self.status_message.emit(f"'{ws['name']}' is already empty.")
+            return False
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
+            self,
+            "Clear References",
+            f"Clear all {count} reference{'s' if count != 1 else ''} from '{ws['name']}'?\n\n"
+            "Your real design files on disk will NOT be moved or deleted.",
+            confirm_text="Clear References",
+            danger=True,
+        ):
+            return False
+        self.store.clear_workspace(ws_id)
+        self._selected_row_ids.clear()
+        self._selected_workspace_item_id = ""
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Cleared references from '{ws['name']}' (originals untouched)")
+        return True
+
+    def switch_workspace_by_index(self, index: int) -> bool:
+        workspaces = self.store.list_workspaces()
+        if 0 <= index < len(workspaces):
+            self.switch_workspace(str(workspaces[index]["id"]))
+            return True
+        return False
+
     def create_workspace_dialog(self, *, is_temp: bool = False) -> dict | None:
         from app.ui.dialog_base import ask_text
 
@@ -1264,6 +1646,9 @@ class WorkspacePane(QWidget):
         ws_id = workspace_id or self.active_workspace_id()
         ws = self.store.get_workspace(ws_id)
         if ws is None:
+            return False
+        if len(self.store.list_workspaces()) <= 1:
+            self.status_message.emit("Cannot delete the last remaining workspace.")
             return False
         count = int(ws.get("item_count", 0))
         from app.ui.dialog_base import ask_confirm
@@ -1386,18 +1771,29 @@ class WorkspacePane(QWidget):
     def _build_workspace_menu(self, ws_id: str) -> tuple[QMenu, dict]:
         """Single menu definition shared by the `⋯` button AND right-click on any workspace."""
         ws = self.store.get_workspace(ws_id)
+        is_last = len(self.store.list_workspaces()) <= 1
         menu = QMenu(self)
+        a_new = menu.addAction(lucide_icon("plus", size=14), "New Workspace\tCtrl+Shift+N")
         a_temp = menu.addAction(lucide_icon("clock", size=14), "New Temporary Workspace")
         menu.addSeparator()
-        a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename…")
-        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), "Duplicate")
+        a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename\tF2")
+        a_dup = menu.addAction(lucide_icon("copy-plus", size=14), "Duplicate Workspace")
+        a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy All Paths")
+        a_clear = menu.addAction(lucide_icon("x", size=14), "Clear References…")
         is_temp = bool(ws.get("is_temp", 0)) if ws else False
         a_toggle = menu.addAction(
             lucide_icon("layers" if is_temp else "clock", size=14),
             "Convert to Saved Workspace" if is_temp else "Mark as Temporary",
         )
         menu.addSeparator()
-        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete…")
+        a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Workspace…\tDel")
+        a_del.setEnabled(not is_last)
+        if is_last:
+            a_del.setToolTip("Cannot delete the last remaining workspace")
+        a_rail = menu.addAction(
+            lucide_icon("panel-left", size=14),
+            "Collapse Rail" if self._sidebar_expanded else "Expand Rail",
+        )
         a_undo = None
         if self._deleted_stack:
             top = self._deleted_stack[-1]
@@ -1406,32 +1802,45 @@ class WorkspacePane(QWidget):
             menu.addSeparator()
             a_undo = menu.addAction(lucide_icon("undo-2", size=14), f"{prefix} '{lbl}'")
         return menu, {
+            "new": a_new,
             "temp": a_temp,
             "rename": a_ren,
             "duplicate": a_dup,
+            "copy_paths": a_copy,
+            "clear_refs": a_clear,
             "toggle": a_toggle,
             "delete": a_del,
+            "rail": a_rail,
             "undo": a_undo,
         }
 
     def _show_ws_menu_at(self, ws_id: str, global_pos: QPoint) -> None:
         menu, acts = self._build_workspace_menu(ws_id)
         chosen = menu.exec(global_pos)
-        if chosen is acts["temp"]:
+        if chosen is acts["new"]:
+            self.create_new_workspace_inline(is_temp=False)
+        elif chosen is acts["temp"]:
             self.create_temporary_workspace()
         elif chosen is acts["rename"]:
-            self.rename_workspace_dialog(ws_id)
+            self.begin_ws_inline_rename(ws_id)
         elif chosen is acts["duplicate"]:
             self.duplicate_workspace(ws_id)
+        elif chosen is acts["copy_paths"]:
+            self.copy_workspace_paths(ws_id)
+        elif chosen is acts["clear_refs"]:
+            self.clear_workspace_references_with_confirm(ws_id)
         elif chosen is acts["toggle"]:
             self.toggle_workspace_temp(ws_id)
         elif chosen is acts["delete"]:
             self.delete_workspace_with_confirm(ws_id)
+        elif chosen is acts["rail"]:
+            self.set_sidebar_visible(not self._sidebar_expanded)
         elif acts["undo"] is not None and chosen is acts["undo"]:
             self.undo_last_removal()
 
     def _show_more_menu(self) -> None:
-        pos = self.sb_more_btn.mapToGlobal(QPoint(0, self.sb_more_btn.height()))
+        btn = self.sb_more_btn if self._sidebar_expanded else self.strip_more_btn
+        pos = btn.mapToGlobal(QPoint(0, btn.height()))
         self._show_ws_menu_at(self.active_workspace_id(), pos)
 
     def _show_ws_context_menu(self, pos: QPoint) -> None:
