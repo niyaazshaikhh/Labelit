@@ -566,15 +566,20 @@ def collect_workspace_prompt_plan(
     duplicate_names: list[str] = []
     total_design_bytes = 0
 
+    from app.services.win_nav import is_network_or_unc_path
+
     for fid, rec in all_used_files.items():
         src_path = Path(rec["resolved_path"])
-        exists = src_path.is_file()
+        is_net = is_network_or_unc_path(str(src_path))
         size_bytes = 0
-        if exists:
-            try:
+        offline_err = False
+        try:
+            exists = src_path.is_file()
+            if exists:
                 size_bytes = src_path.stat().st_size
-            except OSError:
-                exists = False
+        except OSError:
+            exists = False
+            offline_err = True
         unique_name, collided = _safe_resource_filename(rec["name"], used_res_lower)
         if collided:
             duplicate_names.append(f"{rec['name']} -> {unique_name}")
@@ -586,14 +591,22 @@ def collect_workspace_prompt_plan(
             "dest_name": unique_name,
             "rel_path": rel_path,
             "exists": exists,
+            "offline": bool(not exists and (is_net or offline_err)),
             "size_bytes": size_bytes,
             "record": dict(rec),
         }
         if exists:
             total_design_bytes += size_bytes
         else:
+            is_offline = bool(is_net or offline_err)
             missing_files.append(
-                {"id": fid, "name": rec["name"], "src_path": str(src_path), "reason": "File not found on disk"}
+                {
+                    "id": fid,
+                    "name": rec["name"],
+                    "src_path": str(src_path),
+                    "kind": "offline" if is_offline else "missing",
+                    "reason": "Offline / unreachable drive" if is_offline else "File not found on disk",
+                }
             )
 
     total_screenshot_bytes = 0

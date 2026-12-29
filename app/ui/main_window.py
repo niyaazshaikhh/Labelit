@@ -2311,6 +2311,9 @@ class MainWindow(QMainWindow):
             self.menu_annotate.menuAction().setVisible(False)
             self.center_stack.setCurrentIndex(0)
             self._restore_pre_editor_state()
+            if hasattr(self, "workspace_inspector"):
+                self.workspace_inspector.set_workflow_active(False)
+                self.workspace_inspector.update_workflow_badge()
             self._update_counts(len(self.explorer.selected_file_paths()))
             self._sync_window_title()
             return
@@ -2450,6 +2453,9 @@ class MainWindow(QMainWindow):
         if self._workflow_canvas is not None:
             self._workflow_canvas.open_workflow_by_id(str(wf["id"]))
             self._sync_window_title()
+        if hasattr(self, "workspace_inspector"):
+            self.workspace_inspector.set_workflow_active(True)
+            self.workspace_inspector.update_workflow_badge()
 
     def _open_job_from_workflow(self, job_id: str) -> None:
         self._switch_center_view(1)
@@ -3192,6 +3198,7 @@ class MainWindow(QMainWindow):
             self.workspace_inspector.update_item_count(
                 count, ws_name, is_temp=bool(ws.get("is_temp"))
             )
+            self.workspace_inspector.update_workflow_badge()
             if self._workflow_canvas is not None:
                 self._workflow_canvas.sync_workspace_name(ws_name)
             if hasattr(self, "explorer"):
@@ -3507,6 +3514,24 @@ class MainWindow(QMainWindow):
                 self.store.record_export(str(res.bundle_dir), res.mode, ok_file_ids, ok_shot_ids)
                 self.bus.exports_changed.emit()
         self._show_temp_message(f"Saved prompt folder: {res.bundle_dir}", 8000)
+        n_miss = sum(1 for m in (res.missing_files or []) if m.get("kind") != "offline")
+        n_off = sum(1 for m in (res.missing_files or []) if m.get("kind") == "offline")
+        n_ok = len(res.copied_files) if res.mode == "resources" else len(ok_file_ids) if ver.get("ok") else 0
+        summary_parts = [f"Exported {n_ok + int(res.screenshot_count)}"]
+        skipped_parts = []
+        if n_miss:
+            skipped_parts.append(f"{n_miss} missing")
+        if n_off:
+            skipped_parts.append(f"{n_off} offline")
+        if res.failed_files:
+            skipped_parts.append(f"{len(res.failed_files)} failed")
+        if skipped_parts:
+            summary_parts.append("Skipped " + " / ".join(skipped_parts))
+        self.workspace_inspector.show_export_result(
+            " · ".join(summary_parts),
+            str(res.bundle_dir),
+            has_warning=bool(skipped_parts or (ver and not ver.get("ok"))),
+        )
 
         included_outputs = ["prompt.md"]
         if res.report_path is not None:
@@ -3902,6 +3927,8 @@ class MainWindow(QMainWindow):
         self.config.show_hidden_items = self.explorer.show_hidden_items()
         self.config.preview_height = self.inspector.get_preview_height()
         self.config.save(self.data_paths["root"])
+        if hasattr(self, "workspace_inspector"):
+            self.workspace_inspector.shutdown()
         if hasattr(self, "workspace"):
             self.workspace.shutdown()
         if hasattr(self, "corel_preview"):

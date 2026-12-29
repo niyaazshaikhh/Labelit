@@ -105,7 +105,7 @@ def test_sticky_header_and_footer_at_short_height_and_tooltips(tmp_path: Path) -
 
         # Workflow icon & count badge clarity
         assert "Workflow Canvas" in wi.workflow_btn.toolTip()
-        assert wi.workflow_btn.accessibleName() == "Open Workflow Canvas"
+        assert "Open Workflow Canvas" in wi.workflow_btn.accessibleName()
         assert "1 reference in" in wi.meta_label.toolTip()
         assert "1 reference in" in wi.meta_label.accessibleName()
 

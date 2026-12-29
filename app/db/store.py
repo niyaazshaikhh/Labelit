@@ -1845,6 +1845,18 @@ class DataStore:
                 out.append(dec)
         return out
 
+    def count_workspace_workflow_nodes(self, workspace_id: str) -> int:
+        """Lightweight count of workflow nodes/steps linked to a workspace."""
+        if not workspace_id:
+            return 0
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM workflow_nodes wn "
+            "JOIN workflows w ON w.id = wn.workflow_id "
+            "WHERE w.workspace_id = ?",
+            (str(workspace_id),),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def get_or_create_default_workflow(
         self, workspace_id: str, name: str | None = None
     ) -> dict[str, Any]:

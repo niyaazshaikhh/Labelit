@@ -8,10 +8,12 @@ from typing import Any
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QCompleter,
     QDateEdit,
+    QDialog,
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -255,6 +258,10 @@ class WorkspaceInspectorPane(QWidget):
         self._save_state: str = "saved"
         self._last_save_error: str = ""
         self._item_count: int = 0
+        self._wf_node_count: int = 0
+        self._wf_active: bool = False
+        self._last_export_dir: str = ""
+        self._active_export_cancel_cb = None
         self._ws_name: str = ""
         self._ws_is_temp: bool = False
         self._colors: dict[str, str] = dict(theme_colors("dark"))
@@ -324,10 +331,34 @@ class WorkspaceInspectorPane(QWidget):
         self.workflow_btn.setObjectName("iconBtn")
         self.workflow_btn.setIcon(lucide_icon("workflow", color="#4FC1FF", size=15))
         self.workflow_btn.setFixedSize(26, 26)
+        self.workflow_btn.setCheckable(True)
         self.workflow_btn.setToolTip("Open Workflow Canvas — map process steps & links for this workspace")
         self.workflow_btn.setAccessibleName("Open Workflow Canvas")
         self.workflow_btn.clicked.connect(self.workflow_requested.emit)
         title_row.addWidget(self.workflow_btn)
+
+        # Subtle node-count badge overlaid on top-right corner of workflow_btn
+        self.workflow_count_badge = QLabel("", self.workflow_btn)
+        self.workflow_count_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.workflow_count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.workflow_count_badge.setStyleSheet(
+            "background-color: #0078D4; color: #FFFFFF; border-radius: 6px; "
+            "font-size: 6pt; font-weight: 700; padding: 0px 2px;"
+        )
+        self.workflow_count_badge.setFixedHeight(12)
+        self.workflow_count_badge.setMinimumWidth(12)
+        self.workflow_count_badge.move(13, 0)
+        self.workflow_count_badge.hide()
+
+        # Quiet compact header overflow menu ("...")
+        self.insp_more_btn = QToolButton()
+        self.insp_more_btn.setObjectName("iconBtn")
+        self.insp_more_btn.setIcon(lucide_icon("ellipsis", size=14))
+        self.insp_more_btn.setFixedSize(24, 26)
+        self.insp_more_btn.setToolTip("Workspace metadata options (Copy Summary, Clear Metadata, Manage Tags)")
+        self.insp_more_btn.setAccessibleName("Workspace metadata options")
+        self.insp_more_btn.clicked.connect(self._show_header_menu)
+        title_row.addWidget(self.insp_more_btn)
         sh_lay.addLayout(title_row)
         outer.addWidget(self.sticky_header, 0)
 
@@ -557,6 +588,51 @@ class WorkspaceInspectorPane(QWidget):
 
         # Keep alias so layout/zoom/tooltip helpers stay compatible
         self.save_prompt_btn = self.export_res_btn
+
+        # Subtle inline export progress / completion bar with Cancel or Open Folder
+        self.export_status_bar = QFrame()
+        self.export_status_bar.setObjectName("inspExportStatus")
+        self.export_status_bar.setStyleSheet(
+            "QFrame#inspExportStatus { background-color: #252526; border: 1px solid #3C3C3C; border-radius: 4px; }"
+        )
+        es_lay = QHBoxLayout(self.export_status_bar)
+        es_lay.setContentsMargins(6, 3, 4, 3)
+        es_lay.setSpacing(4)
+        self.export_status_lbl = QLabel("")
+        self.export_status_lbl.setWordWrap(True)
+        self.export_status_lbl.setStyleSheet("font-size: 7.2pt; color: #CCCCCC; border: none; background: transparent;")
+        es_lay.addWidget(self.export_status_lbl, 1)
+        self.export_open_folder_btn = QPushButton("Open Folder")
+        self.export_open_folder_btn.setObjectName("smallSideBtn")
+        self.export_open_folder_btn.setFixedHeight(20)
+        self.export_open_folder_btn.setStyleSheet(
+            "QPushButton { padding: 0px 6px; font-size: 7pt; min-height: 18px; max-height: 20px; }"
+        )
+        self.export_open_folder_btn.clicked.connect(self._on_open_last_export_folder)
+        self.export_open_folder_btn.hide()
+        es_lay.addWidget(self.export_open_folder_btn)
+        self.export_cancel_btn = QPushButton("Cancel")
+        self.export_cancel_btn.setObjectName("smallSideBtn")
+        self.export_cancel_btn.setFixedHeight(20)
+        self.export_cancel_btn.setStyleSheet(
+            "QPushButton { padding: 0px 6px; font-size: 7pt; min-height: 18px; max-height: 20px; }"
+        )
+        self.export_cancel_btn.clicked.connect(self.cancel_active_export)
+        self.export_cancel_btn.hide()
+        es_lay.addWidget(self.export_cancel_btn)
+        self.export_status_close_btn = QToolButton()
+        self.export_status_close_btn.setIcon(lucide_icon("x", color="#9E9E9E", size=11))
+        self.export_status_close_btn.setFixedSize(16, 16)
+        self.export_status_close_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; padding: 0px; }"
+            "QToolButton:hover { background: rgba(255,255,255,0.12); border-radius: 3px; }"
+        )
+        self.export_status_close_btn.setToolTip("Dismiss")
+        self.export_status_close_btn.clicked.connect(self.export_status_bar.hide)
+        es_lay.addWidget(self.export_status_close_btn)
+        self.export_status_bar.hide()
+        fl.addWidget(self.export_status_bar)
+
         outer.addWidget(self.sticky_footer, 0)
 
         self._builtin_label_widgets = {
@@ -727,6 +803,7 @@ class WorkspaceInspectorPane(QWidget):
         chain: list[QWidget] = [
             self.title_edit,
             self.workflow_btn,
+            self.insp_more_btn,
             self.at_link_btn,
             self.note_edit,
             self.status_combo,
@@ -742,6 +819,192 @@ class WorkspaceInspectorPane(QWidget):
         ]
         for a, b in zip(chain, chain[1:]):
             QWidget.setTabOrder(a, b)
+
+    def _show_header_menu(self) -> None:
+        from PySide6.QtCore import QPoint
+
+        menu = QMenu(self)
+        a_copy = menu.addAction(lucide_icon("copy", size=13), "Copy Metadata Summary")
+        a_manage = menu.addAction(lucide_icon("tag", size=13), "Manage Tags…")
+        menu.addSeparator()
+        a_clear = menu.addAction(lucide_icon("rotate-ccw", size=13), "Clear Metadata…")
+        pos = self.insp_more_btn.mapToGlobal(QPoint(0, self.insp_more_btn.height()))
+        chosen = menu.exec(pos)
+        if chosen is a_copy:
+            self.copy_metadata_summary()
+        elif chosen is a_manage:
+            self.open_manage_tags_dialog()
+        elif chosen is a_clear:
+            self.clear_metadata_with_confirm()
+
+    def format_metadata_summary(self) -> str:
+        """Build a clean plain-text production brief for clipboard export."""
+        ws_name = self.title_edit.text().strip() or self._ws_name or "Workspace"
+        lines = [
+            f"Workspace: {ws_name}",
+            f"Items: {self._item_count}",
+            f"Status: {self.status_combo.currentText().strip() or 'Unlabeled'}",
+        ]
+        for lbl, val in (
+            ("Client / Brand", self.client_edit.text().strip()),
+            ("Product", self.product_combo.currentText().strip()),
+            ("Design Type", self.design_type_combo.currentText().strip()),
+            ("Production", self.prod_type_combo.currentText().strip()),
+            ("Approval", self.approval_combo.currentText().strip()),
+            ("Style Tags", self.tags_edit.text().strip()),
+        ):
+            if val:
+                lines.append(f"{lbl}: {val}")
+        note_txt = self.note_edit.toPlainText().strip()
+        if note_txt:
+            lines.append("")
+            lines.append("Note:")
+            lines.append(note_txt)
+        return "\n".join(lines)
+
+    def copy_metadata_summary(self) -> str:
+        txt = self.format_metadata_summary()
+        QApplication.clipboard().setText(txt)
+        self.status_message.emit("Copied metadata summary")
+        return txt
+
+    def clear_metadata_with_confirm(self, *, clear_note: bool | None = None) -> bool:
+        """Reset metadata fields without ever removing workspace references or disk files."""
+        also_note = False
+        if clear_note is None:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Clear Metadata")
+            dlg.setMinimumWidth(360)
+            vl = QVBoxLayout(dlg)
+            vl.setContentsMargins(14, 14, 14, 12)
+            vl.setSpacing(10)
+            msg = QLabel(
+                "Reset Status, Client / Brand, Product, Design Type, Production, Approval, "
+                "and Style Tags for this workspace?\n\n"
+                "Workspace references and disk files will NOT be removed."
+            )
+            msg.setWordWrap(True)
+            vl.addWidget(msg)
+            chk_note = QCheckBox("Also clear Workspace Note")
+            chk_note.setChecked(False)
+            vl.addWidget(chk_note)
+            brow = QHBoxLayout()
+            brow.addStretch(1)
+            b_cancel = QPushButton("Cancel")
+            b_cancel.setObjectName("secondaryBtn")
+            b_cancel.clicked.connect(dlg.reject)
+            b_ok = QPushButton("Clear Metadata")
+            b_ok.setObjectName("dangerBtn")
+            b_ok.clicked.connect(dlg.accept)
+            brow.addWidget(b_cancel)
+            brow.addWidget(b_ok)
+            vl.addLayout(brow)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return False
+            also_note = bool(chk_note.isChecked())
+        else:
+            also_note = bool(clear_note)
+
+        self._loading = True
+        try:
+            idx = self.status_combo.findData("unlabeled")
+            self.status_combo.setCurrentIndex(max(0, idx))
+            if hasattr(self, "status_clear_btn"):
+                self.status_clear_btn.setVisible(False)
+            self.client_edit.clear()
+            self.product_combo.setCurrentText("")
+            self.design_type_combo.setCurrentText("")
+            self.prod_type_combo.setCurrentText("")
+            self.approval_combo.setCurrentText("")
+            self.tags_edit.setText("")
+            if also_note:
+                self.note_edit.set_canonical_note("")
+                self._update_note_char_count()
+        finally:
+            self._loading = False
+        self.update_more_fields_summary()
+        self._dirty = True
+        self.flush_save()
+        self.status_message.emit("Cleared workspace metadata (references & disk files untouched)")
+        return True
+
+    def update_workflow_badge(self, node_count: int | None = None) -> None:
+        if node_count is None:
+            try:
+                node_count = self.store.count_workspace_workflow_nodes(self._workspace_id) if self._workspace_id else 0
+            except Exception:
+                node_count = 0
+        self._wf_node_count = max(0, int(node_count))
+        if self._wf_node_count > 0:
+            txt = str(self._wf_node_count) if self._wf_node_count < 100 else "99+"
+            self.workflow_count_badge.setText(txt)
+            self.workflow_count_badge.adjustSize()
+            bw = max(12, self.workflow_count_badge.sizeHint().width() + 2)
+            self.workflow_count_badge.setFixedSize(bw, 12)
+            self.workflow_count_badge.move(max(10, self.workflow_btn.width() - bw), 0)
+            self.workflow_count_badge.show()
+            tip = f"Open Workflow Canvas — {self._wf_node_count} linked node{'s' if self._wf_node_count != 1 else ''}"
+        else:
+            self.workflow_count_badge.hide()
+            tip = "Open Workflow Canvas — map process steps & links for this workspace"
+        self.workflow_btn.setToolTip(tip)
+        self.workflow_btn.setAccessibleName(tip)
+
+    def set_workflow_active(self, active: bool) -> None:
+        self._wf_active = bool(active)
+        self.workflow_btn.setChecked(self._wf_active)
+        if self._wf_active:
+            self.workflow_btn.setStyleSheet(
+                "QPushButton { background-color: #04395E; border: 1px solid #0078D4; border-radius: 4px; }"
+            )
+        else:
+            self.workflow_btn.setStyleSheet("")
+
+    def set_export_progress(self, text: str, *, cancel_cb=None) -> None:
+        self._active_export_cancel_cb = cancel_cb
+        self.export_status_lbl.setText(text)
+        self.export_status_lbl.setStyleSheet(
+            "font-size: 7.2pt; color: #CCCCCC; border: none; background: transparent;"
+        )
+        self.export_open_folder_btn.hide()
+        self.export_cancel_btn.setVisible(cancel_cb is not None)
+        self.export_status_bar.show()
+
+    def show_export_result(self, summary: str, bundle_dir: str = "", *, has_warning: bool = False) -> None:
+        self._active_export_cancel_cb = None
+        self._last_export_dir = str(bundle_dir or "")
+        color = "#E0B060" if has_warning else "#73C991"
+        self.export_status_lbl.setText(summary)
+        self.export_status_lbl.setToolTip(summary + (f"\n{bundle_dir}" if bundle_dir else ""))
+        self.export_status_lbl.setStyleSheet(
+            f"font-size: 7.2pt; color: {color}; border: none; background: transparent;"
+        )
+        self.export_cancel_btn.hide()
+        self.export_open_folder_btn.setVisible(bool(self._last_export_dir))
+        self.export_status_bar.show()
+
+    def cancel_active_export(self) -> bool:
+        cb = self._active_export_cancel_cb
+        self._active_export_cancel_cb = None
+        if callable(cb):
+            cb()
+            self.export_status_lbl.setText("Export cancelled")
+            self.export_cancel_btn.hide()
+            return True
+        return False
+
+    def _on_open_last_export_folder(self) -> None:
+        if not self._last_export_dir:
+            return
+        from pathlib import Path
+        from app.services.win_nav import reveal_in_windows_explorer
+
+        reveal_in_windows_explorer(Path(self._last_export_dir))
+
+    def shutdown(self) -> None:
+        self.cancel_active_export()
+        self._autosave.stop()
+        self.note_edit.close_popups()
 
     def save_state(self) -> str:
         return self._save_state
@@ -1007,11 +1270,16 @@ class WorkspaceInspectorPane(QWidget):
         self.export_refs_btn.setEnabled(can_export)
         self.export_res_btn.setEnabled(can_export)
         if can_export:
+            self.export_refs_btn.setText(f"References ({n})")
+            self.export_res_btn.setText(f"Resources ({n})")
             self.export_refs_btn.setToolTip(_EXPORT_REFS_TIP)
             self.export_res_btn.setToolTip(_EXPORT_RES_TIP)
         else:
+            self.export_refs_btn.setText("References")
+            self.export_res_btn.setText("Resources")
             self.export_refs_btn.setToolTip(_EXPORT_EMPTY_TIP)
             self.export_res_btn.setToolTip(_EXPORT_EMPTY_TIP)
+        self._relayout_export_buttons()
 
     def update_more_fields_summary(self) -> None:
         if not hasattr(self, "more_details"):
@@ -1079,6 +1347,7 @@ class WorkspaceInspectorPane(QWidget):
             )
             self.ws_kind_icon.setToolTip(kind_txt)
             self.update_item_count(count, ws.get("name") or "", is_temp=is_temp)
+            self.update_workflow_badge()
             self.note_edit.close_popups()
             self.note_edit.set_workspace_id(workspace_id)
             self.note_edit.set_canonical_note(ws.get("note") or "")

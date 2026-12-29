@@ -58,6 +58,7 @@ def test_tab_order_and_non_trapping_note_edit(tmp_path: Path) -> None:
         expected_chain = [
             wi.title_edit,
             wi.workflow_btn,
+            wi.insp_more_btn,
             wi.at_link_btn,
             wi.note_edit,
             wi.status_combo,
