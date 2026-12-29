@@ -63,6 +63,7 @@ class AppConfig:
     ws_list_visible: bool = False
     left_panel_visible: bool = True
     explorer_expanded_keys: list[str] = field(default_factory=list)
+    explorer_qa_order: list[str] = field(default_factory=list)
     workspace_panel_visible: bool = True
     right_panel_visible: bool = True
     show_hidden_items: bool = False
@@ -95,6 +96,8 @@ class AppConfig:
             filtered["recent_colors"] = []
         if "explorer_expanded_keys" in filtered and not isinstance(filtered["explorer_expanded_keys"], list):
             filtered["explorer_expanded_keys"] = []
+        if "explorer_qa_order" in filtered and not isinstance(filtered["explorer_qa_order"], list):
+            filtered["explorer_qa_order"] = []
         cfg = cls(**filtered)
         # Migrate legacy default backup paths to the Labelit backup folder
         bk_low = cfg.backup_dir.rstrip("\\/").lower()

@@ -32,6 +32,7 @@ from typing import Callable, Literal
 
 from PySide6.QtCore import (
     QEvent,
+    QMimeData,
     QModelIndex,
     QObject,
     QPoint,
@@ -41,17 +42,21 @@ from PySide6.QtCore import (
     Qt,
     QThreadPool,
     QTimer,
+    QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPen
+from PySide6.QtGui import QColor, QDrag, QFontMetrics, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QPlainTextEdit,
+    QPushButton,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -68,6 +73,7 @@ from app.services.win_nav import (
     CLSID_LINUX,
     CLSID_NETWORK,
     CLSID_THIS_PC,
+    compute_drop_effect,
     fetch_quick_access_pinned,
     fetch_wsl_distros,
     get_drive_icon,
@@ -75,14 +81,21 @@ from app.services.win_nav import (
     get_local_and_mapped_drives,
     get_virtual_shell_icon,
     is_network_or_unc_path,
+    is_same_or_descendant,
     next_new_folder_name,
     open_windows_properties,
     pin_folder_to_quick_access,
+    resolve_collision_path,
     reveal_in_windows_explorer,
     send_folder_to_recycle_bin,
     unpin_folder_from_quick_access,
     validate_windows_folder_name,
 )
+
+_MIME_QA_REORDER = "application/x-labelit-qa-reorder"
+_SPRING_LOAD_MS = 600
+_SPRING_TICK_MS = 100
+_MAX_QA_ORDER = 100
 from app.ui.dialog_base import ask_confirm
 from app.ui.icons import lucide_icon, lucide_pixmap
 from app.ui.theme import theme_colors
@@ -146,7 +159,12 @@ class _InlineRenameEdit(QLineEdit):
 
     def focusOutEvent(self, event) -> None:  # noqa: N802
         super().focusOutEvent(event)
-        if self.isVisible():
+        # Only cancel when user explicitly moves focus elsewhere (ignore window deactivation / repaint)
+        if self.isVisible() and event.reason() in (
+            Qt.FocusReason.MouseFocusReason,
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+        ):
             self.cancel_requested.emit()
 
 _ROLE_PATH = Qt.ItemDataRole.UserRole
@@ -423,6 +441,20 @@ class _ExplorerTreeWidget(QTreeWidget):
         self._hovered_index = QModelIndex()
         self._press_on_chevron = False
         self._suppress_next_click = False
+        self._drag_start_pos: QPoint | None = None
+        self._drop_hover_item: QTreeWidgetItem | None = None
+        self._drop_hover_valid = False
+        self._drop_hover_mode = ""  # "move" | "copy" | ""
+        self._qa_reorder_insert_row: int = -1
+        self._spring_target_item: QTreeWidgetItem | None = None
+        self._spring_progress = 0.0
+        self._spring_timer = QTimer(self)
+        self._spring_timer.setSingleShot(True)
+        self._spring_timer.setInterval(_SPRING_LOAD_MS)
+        self._spring_timer.timeout.connect(self._on_spring_timeout)
+        self._spring_anim_timer = QTimer(self)
+        self._spring_anim_timer.setInterval(_SPRING_TICK_MS)
+        self._spring_anim_timer.timeout.connect(self._on_spring_tick)
         self._typeahead_buf = ""
         self._typeahead_timer = QTimer(self)
         self._typeahead_timer.setSingleShot(True)
@@ -434,10 +466,71 @@ class _ExplorerTreeWidget(QTreeWidget):
         self.setTabKeyNavigation(False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setExpandsOnDoubleClick(False)
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.setAccessibleName("Explorer navigation tree")
         self.setAccessibleDescription(
             "Folders, pinned Quick Access locations, drives, and network shares"
         )
+
+    def _cancel_spring_load(self) -> None:
+        if self._spring_timer.isActive():
+            self._spring_timer.stop()
+        if self._spring_anim_timer.isActive():
+            self._spring_anim_timer.stop()
+        if self._spring_target_item is not None or self._spring_progress != 0.0:
+            self._spring_target_item = None
+            self._spring_progress = 0.0
+            self.viewport().update()
+
+    def _schedule_spring_load(self, item: QTreeWidgetItem | None) -> None:
+        if (
+            item is None
+            or not _is_item_alive(item)
+            or not self._is_expandable_item(item)
+            or item.isExpanded()
+        ):
+            self._cancel_spring_load()
+            return
+        if item is self._spring_target_item and self._spring_timer.isActive():
+            return
+        self._spring_target_item = item
+        self._spring_progress = 0.15
+        self._spring_timer.start()
+        if not self._spring_anim_timer.isActive():
+            self._spring_anim_timer.start()
+        self.viewport().update()
+
+    def _on_spring_tick(self) -> None:
+        if self._spring_target_item is None or not self._spring_timer.isActive():
+            self._spring_anim_timer.stop()
+            return
+        self._spring_progress = min(1.0, self._spring_progress + (_SPRING_TICK_MS / _SPRING_LOAD_MS))
+        self.viewport().update()
+
+    def _on_spring_timeout(self) -> None:
+        item = self._spring_target_item
+        self._cancel_spring_load()
+        if item is not None and _is_item_alive(item) and not item.isExpanded():
+            item.setExpanded(True)
+            self.viewport().update()
+
+    def _clear_drag_feedback(self) -> None:
+        self._cancel_spring_load()
+        changed = (
+            self._drop_hover_item is not None
+            or self._qa_reorder_insert_row != -1
+            or bool(self._drop_hover_mode)
+        )
+        self._drop_hover_item = None
+        self._drop_hover_valid = False
+        self._drop_hover_mode = ""
+        self._qa_reorder_insert_row = -1
+        self.viewport().unsetCursor()
+        if changed:
+            self.viewport().update()
 
     def _clear_typeahead(self) -> None:
         self._typeahead_buf = ""
@@ -560,6 +653,9 @@ class _ExplorerTreeWidget(QTreeWidget):
             if k == Qt.Key.Key_R and m == Qt.KeyboardModifier.ControlModifier:
                 event.accept()
                 return True
+            if k == Qt.Key.Key_F and m == Qt.KeyboardModifier.ControlModifier:
+                event.accept()
+                return True
             if k == Qt.Key.Key_Z and m == Qt.KeyboardModifier.ControlModifier:
                 event.accept()
                 return True
@@ -603,7 +699,14 @@ class _ExplorerTreeWidget(QTreeWidget):
             event.accept()
             return
 
-        # Ctrl+Z -> focus-scoped Undo (rename / pin / unpin only)
+        # Ctrl+F -> open inline tree filter (strictly while tree has focus; never hijacks center Search!)
+        if key == Qt.Key.Key_F and ctrl_only:
+            self._clear_typeahead()
+            self.pane.open_inline_filter()
+            event.accept()
+            return
+
+        # Ctrl+Z -> focus-scoped Undo (rename / pin / unpin / move / QA reorder)
         if key == Qt.Key.Key_Z and ctrl_only:
             self._clear_typeahead()
             self.pane.undo_last_action()
@@ -671,6 +774,10 @@ class _ExplorerTreeWidget(QTreeWidget):
             return
 
         if key == Qt.Key.Key_Escape:
+            if self.pane.is_filter_open():
+                self.pane.close_inline_filter()
+                event.accept()
+                return
             self._clear_typeahead()
             self.setFocus()
             event.accept()
@@ -789,6 +896,15 @@ class _ExplorerTreeWidget(QTreeWidget):
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        # Suppress accidental scroll orb on middle-click over folder rows
+        if event.button() == Qt.MouseButton.MiddleButton:
+            pos = event.position().toPoint()
+            idx = self.indexAt(pos)
+            if idx.isValid():
+                event.accept()
+                return
+            super().mousePressEvent(event)
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
@@ -805,9 +921,11 @@ class _ExplorerTreeWidget(QTreeWidget):
             return
         self._press_on_chevron = False
         self._suppress_next_click = False
+        self._drag_start_pos = pos
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_start_pos = None
         if event.button() == Qt.MouseButton.LeftButton and self._press_on_chevron:
             self._press_on_chevron = False
             event.accept()
@@ -823,14 +941,13 @@ class _ExplorerTreeWidget(QTreeWidget):
         if not idx.isValid():
             super().mouseDoubleClickEvent(event)
             return
+        item = self.itemFromIndex(idx)
         if self._is_chevron_hit(pos, idx):
-            item = self.itemFromIndex(idx)
             if item is not None and self._is_expandable_item(item):
                 item.setExpanded(not item.isExpanded())
                 self.viewport().update()
             event.accept()
             return
-        item = self.itemFromIndex(idx)
         if item is not None and self._is_interactive_item(item) and self._is_expandable_item(item):
             item.setExpanded(not item.isExpanded())
             self.viewport().update()
@@ -839,11 +956,165 @@ class _ExplorerTreeWidget(QTreeWidget):
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        idx = self.indexAt(event.position().toPoint())
+        pos = event.position().toPoint()
+        if (
+            self._drag_start_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (pos - self._drag_start_pos).manhattanLength() >= QApplication.startDragDistance()
+        ):
+            idx = self.indexAt(self._drag_start_pos)
+            item = self.itemFromIndex(idx) if idx.isValid() else None
+            self._drag_start_pos = None
+            if item is not None and _is_item_alive(item):
+                kind = str(item.data(0, _ROLE_KIND) or "")
+                sec = str(item.data(0, _ROLE_SECTION) or "")
+                path_str = str(item.data(0, _ROLE_PATH) or "")
+                if path_str and kind in _ENUMERABLE_KINDS:
+                    mime = QMimeData()
+                    mime.setUrls([QUrl.fromLocalFile(path_str)])
+                    if sec == "qa" and item.parent() is None and kind in ("pinned", "quick_access"):
+                        mime.setData(_MIME_QA_REORDER, _norm_path_key(path_str).encode("utf-8"))
+                    drag = QDrag(self)
+                    drag.setMimeData(mime)
+                    drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+                    self._clear_drag_feedback()
+                    return
+        idx = self.indexAt(pos)
         if idx != self._hovered_index:
             self._hovered_index = idx
             self.viewport().update()
         super().mouseMoveEvent(event)
+
+    def _qa_drop_insert_row(self, pos: QPoint, item: QTreeWidgetItem | None) -> int:
+        """Return insertion row index inside Quick Access block when dragging near an edge, else -1."""
+        sep_idx = self.pane._qa_separator_index()
+        if sep_idx <= 0 or item is None or item.parent() is not None:
+            return -1
+        kind = str(item.data(0, _ROLE_KIND) or "")
+        if kind not in ("pinned", "quick_access"):
+            return -1
+        row_idx = self.indexOfTopLevelItem(item)
+        if row_idx < 0 or row_idx >= sep_idx:
+            return -1
+        vr = self.visualRect(self.indexFromItem(item))
+        if not vr.isValid():
+            return -1
+        rel_y = pos.y() - vr.top()
+        edge = max(5, int(vr.height() * 0.25))
+        if rel_y <= edge:
+            return row_idx
+        if rel_y >= vr.height() - edge:
+            return row_idx + 1
+        return -1
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime.hasFormat(_MIME_QA_REORDER) or mime.hasUrls():
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+
+        # Case 1: Quick Access vertical drag-to-reorder (edge zones show 2px insertion line)
+        if mime.hasFormat(_MIME_QA_REORDER):
+            ins = self._qa_drop_insert_row(pos, item)
+            if ins >= 0:
+                self._cancel_spring_load()
+                self._drop_hover_item = None
+                self._drop_hover_mode = ""
+                self._qa_reorder_insert_row = ins
+                self.viewport().unsetCursor()
+                self.viewport().update()
+                event.setDropAction(Qt.DropAction.MoveAction)
+                event.accept()
+                return
+            self._qa_reorder_insert_row = -1
+
+        # Case 2: Internal or OS Explorer file/folder drop onto a sidebar folder
+        if mime.hasUrls():
+            src_paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+            valid, _reason = self.pane.validate_drop_target(item, src_paths)
+            self._drop_hover_item = item
+            self._drop_hover_valid = valid
+            if valid and item is not None:
+                dest_dir = str(item.data(0, _ROLE_PATH) or "")
+                mods = event.modifiers()
+                mode = compute_drop_effect(
+                    src_paths,
+                    dest_dir,
+                    ctrl=bool(mods & Qt.KeyboardModifier.ControlModifier),
+                    shift=bool(mods & Qt.KeyboardModifier.ShiftModifier),
+                )
+                self._drop_hover_mode = mode
+                self.viewport().unsetCursor()
+                self._schedule_spring_load(item)
+                event.setDropAction(
+                    Qt.DropAction.MoveAction if mode == "move" else Qt.DropAction.CopyAction
+                )
+                event.accept()
+            else:
+                self._drop_hover_mode = ""
+                self._cancel_spring_load()
+                self.viewport().setCursor(Qt.CursorShape.ForbiddenCursor)
+                event.ignore()
+            self.viewport().update()
+            return
+
+        self._clear_drag_feedback()
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._clear_drag_feedback()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        try:
+            # QA drag-to-reorder takes priority when dropped on an edge zone
+            if mime.hasFormat(_MIME_QA_REORDER):
+                ins = self._qa_drop_insert_row(pos, item)
+                if ins >= 0:
+                    key_bytes = bytes(mime.data(_MIME_QA_REORDER))
+                    src_key = key_bytes.decode("utf-8", errors="ignore")
+                    if self.pane.reorder_quick_access(src_key, ins):
+                        event.setDropAction(Qt.DropAction.MoveAction)
+                        event.accept()
+                        return
+
+            if mime.hasUrls():
+                src_paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+                valid, reason = self.pane.validate_drop_target(item, src_paths)
+                if not valid or item is None:
+                    if reason:
+                        self.pane.status_message.emit(reason)
+                    event.ignore()
+                    return
+                dest_dir = str(item.data(0, _ROLE_PATH) or "")
+                mods = event.modifiers()
+                mode = compute_drop_effect(
+                    src_paths,
+                    dest_dir,
+                    ctrl=bool(mods & Qt.KeyboardModifier.ControlModifier),
+                    shift=bool(mods & Qt.KeyboardModifier.ShiftModifier),
+                )
+                ok = self.pane.execute_drop(src_paths, item, mode=mode)
+                if ok:
+                    event.setDropAction(
+                        Qt.DropAction.MoveAction if mode == "move" else Qt.DropAction.CopyAction
+                    )
+                    event.accept()
+                else:
+                    event.ignore()
+                return
+            event.ignore()
+        finally:
+            self._clear_drag_feedback()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         if self._hovered_index.isValid():
@@ -966,13 +1237,37 @@ class _ExplorerTreeWidget(QTreeWidget):
             painter.drawArc(arc_rect, start_angle, 240 * 16)
             painter.restore()
 
-        # 5. Crisp 1px inset keyboard focus ring OR distinct dashed context-menu target outline
+        # 5. Crisp 1px inset keyboard focus ring, context-menu outline, or drop target feedback
+        is_drop_target = item is not None and item is self._drop_hover_item
         is_ctx_target = (
             item is not None
             and item is self.pane._context_target_item
             and item is not self.pane._active_item
         )
-        if is_ctx_target:
+        if is_drop_target:
+            painter.save()
+            if self._drop_hover_valid:
+                tint = QColor(colors["primary"])
+                tint.setAlpha(38)
+                painter.fillRect(row_rect, tint)
+                painter.setPen(QPen(QColor(colors["primary"]), 1))
+                painter.drawRect(row_rect.adjusted(0, 0, -1, -1))
+                if self._drop_hover_mode:
+                    badge_txt = "Move" if self._drop_hover_mode == "move" else "Copy"
+                    fm = QFontMetrics(option.font)
+                    bw = fm.horizontalAdvance(badge_txt) + 10
+                    br = QRect(row_rect.right() - bw - 6, row_rect.top() + 3, bw, max(14, row_rect.height() - 6))
+                    painter.fillRect(br, QColor(colors["primary"]))
+                    painter.setPen(QColor("#FFFFFF"))
+                    painter.drawText(br, int(Qt.AlignmentFlag.AlignCenter), badge_txt)
+            else:
+                tint = QColor(colors["dlg_danger"])
+                tint.setAlpha(36)
+                painter.fillRect(row_rect, tint)
+                painter.setPen(QPen(QColor(colors["dlg_danger"]), 1))
+                painter.drawRect(row_rect.adjusted(0, 0, -1, -1))
+            painter.restore()
+        elif is_ctx_target:
             painter.save()
             pen = QPen(QColor(colors["nav_focus_ring"]), 1, Qt.PenStyle.DashLine)
             painter.setPen(pen)
@@ -983,6 +1278,25 @@ class _ExplorerTreeWidget(QTreeWidget):
             painter.setPen(QPen(QColor(colors["nav_focus_ring"]), 1))
             painter.drawRect(row_rect.adjusted(0, 0, -1, -1))
             painter.restore()
+
+        # 6. Spring-loaded auto-expand progress bar (subtle 2px accent underline)
+        if item is not None and item is self._spring_target_item and self._spring_progress > 0.0:
+            painter.save()
+            pw = max(6, int(row_rect.width() * min(1.0, self._spring_progress)))
+            painter.fillRect(QRect(0, row_rect.bottom() - 2, pw, 2), QColor(colors["primary"]))
+            painter.restore()
+
+        # 7. Crisp 2px horizontal insertion line during Quick Access drag-to-reorder
+        if self._qa_reorder_insert_row >= 0 and not index.parent().isValid():
+            r_idx = index.row()
+            if r_idx == self._qa_reorder_insert_row:
+                painter.save()
+                painter.fillRect(QRect(6, row_rect.top(), max(10, vw - 12), 2), QColor(colors["primary"]))
+                painter.restore()
+            elif r_idx + 1 == self._qa_reorder_insert_row:
+                painter.save()
+                painter.fillRect(QRect(6, row_rect.bottom() - 1, max(10, vw - 12), 2), QColor(colors["primary"]))
+                painter.restore()
 
 
 class _NavLoadSignals(QObject):
@@ -1113,6 +1427,7 @@ class ExplorerNavPane(QWidget):
         *,
         show_hidden_items: bool = False,
         initial_expanded_keys: list[str] | None = None,
+        initial_qa_order: list[str] | None = None,
         dir_lister: Callable[[str], list[tuple[str, str]]] | None = None,
         local_timeout_ms: int = _DEFAULT_LOCAL_TIMEOUT_MS,
         net_timeout_ms: int = _DEFAULT_NET_TIMEOUT_MS,
@@ -1124,6 +1439,8 @@ class ExplorerNavPane(QWidget):
         pin_op_fn: Callable[[Path, bool], tuple[bool, str]] | None = None,
         reveal_fn: Callable[[Path], tuple[bool, str]] | None = None,
         properties_fn: Callable[[Path], tuple[bool, str]] | None = None,
+        move_fn: Callable[[str, str], None] | None = None,
+        copy_fn: Callable[[str, str], None] | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -1141,6 +1458,13 @@ class ExplorerNavPane(QWidget):
         self._pin_op_fn = pin_op_fn
         self._reveal_fn = reveal_fn
         self._properties_fn = properties_fn
+        self._move_fn = move_fn
+        self._copy_fn = copy_fn
+        self._qa_order: list[str] = [
+            _norm_path_key(k) for k in (initial_qa_order or []) if _norm_path_key(k)
+        ][:_MAX_QA_ORDER]
+        self._pending_rename_path: str = ""
+        self._pre_filter_expanded: set[str] | None = None
         self._context_target_item: QTreeWidgetItem | None = None
         self._rename_item: QTreeWidgetItem | None = None
         self._rename_edit: _InlineRenameEdit | None = None
@@ -1225,6 +1549,9 @@ class ExplorerNavPane(QWidget):
             self._refresh_timer.stop()
         if hasattr(self, "_spinner_timer"):
             self._spinner_timer.stop()
+        if hasattr(self, "tree"):
+            self.tree._clear_drag_feedback()
+        self._pre_filter_expanded = None
         for _nk, (_g, t) in list(self._inflight_loads.items()):
             t.stop()
             t.deleteLater()
@@ -1294,11 +1621,62 @@ class ExplorerNavPane(QWidget):
             _walk(self.tree.topLevelItem(i))
         return found
 
+    def get_qa_order(self) -> list[str]:
+        return list(self._qa_order[:_MAX_QA_ORDER])
+
+    def _apply_qa_order(self, rows: list[dict]) -> list[dict]:
+        if not self._qa_order:
+            return rows
+        rank = {k: i for i, k in enumerate(self._qa_order)}
+        tail_start = len(self._qa_order)
+        indexed = [
+            (rank.get(_norm_path_key(str(d.get("path") or "")), tail_start + idx), idx, d)
+            for idx, d in enumerate(rows)
+        ]
+        indexed.sort(key=lambda t: (t[0], t[1]))
+        return [t[2] for t in indexed]
+
+    def _qa_separator_index(self) -> int:
+        for i in range(self.tree.topLevelItemCount()):
+            if str(self.tree.topLevelItem(i).data(0, _ROLE_KIND) or "") == "sep":
+                return i
+        return -1
+
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
         # Keep bottom padding on the layout so QSS repolishes never reset viewport margins to 0
         lay.setContentsMargins(0, 2, 0, 10)
-        lay.setSpacing(0)
+        lay.setSpacing(2)
+
+        # Compact inline Ctrl+F filter bar (hidden by default; zero jump to status bar)
+        self.filter_bar = QFrame(self)
+        self.filter_bar.setObjectName("explorerFilterBar")
+        fb_lay = QHBoxLayout(self.filter_bar)
+        fb_lay.setContentsMargins(6, 2, 4, 2)
+        fb_lay.setSpacing(4)
+        fb_ico = QLabel()
+        fb_ico.setPixmap(lucide_pixmap("search", color=self._colors["muted"], size=12))
+        fb_ico.setFixedSize(14, 14)
+        fb_lay.addWidget(fb_ico)
+        self.filter_edit = QLineEdit(self.filter_bar)
+        self.filter_edit.setPlaceholderText("Filter folders…")
+        self.filter_edit.setFixedHeight(22)
+        self.filter_edit.textChanged.connect(self._apply_inline_filter)
+        self.filter_edit.installEventFilter(self)
+        fb_lay.addWidget(self.filter_edit, 1)
+        self.filter_count_lbl = QLabel("")
+        self.filter_count_lbl.setStyleSheet(f"color: {self._colors['muted']}; font-size: 7.5pt;")
+        fb_lay.addWidget(self.filter_count_lbl)
+        self.filter_close_btn = QPushButton()
+        self.filter_close_btn.setObjectName("explorerHdrBtn")
+        self.filter_close_btn.setIcon(lucide_icon("x", size=12))
+        self.filter_close_btn.setFixedSize(18, 18)
+        self.filter_close_btn.setToolTip("Close filter (Esc)")
+        self.filter_close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.filter_close_btn.clicked.connect(self.close_inline_filter)
+        fb_lay.addWidget(self.filter_close_btn)
+        self.filter_bar.setVisible(False)
+        lay.addWidget(self.filter_bar)
 
         self.tree = _ExplorerTreeWidget(self)
         self.tree.setHeaderHidden(True)
@@ -1316,6 +1694,109 @@ class ExplorerNavPane(QWidget):
         self.tree.itemCollapsed.connect(self._on_item_collapsed)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         lay.addWidget(self.tree, 1)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "filter_edit", None):
+            if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+                event.accept()
+                return True
+            if event.type() == QEvent.Type.KeyPress:
+                if event.key() == Qt.Key.Key_Escape:
+                    self.close_inline_filter()
+                    return True
+                if event.key() == Qt.Key.Key_Down:
+                    self.tree.setFocus()
+                    items = self.tree._visible_interactive_items()
+                    if items:
+                        self.tree._focus_item(items[0])
+                    return True
+        return super().eventFilter(obj, event)
+
+    def is_filter_open(self) -> bool:
+        return hasattr(self, "filter_bar") and self.filter_bar.isVisible()
+
+    def open_inline_filter(self) -> None:
+        if self._pre_filter_expanded is None:
+            self._pre_filter_expanded = self._collect_expanded_keys()
+        self.filter_bar.setVisible(True)
+        self.filter_edit.setFocus()
+        self.filter_edit.selectAll()
+        self._apply_inline_filter(self.filter_edit.text())
+
+    def close_inline_filter(self) -> None:
+        if not self.is_filter_open() and not self.filter_edit.text():
+            return
+        self.filter_edit.blockSignals(True)
+        self.filter_edit.clear()
+        self.filter_edit.blockSignals(False)
+        self.filter_bar.setVisible(False)
+        self.filter_count_lbl.setText("")
+
+        # Unhide every item and restore exact pre-filter expansion state
+        saved_exp = self._pre_filter_expanded
+        self._pre_filter_expanded = None
+
+        def _restore(item: QTreeWidgetItem) -> None:
+            item.setHidden(False)
+            if saved_exp is not None:
+                nk = _item_node_key(item)
+                if nk:
+                    item.setExpanded(nk in saved_exp)
+            for i in range(item.childCount()):
+                _restore(item.child(i))
+
+        self._rebuilding = True
+        try:
+            for i in range(self.tree.topLevelItemCount()):
+                _restore(self.tree.topLevelItem(i))
+        finally:
+            self._rebuilding = False
+        self.tree.setFocus()
+        self.tree.viewport().update()
+
+    def _apply_inline_filter(self, raw_query: str) -> None:
+        q = (raw_query or "").strip().lower()
+        if not q:
+            def _unhide(item: QTreeWidgetItem) -> None:
+                item.setHidden(False)
+                for i in range(item.childCount()):
+                    _unhide(item.child(i))
+
+            for i in range(self.tree.topLevelItemCount()):
+                _unhide(self.tree.topLevelItem(i))
+            self.filter_count_lbl.setText("")
+            return
+
+        matches = 0
+
+        def _filter_node(item: QTreeWidgetItem) -> bool:
+            nonlocal matches
+            kind = str(item.data(0, _ROLE_KIND) or "")
+            if kind in _NON_INTERACTIVE_KINDS or kind == _RETRY_KIND:
+                item.setHidden(True)
+                return False
+            self_match = q in item.text(0).lower()
+            child_match = False
+            for i in range(item.childCount()):
+                if _filter_node(item.child(i)):
+                    child_match = True
+            visible = self_match or child_match
+            item.setHidden(not visible)
+            if self_match:
+                matches += 1
+            if child_match:
+                item.setExpanded(True)
+            return visible
+
+        self._rebuilding = True
+        try:
+            for i in range(self.tree.topLevelItemCount()):
+                _filter_node(self.tree.topLevelItem(i))
+        finally:
+            self._rebuilding = False
+
+        self.filter_count_lbl.setText("No matches" if matches == 0 else str(matches))
+        self.tree.viewport().update()
 
     def refresh_windows_lists(self, *, force_rebuild: bool = False) -> None:
         """Asynchronously refresh Windows Quick Access pinned folders and WSL distros."""
@@ -1494,6 +1975,17 @@ class ExplorerNavPane(QWidget):
                 )
                 if target is not None:
                     self._set_active_item(target)
+
+        # Auto-enter inline rename when a freshly created folder finishes loading
+        if self._pending_rename_path:
+            target_key = _norm_path_key(self._pending_rename_path)
+            for i in range(item.childCount()):
+                child = item.child(i)
+                if _norm_path_key(str(child.data(0, _ROLE_PATH) or "")) == target_key:
+                    self._pending_rename_path = ""
+                    self.tree._focus_item(child)
+                    self.start_inline_rename(child)
+                    break
 
     def _populate_item_with_error(self, item: QTreeWidgetItem, state: str, reason: str) -> None:
         if not _is_item_alive(item):
@@ -1707,9 +2199,9 @@ class ExplorerNavPane(QWidget):
         ]
         if new_sig == old_sig and distros == self._wsl_distros:
             return
-        self._pinned = deduped
+        self._pinned = self._apply_qa_order(deduped)
         self._pinned_keys = {
-            _norm_path_key(d["path"]) for d in deduped if d.get("pinned", True)
+            _norm_path_key(d["path"]) for d in self._pinned if d.get("pinned", True)
         }
         self._wsl_distros = list(distros)
 
@@ -2617,6 +3109,7 @@ class ExplorerNavPane(QWidget):
             return None
         pkey = _norm_path_key(str(parent_path))
         self._children_cache.pop(pkey, None)
+        self._pending_rename_path = str(new_path)
         self.refresh_node(parent_item)
         parent_item.setExpanded(True)
         self.fs_mutated.emit(str(parent_path))
@@ -2810,7 +3303,163 @@ class ExplorerNavPane(QWidget):
                 f"Undid: {'pinned' if was_pinned else 'unpinned'} '{Path(path_str).name}'."
             )
             return True
+        if kind == "qa_reorder":
+            prev_order = list(op.get("prev_order") or [])
+            self._qa_order = list(prev_order[:_MAX_QA_ORDER])
+            if prev_order:
+                self._pinned = self._apply_qa_order(self._pinned)
+            self._reconcile_quick_access_and_linux()
+            self.status_message.emit("Undid Quick Access reorder.")
+            return True
+        if kind == "move":
+            moves = list(op.get("moves") or [])
+            restored = 0
+            touched_parents: set[str] = set()
+            for orig_src, cur_dst in reversed(moves):
+                try:
+                    if Path(orig_src).exists():
+                        continue
+                    if self._move_fn is not None:
+                        self._move_fn(cur_dst, orig_src)
+                    else:
+                        shutil.move(cur_dst, orig_src)
+                    restored += 1
+                    touched_parents.add(str(Path(orig_src).parent))
+                    touched_parents.add(str(Path(cur_dst).parent))
+                except OSError:
+                    continue
+            for pp in touched_parents:
+                pk = _norm_path_key(pp)
+                self._children_cache.pop(pk, None)
+                pit = self._resolve_item_for_path(pp)
+                if pit is not None:
+                    self.refresh_node(pit)
+                self.fs_mutated.emit(pp)
+            if restored:
+                self.status_message.emit(f"Undid move ({restored} item{'s' if restored != 1 else ''}).")
+                return True
+            self.status_message.emit("Could not undo move (destination already exists or unavailable).")
+            return False
         return False
+
+    def validate_drop_target(
+        self,
+        item: QTreeWidgetItem | None,
+        src_paths: list[str],
+    ) -> tuple[bool, str]:
+        """Validate whether `src_paths` may be dropped onto `item` using centralized capabilities."""
+        if item is None or not _is_item_alive(item) or not src_paths:
+            return False, ""
+        caps = self.node_capabilities(item)
+        state = self.node_state(item)
+        if state in ("missing", "offline", "denied") or not caps.open:
+            return False, f"Cannot drop onto '{item.text(0)}' ({state or 'unavailable'})."
+        dest_dir = str(item.data(0, _ROLE_PATH) or "")
+        if not dest_dir:
+            return False, "Invalid destination folder."
+        dest_norm = _norm_path_key(dest_dir)
+        all_same_parent = True
+        for sp in src_paths:
+            if not sp:
+                continue
+            if is_same_or_descendant(dest_dir, sp):
+                return False, "Cannot drop a folder into itself or one of its subfolders."
+            if _norm_path_key(str(Path(sp).parent)) != dest_norm:
+                all_same_parent = False
+        if all_same_parent:
+            return False, "Items are already in this folder."
+        return True, ""
+
+    def execute_drop(
+        self,
+        src_paths: list[str],
+        dest_item: QTreeWidgetItem,
+        *,
+        mode: str = "copy",
+    ) -> bool:
+        """Execute a validated Move or Copy drop with collision protection and Undo support."""
+        dest_dir = Path(str(dest_item.data(0, _ROLE_PATH) or ""))
+        if not str(dest_dir):
+            return False
+        moved_pairs: list[tuple[str, str]] = []
+        done_count = 0
+        renamed_count = 0
+        touched_parents: set[str] = {str(dest_dir)}
+
+        for raw_src in src_paths:
+            src = Path(raw_src)
+            target, was_renamed = resolve_collision_path(dest_dir, src.name)
+            try:
+                if mode == "move":
+                    if self._move_fn is not None:
+                        self._move_fn(str(src), str(target))
+                    else:
+                        shutil.move(str(src), str(target))
+                    moved_pairs.append((str(src), str(target)))
+                    touched_parents.add(str(src.parent))
+                else:
+                    if self._copy_fn is not None:
+                        self._copy_fn(str(src), str(target))
+                    elif src.is_dir():
+                        shutil.copytree(str(src), str(target))
+                    else:
+                        shutil.copy2(str(src), str(target))
+                done_count += 1
+                if was_renamed:
+                    renamed_count += 1
+            except OSError as exc:
+                self.status_message.emit(f"{mode.title()} failed for '{src.name}': {exc}")
+
+        if done_count <= 0:
+            return False
+        if mode == "move" and moved_pairs:
+            self._push_undo({"kind": "move", "moves": moved_pairs})
+
+        for pp in touched_parents:
+            pk = _norm_path_key(pp)
+            self._children_cache.pop(pk, None)
+            pit = self._resolve_item_for_path(pp)
+            if pit is not None and pit.isExpanded():
+                self.refresh_node(pit)
+            self.fs_mutated.emit(pp)
+
+        verb = "Moved" if mode == "move" else "Copied"
+        suffix = f" ({renamed_count} auto-renamed)" if renamed_count else ""
+        self.status_message.emit(
+            f"{verb} {done_count} item{'s' if done_count != 1 else ''} to '{dest_dir.name}'{suffix}."
+        )
+        return True
+
+    def reorder_quick_access(self, src_norm_key: str, insert_row: int) -> bool:
+        """Reorder a top-level Quick Access item cleanly, persist order, and push Undo."""
+        sep_idx = self._qa_separator_index()
+        if sep_idx <= 0:
+            return False
+        cur_keys = [
+            _norm_path_key(str(self.tree.topLevelItem(i).data(0, _ROLE_PATH) or ""))
+            for i in range(sep_idx)
+        ]
+        src_key = _norm_path_key(src_norm_key)
+        if src_key not in cur_keys:
+            return False
+        old_idx = cur_keys.index(src_key)
+        target_idx = max(0, min(sep_idx, int(insert_row)))
+        if target_idx == old_idx or target_idx == old_idx + 1:
+            return False
+
+        prev_order = list(cur_keys)
+        new_keys = list(cur_keys)
+        moved = new_keys.pop(old_idx)
+        if target_idx > old_idx:
+            target_idx -= 1
+        new_keys.insert(target_idx, moved)
+
+        self._qa_order = new_keys[:_MAX_QA_ORDER]
+        self._pinned = self._apply_qa_order(self._pinned)
+        self._reconcile_quick_access_and_linux()
+        self._push_undo({"kind": "qa_reorder", "prev_order": prev_order})
+        self.status_message.emit("Reordered Quick Access.")
+        return True
 
     def build_context_menu(self, item: QTreeWidgetItem | None) -> tuple[QMenu, dict[str, object]]:
         """Build a capability-aware context menu for `item` (or panel menu if empty area)."""

@@ -495,6 +495,54 @@ def open_windows_properties(folder_path: Path) -> tuple[bool, str]:
         return False, f"Could not open Properties: {exc}"
 
 
+def same_volume_root(src_path: str | Path, dest_dir: str | Path) -> bool:
+    """Return True when two Windows paths share the same drive letter or UNC share root."""
+    s_drive = os.path.splitdrive(os.path.abspath(str(src_path)))[0].lower()
+    d_drive = os.path.splitdrive(os.path.abspath(str(dest_dir)))[0].lower()
+    return bool(s_drive and d_drive and s_drive == d_drive)
+
+
+def compute_drop_effect(
+    src_paths: list[str],
+    dest_dir: str,
+    *,
+    ctrl: bool = False,
+    shift: bool = False,
+) -> str:
+    """Windows Explorer drop-effect contract: same-drive=move (Ctrl=copy), cross-drive=copy (Shift=move)."""
+    if ctrl and not shift:
+        return "copy"
+    if shift and not ctrl:
+        return "move"
+    if src_paths and all(same_volume_root(p, dest_dir) for p in src_paths):
+        return "move"
+    return "copy"
+
+
+def is_same_or_descendant(candidate_dir: str, source_path: str) -> bool:
+    """Return True if `candidate_dir` equals `source_path` or sits inside it."""
+    c_norm = os.path.normcase(os.path.normpath(str(candidate_dir or ""))).rstrip("\\/")
+    s_norm = os.path.normcase(os.path.normpath(str(source_path or ""))).rstrip("\\/")
+    if not c_norm or not s_norm:
+        return False
+    return c_norm == s_norm or c_norm.startswith(s_norm + "\\")
+
+
+def resolve_collision_path(dest_dir: Path, name: str) -> tuple[Path, bool]:
+    """Never overwrite silently: return `(target_path, was_renamed)` using 'name (2)' suffix."""
+    cand = dest_dir / name
+    if not cand.exists():
+        return cand, False
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    n = 2
+    while True:
+        alt = dest_dir / f"{stem} ({n}){suffix}"
+        if not alt.exists():
+            return alt, True
+        n += 1
+
+
 def unpin_folder_from_quick_access(folder_path: Path) -> tuple[bool, str]:
     """Ask Windows Shell to unpin `folder_path` from Quick Access."""
     if sys.platform != "win32":

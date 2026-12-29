@@ -699,6 +699,7 @@ class MainWindow(QMainWindow):
             config.library_root,
             show_hidden_items=config.show_hidden_items,
             initial_expanded_keys=config.explorer_expanded_keys,
+            initial_qa_order=config.explorer_qa_order,
         )
         self.nav_pane.folder_selected.connect(self._on_nav_folder_selected)
         self.nav_pane.folder_renamed.connect(self._on_nav_folder_renamed)
@@ -2561,6 +2562,12 @@ class MainWindow(QMainWindow):
         if self.explorer.addr_stack.currentIndex() == 1:
             self.explorer.addr_stack.setCurrentIndex(0)
             return
+        if hasattr(self, "nav_pane") and self.nav_pane.is_renaming():
+            self.nav_pane.cancel_inline_rename()
+            return
+        if hasattr(self, "nav_pane") and self.nav_pane.is_filter_open():
+            self.nav_pane.close_inline_filter()
+            return
         if self.explorer.search_edit.text() or self.explorer._search_active:
             self.explorer._clear_search()
             return
@@ -3482,6 +3489,7 @@ class MainWindow(QMainWindow):
         self.config.more_filters_expanded = self.search_pane.more_filters.is_expanded()
         self.config.left_panel_visible = self.left_panel.isVisible()
         self.config.explorer_expanded_keys = self.nav_pane.get_expanded_keys()
+        self.config.explorer_qa_order = self.nav_pane.get_qa_order()
         self.config.workspace_panel_visible = self.workspace.isVisible()
         self.config.right_panel_visible = self.right_panel.isVisible()
         self.config.active_workspace_id = self.workspace.active_workspace_id()
