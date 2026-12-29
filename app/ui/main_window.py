@@ -698,9 +698,13 @@ class MainWindow(QMainWindow):
             self.thumbnails.win_icons,
             config.library_root,
             show_hidden_items=config.show_hidden_items,
+            initial_expanded_keys=config.explorer_expanded_keys,
         )
         self.nav_pane.folder_selected.connect(self._on_nav_folder_selected)
         self.nav_pane.status_message.connect(self._show_temp_message)
+        self.nav_pane.back_requested.connect(self.nav_back)
+        self.nav_pane.forward_requested.connect(self.nav_forward)
+        self.nav_pane.up_requested.connect(self.explorer.go_up)
 
         self.left_panel = QWidget()
         self.left_panel.setObjectName("sidePanel")
@@ -3447,6 +3451,7 @@ class MainWindow(QMainWindow):
         self.config.ws_more_details_expanded = self.workspace_inspector.more_details.is_expanded()
         self.config.more_filters_expanded = self.search_pane.more_filters.is_expanded()
         self.config.left_panel_visible = self.left_panel.isVisible()
+        self.config.explorer_expanded_keys = self.nav_pane.get_expanded_keys()
         self.config.workspace_panel_visible = self.workspace.isVisible()
         self.config.right_panel_visible = self.right_panel.isVisible()
         self.config.active_workspace_id = self.workspace.active_workspace_id()
