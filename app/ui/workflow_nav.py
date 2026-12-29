@@ -624,10 +624,27 @@ class WorkflowSearchBar(QFrame):
             if k == Qt.Key.Key_Escape:
                 self.close_bar()
                 return True
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                cur_it = self.results.currentItem()
+                if cur_it is None and self.results.count() > 0:
+                    cur_it = self.results.item(0)
+                if cur_it is None or cur_it.flags() == Qt.ItemFlag.NoItemFlags:
+                    # Stay open gracefully on "No matches" row without clearing query
+                    return True
+                self._activate_current()
+                return True
             if k == Qt.Key.Key_Down and self.results.count() > 0:
-                self.results.setCurrentRow(min(self.results.count() - 1, self.results.currentRow() + 1))
+                nxt = self.results.currentRow() + 1
+                while nxt < self.results.count() and self.results.item(nxt).flags() == Qt.ItemFlag.NoItemFlags:
+                    nxt += 1
+                if nxt < self.results.count():
+                    self.results.setCurrentRow(nxt)
                 return True
             if k == Qt.Key.Key_Up and self.results.count() > 0:
-                self.results.setCurrentRow(max(0, self.results.currentRow() - 1))
+                prv = self.results.currentRow() - 1
+                while prv >= 0 and self.results.item(prv).flags() == Qt.ItemFlag.NoItemFlags:
+                    prv -= 1
+                if prv >= 0:
+                    self.results.setCurrentRow(prv)
                 return True
         return super().eventFilter(obj, event)

@@ -2100,7 +2100,7 @@ class WorkflowCanvasPane(QWidget):
 
         self.search_bar = WorkflowSearchBar(self.canvas_host)
         self.search_bar.set_search_provider(self.search_items)
-        self.search_bar.result_activated.connect(self.jump_to_item)
+        self.search_bar.result_activated.connect(self._on_search_result_activated)
         self.search_bar.closed.connect(lambda: self.view.setFocus())
 
         body.addWidget(self.canvas_host, 1)
@@ -2244,7 +2244,11 @@ class WorkflowCanvasPane(QWidget):
 
         self.ep_note_edit = WorkflowMentionNoteEdit()
         self.ep_note_edit.setPlaceholderText("Add handoff note… Type @ to jump-link any item")
-        self.ep_note_edit.set_canvas_providers(self.search_items, self._lookup_canvas_item_title)
+        self.ep_note_edit.set_canvas_providers(
+            self.search_items,
+            self._lookup_canvas_item_title,
+            self._lookup_canvas_item_status,
+        )
         self.ep_note_edit.note_changed.connect(self._on_panel_meta_changed)
         self.ep_note_edit.ref_clicked.connect(self.jump_to_item)
         ep_lay.addWidget(self.ep_note_edit, 1)
@@ -2322,7 +2326,11 @@ class WorkflowCanvasPane(QWidget):
         np_lay.addWidget(np_note_cap)
         self.np_note_edit = WorkflowMentionNoteEdit()
         self.np_note_edit.setPlaceholderText("Write remarks… Type @ to jump-link any item")
-        self.np_note_edit.set_canvas_providers(self.search_items, self._lookup_canvas_item_title)
+        self.np_note_edit.set_canvas_providers(
+            self.search_items,
+            self._lookup_canvas_item_title,
+            self._lookup_canvas_item_status,
+        )
         self.np_note_edit.note_changed.connect(self._on_node_panel_changed)
         self.np_note_edit.ref_clicked.connect(self.jump_to_item)
         np_lay.addWidget(self.np_note_edit, 1)
@@ -3295,6 +3303,30 @@ class WorkflowCanvasPane(QWidget):
             g = self._groups_by_id.get(item_id)
             return g.title() if g is not None else None
         return None
+
+    def _lookup_canvas_item_status(self, kind: str, item_id: str) -> tuple[str, str]:
+        """Lightweight in-memory ref health lookup (zero sync disk/SMB probes)."""
+        if kind == "node":
+            it = self._nodes_by_id.get(item_id)
+            if it is None:
+                return "removed", "Node removed from canvas"
+            if isinstance(it, _FileNodeItem):
+                st = it.health_state()
+                if st == "missing":
+                    return "missing", it.health_reason() or "Missing file on disk"
+                if st == "offline":
+                    why = it.health_reason()
+                    return "offline", (f"Offline network path — {why}" if why else "Offline network path")
+            return "ok", ""
+        if kind == "edge":
+            if item_id not in self._edges_by_id:
+                return "removed", "Connection removed from canvas"
+            return "ok", ""
+        if kind == "group":
+            if item_id not in self._groups_by_id:
+                return "removed", "Group removed from canvas"
+            return "ok", ""
+        return "removed", "Item removed from canvas"
 
     def _refresh_progress_pill(self) -> None:
         total = 0
@@ -4335,6 +4367,10 @@ class WorkflowCanvasPane(QWidget):
                 )
         return results
 
+    def _on_search_result_activated(self, kind: str, item_id: str) -> None:
+        if self.jump_to_item(kind, item_id):
+            self.view.setFocus()
+
     def jump_to_item(self, kind: str, item_id: str) -> bool:
         """Select and smoothly center the canvas on a node, edge, or group."""
         target_pt: QPointF | None = None
@@ -4342,6 +4378,7 @@ class WorkflowCanvasPane(QWidget):
         if kind == "node":
             it = self._nodes_by_id.get(item_id)
             if it is None:
+                self._emit_status_hint(extra="Referenced item is no longer on this canvas")
                 return False
             it.setSelected(True)
             w, h = it.card_size() if hasattr(it, "card_size") else (NODE_W, NODE_H)
@@ -4349,17 +4386,20 @@ class WorkflowCanvasPane(QWidget):
         elif kind == "edge":
             e = self._edges_by_id.get(item_id)
             if e is None:
+                self._emit_status_hint(extra="Referenced connection is no longer on this canvas")
                 return False
             e.setSelected(True)
             target_pt = e._pill_rect.center() if not e._pill_rect.isEmpty() else e.midpoint_scene_pos()
         elif kind == "group":
             g = self._groups_by_id.get(item_id)
             if g is None:
+                self._emit_status_hint(extra="Referenced group is no longer on this canvas")
                 return False
             g.setSelected(True)
             gw, gh = g.size()
             target_pt = g.pos() + QPointF(gw / 2.0, gh / 2.0)
         if target_pt is None:
+            self._emit_status_hint(extra="Referenced item is no longer on this canvas")
             return False
         if self.view.zoom_level() < 0.7:
             self.view.set_zoom(0.9, anchor_center=True)
@@ -6036,6 +6076,11 @@ class WorkflowCanvasPane(QWidget):
         if fi is not None and hasattr(fi, "note_edit"):
             editors.append(fi.note_edit)
         for ed in editors:
+            closer = getattr(ed, "close_popups", None)
+            if callable(closer):
+                if closer():
+                    return True
+                continue
             popup = getattr(ed, "_popup", None)
             if popup is not None and popup.isVisible():
                 popup.hide()

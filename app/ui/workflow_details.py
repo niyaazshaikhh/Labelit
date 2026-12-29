@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -30,12 +30,14 @@ from PySide6.QtGui import (
     QTextDocument,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QTextEdit,
+    QToolTip,
     QWidget,
 )
 
@@ -69,11 +71,14 @@ class WorkflowMentionNoteEdit(QTextEdit):
         self._mention_start: int | None = None
         self._items_provider: Callable[[str], list[dict[str, str]]] | None = None
         self._title_lookup: Callable[[str, str], str | None] | None = None
+        self._status_lookup: Callable[[str, str], tuple[str, str]] | None = None
+        self._last_tooltip_ref: tuple[str, str] | None = None
         self._colors = theme_colors("dark")
         self._link_color = QColor(self._colors["wf_accent"])
         self._placeholder_text = "Write a note… Type @ to link a file, step, arrow, or group"
 
         self.setAcceptRichText(False)
+        self.setTabChangesFocus(True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
 
@@ -92,9 +97,11 @@ class WorkflowMentionNoteEdit(QTextEdit):
         self,
         items_provider: Callable[[str], list[dict[str, str]]],
         title_lookup: Callable[[str, str], str | None] | None = None,
+        status_lookup: Callable[[str, str], tuple[str, str]] | None = None,
     ) -> None:
         self._items_provider = items_provider
         self._title_lookup = title_lookup
+        self._status_lookup = status_lookup
 
     def set_link_color(self, hex_color: str) -> None:
         self._link_color = QColor(hex_color)
@@ -135,12 +142,43 @@ class WorkflowMentionNoteEdit(QTextEdit):
             )
             painter.end()
 
+    def _ref_status(self, kind: str, item_id: str) -> tuple[str, str]:
+        """Return cached (status, tooltip_reason) without any blocking disk or SMB probe."""
+        if callable(self._status_lookup):
+            try:
+                st, why = self._status_lookup(kind, item_id)
+                return str(st or "ok"), str(why or "")
+            except Exception:
+                return "ok", ""
+        if callable(self._title_lookup) and self._title_lookup(kind, item_id) is None:
+            return "removed", f"{kind.title()} removed from canvas"
+        return "ok", ""
+
     def _ref_fmt(self, kind: str, item_id: str) -> QTextCharFormat:
         fmt = QTextCharFormat()
         fmt.setAnchor(True)
         fmt.setAnchorHref(f"{WF_HREF_PREFIX}{kind}:{item_id}")
-        fmt.setForeground(self._link_color)
-        fmt.setFontUnderline(True)
+        st, why = self._ref_status(kind, item_id)
+        if st in ("removed", "missing"):
+            col = QColor(self._colors["wf_status_missing"])
+            fmt.setForeground(col)
+            fmt.setFontUnderline(True)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.WaveUnderline)
+            fmt.setUnderlineColor(col)
+            fmt.setToolTip(why or ("Node removed from canvas" if st == "removed" else "Missing file on disk"))
+        elif st == "offline":
+            col = QColor(self._colors["wf_status_relocated"])
+            fmt.setForeground(col)
+            fmt.setFontUnderline(True)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.WaveUnderline)
+            fmt.setUnderlineColor(col)
+            fmt.setToolTip(why or "Offline network path")
+        else:
+            fmt.setForeground(self._link_color)
+            fmt.setFontUnderline(True)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(self._link_color)
+            fmt.setToolTip("")
         return fmt
 
     def _plain_fmt(self) -> QTextCharFormat:
@@ -148,11 +186,24 @@ class WorkflowMentionNoteEdit(QTextEdit):
         fmt.setAnchor(False)
         fmt.setAnchorHref("")
         fmt.setFontUnderline(False)
+        fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.NoUnderline)
+        fmt.setToolTip("")
         fmt.setForeground(self.palette().text().color())
         return fmt
 
+    def close_popups(self) -> bool:
+        """Hide autocomplete popup & reset active mention state."""
+        was_open = self._popup.isVisible()
+        self._popup.hide()
+        self._mention_start = None
+        if self._last_tooltip_ref is not None:
+            self._last_tooltip_ref = None
+            QToolTip.hideText()
+        return was_open
+
     def load_note(self, text: str) -> None:
         """Load canonical note text silently (without emitting note_changed)."""
+        self.close_popups()
         self._loading = True
         try:
             self.setPlainText(text)
@@ -163,8 +214,7 @@ class WorkflowMentionNoteEdit(QTextEdit):
         """Parse portable `[[wf:kind:id|title]]` tokens into clickable blue `@Name` anchors."""
         prev_loading = self._loading
         self._loading = True
-        self._popup.hide()
-        self._mention_start = None
+        self.close_popups()
         try:
             raw = text or ""
             self.clear()
@@ -242,20 +292,33 @@ class WorkflowMentionNoteEdit(QTextEdit):
             return None
         return cur.block().position() + at_idx, query
 
+    def _popup_bounds(self, global_anchor: QPoint) -> QRect:
+        """Compute safe clamping rect inside top-level window intersected with screen availableGeometry."""
+        top = self.window()
+        win_rect = (
+            QRect(top.mapToGlobal(QPoint(0, 0)), top.size())
+            if top is not None and top.width() > 0 and top.height() > 0
+            else QRect()
+        )
+        scr = QApplication.screenAt(global_anchor) or (top.screen() if top is not None else None) or QApplication.primaryScreen()
+        scr_rect = scr.availableGeometry() if scr is not None else QRect()
+        if not win_rect.isEmpty() and not scr_rect.isEmpty():
+            inter = win_rect.intersected(scr_rect)
+            return inter if inter.width() >= 160 and inter.height() >= 80 else scr_rect
+        return win_rect if not win_rect.isEmpty() else scr_rect
+
     def _update_popup(self) -> None:
         if not callable(self._items_provider):
-            self._popup.hide()
+            self.close_popups()
             return
         info = self._active_mention()
         if info is None:
-            self._popup.hide()
-            self._mention_start = None
+            self.close_popups()
             return
         start_pos, query = info
         matches = self._items_provider(query)
         if not matches:
-            self._popup.hide()
-            self._mention_start = None
+            self.close_popups()
             return
         self._mention_start = start_pos
         self._popup.clear()
@@ -272,8 +335,24 @@ class WorkflowMentionNoteEdit(QTextEdit):
         h = max(28, vis * row_h + 6)
         w = max(220, min(320, self.width()))
         cr = self.cursorRect()
-        g = self.viewport().mapToGlobal(QPoint(cr.x(), cr.bottom() + 4))
-        self._popup.setGeometry(g.x(), g.y(), w, h)
+        below_pt = self.viewport().mapToGlobal(QPoint(cr.x(), cr.bottom() + 4))
+        above_y = self.viewport().mapToGlobal(QPoint(cr.x(), cr.top() - 4)).y() - h
+        bounds = self._popup_bounds(below_pt)
+        x = below_pt.x()
+        y = below_pt.y()
+        if not bounds.isEmpty():
+            pad = 6
+            # Flip left if overflowing right edge, then clamp strictly inside bounds
+            if x + w > bounds.right() - pad:
+                x = max(bounds.left() + pad, bounds.right() - w - pad)
+            if x < bounds.left() + pad:
+                x = bounds.left() + pad
+            # Flip above caret if overflowing bottom edge, then clamp strictly inside bounds
+            if y + h > bounds.bottom() - pad:
+                y = above_y if above_y >= bounds.top() + pad else max(bounds.top() + pad, bounds.bottom() - h - pad)
+            if y < bounds.top() + pad:
+                y = bounds.top() + pad
+        self._popup.setGeometry(x, y, w, h)
         self._popup.setCurrentRow(0)
         self._popup.show()
 
@@ -304,6 +383,25 @@ class WorkflowMentionNoteEdit(QTextEdit):
     def _on_popup_clicked(self, item: QListWidgetItem) -> None:
         self._insert_popup_item(item)
         self.setFocus()
+
+    def focusNextPrevChild(self, next_child: bool) -> bool:  # noqa: N802
+        if self._popup.isVisible():
+            return False
+        return super().focusNextPrevChild(next_child)
+
+    def event(self, ev) -> bool:  # noqa: N802
+        if ev.type() == QEvent.Type.ShortcutOverride and self._popup.isVisible():
+            if ev.key() in (
+                Qt.Key.Key_Escape,
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Tab,
+            ):
+                ev.accept()
+                return True
+        return super().event(ev)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if self._popup.isVisible():
@@ -346,11 +444,37 @@ class WorkflowMentionNoteEdit(QTextEdit):
         return None
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        hit = self._href_at(event.position().toPoint())
+        pos = event.position().toPoint()
+        hit = self._href_at(pos)
         self.viewport().setCursor(
             Qt.CursorShape.PointingHandCursor if hit is not None else Qt.CursorShape.IBeamCursor
         )
+        if hit is not None:
+            st, why = self._ref_status(hit[0], hit[1])
+            tip = ""
+            if st == "removed":
+                tip = why or "Node removed from canvas"
+            elif st == "missing":
+                tip = why or "Missing file on disk"
+            elif st == "offline":
+                tip = why or "Offline network path"
+            if tip:
+                if self._last_tooltip_ref != hit:
+                    self._last_tooltip_ref = hit
+                    QToolTip.showText(self.viewport().mapToGlobal(pos), tip, self.viewport())
+            elif self._last_tooltip_ref is not None:
+                self._last_tooltip_ref = None
+                QToolTip.hideText()
+        elif self._last_tooltip_ref is not None:
+            self._last_tooltip_ref = None
+            QToolTip.hideText()
         super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._last_tooltip_ref is not None:
+            self._last_tooltip_ref = None
+            QToolTip.hideText()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection():
@@ -362,8 +486,12 @@ class WorkflowMentionNoteEdit(QTextEdit):
         super().mouseReleaseEvent(event)
 
     def focusOutEvent(self, event) -> None:  # noqa: N802
-        self._popup.hide()
+        self.close_popups()
         super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.close_popups()
+        super().hideEvent(event)
 
 
 # ----------------------------------------------------------------------
