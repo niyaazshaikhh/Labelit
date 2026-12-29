@@ -35,6 +35,11 @@ class SearchPane(QWidget):
         self.store = store
         self._build_ui()
 
+    def refresh_if_visible(self) -> None:
+        if self.isVisible():
+            self.refresh_filter_choices()
+            self.run_search()
+
     def set_store(self, store: DataStore) -> None:
         self.store = store
         self.refresh_filter_choices()
@@ -77,7 +82,8 @@ class SearchPane(QWidget):
         layout.addLayout(row1)
 
         # Collapsible extra filters
-        self.more_filters = CollapsibleSection("More filters (tag, job, file type, has note)", expanded=False)
+        self.more_filters = CollapsibleSection("More filters", expanded=False)
+        self.more_filters.setToolTip("Filter by tag, job, file type, or notes")
         row2 = QHBoxLayout()
         self.tag_combo = QComboBox()
         self.tag_combo.setMinimumWidth(130)

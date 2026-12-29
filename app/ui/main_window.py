@@ -51,6 +51,7 @@ from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw
 from app.ui.shortcuts import effective_shortcut, normalize_key_seq
 from app.services.thumbnails import ThumbnailService
 from app.ui.animations import animate_opacity, cancel_animation, set_animation_mode
+from app.ui.event_bus import AppEventBus
 from app.ui.explorer_pane import ExplorerPane
 from app.ui.icons import app_window_icon, clear_icon_cache, lucide_icon, lucide_pixmap, set_default_icon_color
 from app.ui.inspector_pane import InspectorPane
@@ -638,6 +639,16 @@ class MainWindow(QMainWindow):
         self._export_check_pending = False
         self._active_export_task: _ExportCheckTask | None = None
         self._last_export_check_ts = 0.0
+        self.bus = AppEventBus(self)
+        self.bus.labels_changed.connect(self._bus_on_labels_changed)
+        self.bus.tags_changed.connect(self._bus_on_tags_changed)
+        self.bus.schema_changed.connect(self._bus_on_schema_changed)
+        self.bus.workspaces_changed.connect(self._bus_on_workspaces_changed)
+        self.bus.active_workspace_changed.connect(self._bus_on_active_workspace_changed)
+        self.bus.jobs_changed.connect(self._bus_on_jobs_changed)
+        self.bus.links_changed.connect(self._bus_on_links_changed)
+        self.bus.exports_changed.connect(self._bus_on_exports_changed)
+        self.bus.folder_fs_changed.connect(self._bus_on_folder_fs_changed)
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
@@ -811,6 +822,7 @@ class MainWindow(QMainWindow):
         self.explorer.back_requested.connect(self.nav_back)
         self.explorer.forward_requested.connect(self.nav_forward)
         self.explorer.refresh_requested.connect(lambda: self._check_exports_in_background(force=True))
+        self.explorer.external_fs_changed.connect(self.bus.folder_fs_changed.emit)
         self.explorer.status_message.connect(self._show_temp_message)
 
         self.workspace.item_selected.connect(self._on_workspace_item_selected)
@@ -1656,8 +1668,7 @@ class MainWindow(QMainWindow):
                 changed = {}
             total = len(changed.get("files") or []) + len(changed.get("screenshots") or [])
             if total > 0:
-                self.workspace.refresh()
-                self.explorer.update_file_statuses()
+                self.bus.exports_changed.emit()
                 self._show_temp_message(
                     f"Removed Done status from {total} item(s) whose export folder was deleted.",
                     6000,
@@ -1682,8 +1693,6 @@ class MainWindow(QMainWindow):
         ):
             return
         res = self.store.delete_tag_suggestion(cleaned)
-        self.workspace_inspector.refresh_tag_suggestions()
-        self.inspector.refresh_tag_suggestions()
         if self.workspace_inspector._workspace_id:
             ws = self.store.get_workspace(self.workspace_inspector._workspace_id)
             if ws is not None:
@@ -1692,6 +1701,7 @@ class MainWindow(QMainWindow):
             frec = self.store.get_file_record(self.inspector._current_file_id)
             if frec is not None:
                 self.inspector.tags_edit.setText(frec.get("style_tags_raw") or "")
+        self.bus.tags_changed.emit()
         self._show_temp_message(
             f"Deleted tag suggestion '{cleaned}' "
             f"({res['files_updated']} file(s), {res['workspaces_updated']} workspace(s) updated).",
@@ -2245,6 +2255,7 @@ class MainWindow(QMainWindow):
         self.workspace.refresh()
         self.autosave_label.setText("✓ Saved")
         self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
+        self.bus.tags_changed.emit()
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _open_item_note_dialog(self, item_type: str, item_id: str) -> None:
@@ -2348,17 +2359,71 @@ class MainWindow(QMainWindow):
     def _on_label_saved(self, path_str: str, status: str, stamp: str) -> None:
         self._last_undo_source = "inspector"
         self.explorer.update_file_status_badge(path_str, status)
-        self.links_pane.refresh()
-        self.search_pane.refresh_filter_choices()
-        self.workspace.refresh()
+        self.bus.labels_changed.emit(path_str)
+        self.bus.tags_changed.emit()
         self.autosave_label.setText("✓ Saved")
         self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
 
     def _on_bulk_updated(self, updated_recs: list[dict]) -> None:
         for rec in updated_recs:
             self.explorer.update_file_status_badge(rec["resolved_path"], rec["status"])
-        self.search_pane.refresh_filter_choices()
-        self.workspace.refresh()
+        self.bus.labels_changed.emit("")
+        self.bus.tags_changed.emit()
+
+    # ---- Central AppEventBus listeners (one source of truth; lazy on hidden views) ----
+
+    def _bus_on_labels_changed(self, _file_id: str) -> None:
+        if not self.is_editor_active():
+            self.workspace.refresh()
+        if self.links_pane.isVisible():
+            self.links_pane.refresh()
+        self.search_pane.refresh_if_visible()
+        self._update_counts(len(self.explorer.selected_file_paths()))
+
+    def _bus_on_tags_changed(self) -> None:
+        self.workspace_inspector.refresh_tag_suggestions()
+        self.inspector.refresh_tag_suggestions()
+        if self.search_pane.isVisible():
+            self.search_pane.refresh_filter_choices()
+
+    def _bus_on_schema_changed(self) -> None:
+        self.inspector.reload_field_schema(reload_current=True)
+        self.workspace_inspector.reload_field_schema(reload_current=True)
+        self.search_pane.refresh_if_visible()
+
+    def _bus_on_workspaces_changed(self) -> None:
+        self.explorer.update_file_statuses()
+        self.search_pane.refresh_if_visible()
+        self._sync_window_title()
+        self._update_counts(len(self.explorer.selected_file_paths()))
+
+    def _bus_on_active_workspace_changed(self, _workspace_id: str) -> None:
+        self.explorer.update_file_statuses()
+        self._sync_window_title()
+
+    def _bus_on_jobs_changed(self) -> None:
+        self.groups_list.refresh()
+        if self.links_pane.isVisible():
+            self.links_pane.refresh()
+        if self.search_pane.isVisible():
+            self.search_pane.refresh_filter_choices()
+            self.search_pane.run_search()
+
+    def _bus_on_links_changed(self, _file_id: str) -> None:
+        if self.links_pane.isVisible():
+            self.links_pane.refresh()
+
+    def _bus_on_exports_changed(self) -> None:
+        if not self.is_editor_active():
+            self.workspace.refresh()
+        self.explorer.update_file_statuses()
+        self.search_pane.refresh_if_visible()
+        self._update_counts(len(self.explorer.selected_file_paths()))
+
+    def _bus_on_folder_fs_changed(self, _folder: str) -> None:
+        if not self.is_editor_active():
+            self.workspace.refresh()
+        self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _record_current_source_before_jump(self) -> None:
         """Upgrade current folder entry to the active file (or push active file/shot) so Back returns to it."""
@@ -2535,8 +2600,7 @@ class MainWindow(QMainWindow):
             if ok_file_ids or ok_shot_ids:
                 self.store.mark_exported_items_done(ok_file_ids, ok_shot_ids)
                 self.store.record_export(str(res.bundle_dir), res.mode, ok_file_ids, ok_shot_ids)
-                self.workspace.refresh()
-                self.explorer.update_file_statuses()
+                self.bus.exports_changed.emit()
         self._show_temp_message(f"Saved prompt folder: {res.bundle_dir}", 8000)
 
         included_outputs = ["prompt.md"]
@@ -2601,9 +2665,7 @@ class MainWindow(QMainWindow):
         self._switch_center_view(1)
 
     def _refresh_groups_everywhere(self) -> None:
-        self.groups_list.refresh()
-        self.links_pane.refresh()
-        self.search_pane.refresh_filter_choices()
+        self.bus.jobs_changed.emit()
 
     def _add_paths_to_job_dialog(self, paths: list[Path]) -> None:
         if not paths:
@@ -2785,8 +2847,7 @@ class MainWindow(QMainWindow):
         self.workspace_inspector.flush_save()
         self.inspector.flush_save()
         LabelEditorDialog(self.store, parent=self).exec()
-        self.inspector.reload_field_schema(reload_current=True)
-        self.workspace_inspector.reload_field_schema(reload_current=True)
+        self.bus.schema_changed.emit()
         self._show_temp_message("Label panel updated.")
 
     def _open_settings_backups(self) -> None:

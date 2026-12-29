@@ -8,7 +8,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QEvent, QMimeData, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import QDir, QEvent, QFileSystemWatcher, QMimeData, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -299,6 +299,7 @@ class ExplorerPane(QWidget):
     back_requested = Signal()
     forward_requested = Signal()
     refresh_requested = Signal()
+    external_fs_changed = Signal(str)  # folder path changed in Windows Explorer
     status_message = Signal(str)
 
     def __init__(
@@ -344,6 +345,14 @@ class ExplorerPane(QWidget):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(180)
         self._search_timer.timeout.connect(self._start_subfolder_search)
+        # Debounced live watcher so renames/moves/deletes in Windows Explorer appear automatically
+        self._fs_watcher = QFileSystemWatcher(self)
+        self._fs_watcher.directoryChanged.connect(self._on_fs_dir_changed)
+        self._fs_debounce = QTimer(self)
+        self._fs_debounce.setSingleShot(True)
+        self._fs_debounce.setInterval(350)
+        self._fs_debounce.timeout.connect(self._handle_external_fs_change)
+        self._fs_changed_path: str = ""
 
         self._build_ui()
         self.navigate_to(initial_folder)
@@ -679,9 +688,32 @@ class ExplorerPane(QWidget):
         self.addr_stack.setCurrentIndex(0)
         # Refresh file list FIRST so it never lags behind the address bar even on slow SMB drives
         self.refresh()
+        self._watch_current_folder(resolved)
         self._sync_tree_to(resolved)
         self.selection_changed.emit([])
         self.folder_changed.emit(resolved)
+
+    def _watch_current_folder(self, folder: str) -> None:
+        try:
+            old_dirs = self._fs_watcher.directories()
+            if old_dirs:
+                self._fs_watcher.removePaths(old_dirs)
+            if folder and os.path.isdir(folder):
+                self._fs_watcher.addPath(folder)
+        except OSError:
+            pass
+
+    def _on_fs_dir_changed(self, path: str) -> None:
+        self._fs_changed_path = path
+        self._fs_debounce.start()
+
+    def _handle_external_fs_change(self) -> None:
+        if not self._current_folder:
+            return
+        # Re-read folder contents without clobbering an active recursive search query
+        if not self.search_edit.text().strip():
+            self.refresh()
+        self.external_fs_changed.emit(self._current_folder)
 
     def _sync_tree_to(self, path_str: str) -> None:
         """Expand ancestors and highlight `path_str` in the left folder tree.

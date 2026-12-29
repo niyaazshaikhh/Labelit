@@ -207,3 +207,9 @@ See [LABELS_SCHEMA.md](LABELS_SCHEMA.md) for the draft `labels.jsonl` export con
 - **Phase 4:** Export bundles to `output/<date>_<name>/` (`report.pdf`, `labels.jsonl`, `images/`, optional `files/` copies with size preview) + verification.
 - **Phase 5:** Old-file (2019) dry run + CorelDRAW `corel_worker.exe` with PID tracking, background page/object indexing, object overlay clicking, `needs_review` flagging on hash change.
 - **Phase 6:** Polish, keyboard shortcuts, more previews (`pypdfium2`), double-click Windows launcher.
+
+## Standing App-Wide Rules (Icons First & Always in Sync)
+1. **ICONS FIRST:** Use a clear icon, badge, or thumbnail whenever it says enough, with a descriptive tooltip (including shortcut). Keep clear words on export, delete, warnings, errors, and field names.
+2. **ALWAYS IN SYNC:** Any change must appear everywhere at once without manual refresh or restart — status, names, notes, tags, custom fields, workspaces, jobs, `@` links, counts, title bar, and files renamed, moved, or deleted in Windows Explorer.
+   - Route broadcasts through one shared `AppEventBus` (`app/ui/event_bus.py`) so every view listens to one source of truth instead of keeping stale copies.
+   - Coalesce/debounce refreshes (and refresh hidden views lazily when shown) so typing and large folders stay instant.

@@ -155,7 +155,7 @@ class LinksPane(QWidget):
         self.groups_list.itemDoubleClicked.connect(self._open_group_item)
         jg_lay.addWidget(self.groups_list)
         jg_btns = QHBoxLayout()
-        self.add_to_grp_btn = QPushButton("Add to Job / Group")
+        self.add_to_grp_btn = QPushButton("Add to Job")
         self.add_to_grp_btn.setIcon(lucide_icon("briefcase", size=13))
         self.add_to_grp_btn.setToolTip("Add this file to a Job or Group")
         self.add_to_grp_btn.clicked.connect(self._add_to_group)
@@ -251,11 +251,13 @@ class LinksPane(QWidget):
             tip.setFlags(Qt.ItemFlag.NoItemFlags)
             self.groups_list.addItem(tip)
         for g in groups:
-            kind = "Job" if g["kind"] == "job" else "Group"
+            is_job = g["kind"] == "job"
             step = JOB_STEP_LABEL_MAP.get(g.get("step_role") or "", "")
-            step_txt = f"  [{step}]" if step and step != "Unassigned" else ""
-            item = QListWidgetItem(f"[{kind}] {g['name']}{step_txt}")
+            step_txt = f"  ·  {step}" if step and step != "Unassigned" else ""
+            ic = lucide_icon("briefcase" if is_job else "layers", color="#4DAAFC" if is_job else "#8B8B8B", size=13)
+            item = QListWidgetItem(ic, f"{g['name']}{step_txt}")
             item.setData(Qt.ItemDataRole.UserRole, g["id"])
+            item.setToolTip(f"{'Job' if is_job else 'Group'}{step_txt}")
             self.groups_list.addItem(item)
 
         # Links

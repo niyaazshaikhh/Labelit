@@ -53,11 +53,13 @@ class GroupsListPane(QWidget):
         layout.setSpacing(6)
 
         btn_row = QHBoxLayout()
-        new_job_btn = QPushButton("+ Job")
+        new_job_btn = QPushButton("Job")
         new_job_btn.setObjectName("primaryBtn")
+        new_job_btn.setIcon(lucide_icon("briefcase", color="#FFFFFF", size=13))
         new_job_btn.setToolTip("Create a multi-file job (design, Dai, Punch, Sheet, confirmed)")
         new_job_btn.clicked.connect(lambda: self._create("job"))
-        new_grp_btn = QPushButton("+ Group")
+        new_grp_btn = QPushButton("Group")
+        new_grp_btn.setIcon(lucide_icon("layers", size=13))
         new_grp_btn.setToolTip("Create a named group of files")
         new_grp_btn.clicked.connect(lambda: self._create("group"))
         btn_row.addWidget(new_job_btn)
@@ -79,12 +81,16 @@ class GroupsListPane(QWidget):
             self.list_widget.addItem(tip)
             return
         for g in g_rows:
-            kind_lbl = "Job" if g["kind"] == "job" else "Group"
-            text = f"[{kind_lbl}] {g['name']}  ({g['member_count']})"
-            item = QListWidgetItem(text)
+            is_job = g["kind"] == "job"
+            ic = lucide_icon("briefcase" if is_job else "layers", color="#4DAAFC" if is_job else "#8B8B8B", size=13)
+            item = QListWidgetItem(ic, f"{g['name']}  ({g['member_count']})")
             item.setData(Qt.ItemDataRole.UserRole, g["id"])
+            kind_lbl = "Job" if is_job else "Group"
+            tip_lines = [f"{kind_lbl} · {g['member_count']} file(s)"]
             if g["client_brand"]:
-                item.setToolTip(f"Brand: {g['client_brand']}\nStatus: {g['status']}")
+                tip_lines.append(f"Brand: {g['client_brand']}")
+            tip_lines.append(f"Status: {g['status']}")
+            item.setToolTip("\n".join(tip_lines))
             self.list_widget.addItem(item)
             if g["id"] == current_id:
                 self.list_widget.setCurrentItem(item)
@@ -164,14 +170,21 @@ class JobBoardPane(QWidget):
         hdr.addStretch()
 
         self.open_ws_btn = QPushButton("Open in Workspace")
+        self.open_ws_btn.setIcon(lucide_icon("external-link", size=13))
         self.open_ws_btn.setToolTip("Open all files from this Job/Group inside a Workspace")
         self.open_ws_btn.clicked.connect(self._open_in_workspace)
-        self.add_sel_btn = QPushButton("+ Add Selected Files")
+        self.add_sel_btn = QPushButton("Add Selected")
         self.add_sel_btn.setObjectName("primaryBtn")
+        self.add_sel_btn.setIcon(lucide_icon("plus", color="#FFFFFF", size=13))
+        self.add_sel_btn.setToolTip("Add currently selected Files into this Job/Group")
         self.add_sel_btn.clicked.connect(self._add_explorer_selection)
-        self.browse_btn = QPushButton("+ Browse Files...")
+        self.browse_btn = QPushButton("Browse…")
+        self.browse_btn.setIcon(lucide_icon("folder-open", size=13))
+        self.browse_btn.setToolTip("Pick files from any folder")
         self.browse_btn.clicked.connect(self._browse_and_add)
         self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setIcon(lucide_icon("trash", size=13))
+        self.delete_btn.setToolTip("Delete this Job/Group (keeps original files and labels)")
         self.delete_btn.clicked.connect(self._delete_current)
         hdr.addWidget(self.open_ws_btn)
         hdr.addWidget(self.add_sel_btn)
