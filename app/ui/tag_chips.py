@@ -1,16 +1,17 @@
-"""Reusable clickable Style Tags editor with removable chips and tag suggestions."""
+"""Reusable clickable Style Tags editor with filled applied pills, ranked suggestion chips, hover hide & Backspace removal."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QStringListModel, Qt, Signal
+from PySide6.QtCore import QEvent, QStringListModel, Qt, Signal
 from PySide6.QtWidgets import (
     QCompleter,
+    QFrame,
     QHBoxLayout,
-    QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -33,33 +34,102 @@ def _parse_tags(raw: str) -> list[str]:
     return out
 
 
+class _SuggestionChip(QFrame):
+    """Outlined '+ tag' chip with a subtle hover '×' to hide junk suggestions."""
+
+    add_clicked = Signal(str)
+    hide_clicked = Signal(str)
+    menu_requested = Signal(object, object, str)  # (widget, pos, tag)
+
+    def __init__(self, tag: str, count: int = 0, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.tag = tag
+        self._count = int(count or 0)
+        self.setObjectName("tagSuggestChip")
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(20)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.setStyleSheet(
+            "QFrame#tagSuggestChip { background-color: transparent; border: 1px solid #3C3C3C; "
+            "border-radius: 10px; }"
+            "QFrame#tagSuggestChip:hover { background-color: #262A2E; border-color: #0078D4; }"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 0, 3, 0)
+        lay.setSpacing(2)
+
+        tip = f"Click to add '{tag}'"
+        if self._count > 0:
+            tip += f" (used {self._count}×)"
+        tip += " · Right-click or × to hide suggestion"
+
+        self.add_btn = QPushButton(f"+ {tag}")
+        self.add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_btn.setToolTip(tip)
+        self.add_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #B8B8B8; "
+            "font-size: 7.2pt; padding: 0px 2px 0px 0px; min-height: 16px; min-width: 0px; }"
+            "QPushButton:hover { color: #FFFFFF; }"
+        )
+        self.add_btn.clicked.connect(lambda: self.add_clicked.emit(self.tag))
+        lay.addWidget(self.add_btn)
+
+        self.hide_btn = QToolButton()
+        self.hide_btn.setText("×")
+        self.hide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide_btn.setFixedSize(13, 13)
+        self.hide_btn.setToolTip(f"Hide suggestion '{tag}' (keeps applied tags)")
+        self.hide_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; color: #787878; "
+            "font-size: 8.5pt; padding: 0px; min-width: 13px; max-width: 13px; "
+            "min-height: 13px; max-height: 13px; border-radius: 6px; }"
+            "QToolButton:hover { color: #FFFFFF; background-color: #9E2B25; }"
+        )
+        self.hide_btn.setVisible(False)
+        self.hide_btn.clicked.connect(lambda: self.hide_clicked.emit(self.tag))
+        lay.addWidget(self.hide_btn)
+
+        self.customContextMenuRequested.connect(lambda pos: self.menu_requested.emit(self, pos, self.tag))
+        self.adjustSize()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hide_btn.setVisible(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hide_btn.setVisible(False)
+        super().leaveEvent(event)
+
+
 class TagChipsEditor(QWidget):
-    """Editable Style Tags field: selected removable chips + input + clickable suggestion chips."""
+    """Editable Style Tags field: filled applied pills + input + ranked outlined suggestion chips."""
 
     tags_changed = Signal(str)
     suggestion_deleted = Signal(str)
+    manage_tags_requested = Signal()
 
     def __init__(self, placeholder: str = "e.g. minimal, foil", parent: QWidget | None = None):
         super().__init__(parent)
         self._tags: list[str] = []
-        self._suggestions: list[str] = []
+        self._suggestions: list[tuple[str, int]] = []  # (name, usage_count)
         self._loading = False
-        self._max_suggestion_chips = 12
+        self._max_suggestion_chips = 8
+        self._suggestions_expanded = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(4)
 
-        # Selected tag chips row (hidden when empty)
+        # Applied tag pills row (filled accent pills clearly distinct from suggestions)
         self.selected_holder = QWidget()
         self.selected_flow = FlowLayout(self.selected_holder, margin=0, h_spacing=4, v_spacing=4)
         self.selected_holder.setVisible(False)
         outer.addWidget(self.selected_holder)
 
-        # Input box with autocomplete from earlier tags
+        # Input box with autocomplete from earlier tags (never commits partial prefixes!)
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText(placeholder)
-        self.input_edit.setToolTip("Type a tag and press Enter or comma to add")
+        self.input_edit.setToolTip("Type a tag and press Enter or comma · Backspace removes last pill")
         self._model = QStringListModel([], self)
         self._completer = QCompleter(self._model, self)
         self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -71,18 +141,26 @@ class TagChipsEditor(QWidget):
         self.input_edit.returnPressed.connect(self._commit_input)
         self.input_edit.editingFinished.connect(self._on_editing_finished)
         self.input_edit.textChanged.connect(self._on_input_text_changed)
+        self.input_edit.installEventFilter(self)
         outer.addWidget(self.input_edit)
 
-        # Clickable suggestion chips from earlier tags
+        # Ranked outlined suggestion chips row below
         self.suggest_holder = QWidget()
-        s_outer = QHBoxLayout(self.suggest_holder)
+        s_outer = QVBoxLayout(self.suggest_holder)
         s_outer.setContentsMargins(0, 0, 0, 0)
-        s_outer.setSpacing(4)
+        s_outer.setSpacing(2)
         self.suggest_chips_wrap = QWidget()
         self.suggest_flow = FlowLayout(self.suggest_chips_wrap, margin=0, h_spacing=4, v_spacing=3)
-        s_outer.addWidget(self.suggest_chips_wrap, 1)
+        s_outer.addWidget(self.suggest_chips_wrap)
         self.suggest_holder.setVisible(False)
         outer.addWidget(self.suggest_holder)
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        if obj is self.input_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Backspace and not self.input_edit.text() and self._tags:
+                self.remove_tag(self._tags[-1])
+                return True
+        return super().eventFilter(obj, event)
 
     def setPlaceholderText(self, text: str) -> None:  # noqa: N802
         self.input_edit.setPlaceholderText(text)
@@ -119,18 +197,28 @@ class TagChipsEditor(QWidget):
         finally:
             self._loading = False
 
-    def set_suggestions(self, tags: list[str]) -> None:
-        cleaned: list[str] = []
+    def set_suggestions(self, tags: list) -> None:
+        """Accept `list[str]` or `list[dict]` (`{'name': str, 'count': int}`), deduped case-insensitively."""
+        cleaned: list[tuple[str, int]] = []
         seen: set[str] = set()
-        for t in tags:
-            val = " ".join(str(t).split()).strip()
+        for entry in tags:
+            if isinstance(entry, dict):
+                raw_name = str(entry.get("name") or "")
+                cnt = int(entry.get("count") or 0)
+            else:
+                raw_name = str(entry)
+                cnt = 0
+            val = " ".join(raw_name.split()).strip()
             if not val or val.lower() in seen:
                 continue
             seen.add(val.lower())
-            cleaned.append(val)
+            cleaned.append((val, cnt))
         self._suggestions = cleaned
-        self._model.setStringList(cleaned)
+        self._model.setStringList([name for name, _cnt in cleaned])
         self._rebuild_chips()
+
+    def suggestion_names(self) -> list[str]:
+        return [name for name, _cnt in self._suggestions]
 
     def add_tag(self, raw_tag: str) -> bool:
         added = False
@@ -154,6 +242,10 @@ class TagChipsEditor(QWidget):
             self._rebuild_chips()
             if not self._loading:
                 self.tags_changed.emit(self.text())
+
+    def _toggle_suggestions_expanded(self) -> None:
+        self._suggestions_expanded = not self._suggestions_expanded
+        self._rebuild_chips()
 
     def _on_completer_picked(self, val: str) -> None:
         self._loading = True
@@ -217,8 +309,9 @@ class TagChipsEditor(QWidget):
         self._clear_flow(self.selected_flow)
         for tag in self._tags:
             chip = QPushButton(f"{tag}  ×")
+            chip.setObjectName("tagAppliedPill")
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip(f"Click to remove '{tag}'")
+            chip.setToolTip(f"Applied tag '{tag}' — click to remove")
             chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             chip.setFixedHeight(21)
             chip.setStyleSheet(
@@ -232,38 +325,48 @@ class TagChipsEditor(QWidget):
             self.selected_flow.addWidget(chip)
         self.selected_holder.setVisible(bool(self._tags))
 
-        # Suggestion chips = earlier tags not yet selected
+        # Ranked outlined suggestion chips = unused tags not yet applied
         self._clear_flow(self.suggest_flow)
         selected_low = {t.lower() for t in self._tags}
-        avail = [t for t in self._suggestions if t.lower() not in selected_low][: self._max_suggestion_chips]
-        for s_tag in avail:
-            s_chip = QPushButton(f"+ {s_tag}")
-            s_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            s_chip.setToolTip(f"Click to add '{s_tag}' · Right-click to delete suggestion")
-            s_chip.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            s_chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            s_chip.setFixedHeight(20)
-            s_chip.setStyleSheet(
-                "QPushButton { background-color: #252526; color: #BBBBBB; "
-                "border: 1px solid #3C3C3C; border-radius: 10px; "
-                "padding: 0px 7px; font-size: 7.2pt; min-width: 0px; }"
-                "QPushButton:hover { background-color: #04395E; border-color: #0078D4; color: #FFFFFF; }"
+        avail_all = [(t, c) for t, c in self._suggestions if t.lower() not in selected_low]
+        overflow = max(0, len(avail_all) - self._max_suggestion_chips)
+        shown = avail_all if self._suggestions_expanded else avail_all[: self._max_suggestion_chips]
+        for s_tag, s_cnt in shown:
+            chip_w = _SuggestionChip(s_tag, s_cnt)
+            chip_w.add_clicked.connect(self.add_tag)
+            chip_w.hide_clicked.connect(self.suggestion_deleted.emit)
+            chip_w.menu_requested.connect(self._show_suggestion_menu)
+            self.suggest_flow.addWidget(chip_w)
+
+        if overflow > 0:
+            lbl = "Show less" if self._suggestions_expanded else f"+{overflow} more"
+            self.more_toggle_btn = QPushButton(lbl)
+            self.more_toggle_btn.setObjectName("tagMoreToggleBtn")
+            self.more_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.more_toggle_btn.setFixedHeight(20)
+            self.more_toggle_btn.setStyleSheet(
+                "QPushButton { background: transparent; color: #4FC1FF; border: none; "
+                "font-size: 7.2pt; font-weight: 600; padding: 0px 4px; min-width: 0px; }"
+                "QPushButton:hover { color: #FFFFFF; text-decoration: underline; }"
             )
-            s_chip.adjustSize()
-            s_chip.clicked.connect(lambda _c=False, t=s_tag: self.add_tag(t))
-            s_chip.customContextMenuRequested.connect(
-                lambda pos, btn=s_chip, t=s_tag: self._show_suggestion_menu(btn, pos, t)
-            )
-            self.suggest_flow.addWidget(s_chip)
-        self.suggest_holder.setVisible(bool(avail))
+            self.more_toggle_btn.clicked.connect(self._toggle_suggestions_expanded)
+            self.suggest_flow.addWidget(self.more_toggle_btn)
+        else:
+            self.more_toggle_btn = None
+
+        self.suggest_holder.setVisible(bool(avail_all))
         self._sync_chip_heights()
 
-    def _show_suggestion_menu(self, btn: QPushButton, pos, tag: str) -> None:
-        menu = QMenu(btn)
+    def _show_suggestion_menu(self, widget: QWidget, pos, tag: str) -> None:
+        menu = QMenu(widget)
         act_add = menu.addAction(lucide_icon("plus", size=13), f"Add '{tag}'")
-        act_del = menu.addAction(lucide_icon("trash", size=13), f"Delete suggestion '{tag}'")
-        chosen = menu.exec(btn.mapToGlobal(pos))
-        if chosen == act_add:
+        act_hide = menu.addAction(lucide_icon("eye-off", size=13), f"Hide / Remove Suggestion '{tag}'")
+        menu.addSeparator()
+        act_manage = menu.addAction(lucide_icon("sliders-horizontal", size=13), "Manage Tags…")
+        chosen = menu.exec(widget.mapToGlobal(pos))
+        if chosen is act_add:
             self.add_tag(tag)
-        elif chosen == act_del:
+        elif chosen is act_hide:
             self.suggestion_deleted.emit(tag)
+        elif chosen is act_manage:
+            self.manage_tags_requested.emit()

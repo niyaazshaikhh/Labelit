@@ -594,42 +594,116 @@ class DataStore:
                 (file_id, tag_id),
             )
 
-    def list_all_tags(self) -> list[str]:
-        counts: dict[str, tuple[str, int]] = {}
+    def _ensure_hidden_tags_table(self) -> None:
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS hidden_tag_suggestions ("
+            "tag_key TEXT PRIMARY KEY, "
+            "tag_name TEXT NOT NULL, "
+            "hidden_at TEXT NOT NULL"
+            ")"
+        )
+
+    def _hidden_tag_keys(self) -> set[str]:
+        self._ensure_hidden_tags_table()
+        rows = self.conn.execute("SELECT tag_key FROM hidden_tag_suggestions").fetchall()
+        return {str(r["tag_key"]) for r in rows}
+
+    def list_tag_stats(self, *, include_hidden: bool = False) -> list[dict[str, Any]]:
+        """Return deduplicated tag stats ranked by usage count desc, then alphabetical."""
+        hidden_keys = self._hidden_tag_keys()
+        stats: dict[str, dict[str, Any]] = {}
         rows = self.conn.execute(
             "SELECT t.name, COUNT(ft.file_id) AS cnt "
             "FROM tags t LEFT JOIN file_tags ft ON ft.tag_id = t.id "
             "GROUP BY t.id"
         ).fetchall()
         for r in rows:
-            name = str(r["name"]).strip()
+            name = " ".join(str(r["name"] or "").split()).strip()
             if not name:
                 continue
-            counts[name.lower()] = (name, int(r["cnt"] or 0))
-        # Also include tags used in workspaces so Style Tags chips suggest them too
+            k = name.lower()
+            fc = int(r["cnt"] or 0)
+            if k in stats:
+                stats[k]["file_count"] += fc
+                stats[k]["count"] += fc
+            else:
+                stats[k] = {
+                    "name": name,
+                    "file_count": fc,
+                    "workspace_count": 0,
+                    "count": fc,
+                    "hidden": k in hidden_keys,
+                }
         ws_rows = self.conn.execute(
             "SELECT style_tags_raw FROM workspaces WHERE TRIM(COALESCE(style_tags_raw, '')) != ''"
         ).fetchall()
         for r in ws_rows:
             for t in self.parse_tags(str(r["style_tags_raw"] or "")):
                 k = t.lower()
-                if k in counts:
-                    counts[k] = (counts[k][0], counts[k][1] + 1)
+                if k in stats:
+                    stats[k]["workspace_count"] += 1
+                    stats[k]["count"] += 1
                 else:
-                    counts[k] = (t, 1)
-        ordered = sorted(counts.values(), key=lambda pair: (-pair[1], pair[0].lower()))
-        return [name for name, _cnt in ordered]
+                    stats[k] = {
+                        "name": t,
+                        "file_count": 0,
+                        "workspace_count": 1,
+                        "count": 1,
+                        "hidden": k in hidden_keys,
+                    }
+        out = [d for d in stats.values() if include_hidden or not d["hidden"]]
+        out.sort(key=lambda d: (-int(d["count"]), d["name"].lower()))
+        return out
 
-    def delete_tag_suggestion(self, tag_name: str) -> dict[str, int]:
-        """Delete a tag from suggestions and strip it from saved file/workspace Style Tags."""
+    def list_all_tags(self, *, include_hidden: bool = False) -> list[str]:
+        return [d["name"] for d in self.list_tag_stats(include_hidden=include_hidden)]
+
+    def hide_tag_suggestion(self, tag_name: str) -> bool:
+        """Hide a tag from suggestions permanently WITHOUT wiping applied tags on files/workspaces."""
+        target = " ".join((tag_name or "").split()).strip()
+        if not target:
+            return False
+        self._ensure_hidden_tags_table()
+        self.conn.execute(
+            "INSERT OR REPLACE INTO hidden_tag_suggestions(tag_key, tag_name, hidden_at) VALUES (?, ?, ?)",
+            (target.lower(), target, utc_now_iso()),
+        )
+        self.conn.commit()
+        return True
+
+    def unhide_tag_suggestion(self, tag_name: str) -> bool:
+        target = " ".join((tag_name or "").split()).strip()
+        if not target:
+            return False
+        self._ensure_hidden_tags_table()
+        cur = self.conn.execute(
+            "DELETE FROM hidden_tag_suggestions WHERE tag_key = ?", (target.lower(),)
+        )
+        self.conn.commit()
+        return int(cur.rowcount or 0) > 0
+
+    def delete_tag_suggestion(self, tag_name: str, *, strip_applied: bool = True) -> dict[str, int]:
+        """Delete a tag from suggestions. When strip_applied=False, applied tags stay intact."""
         target = " ".join((tag_name or "").split()).strip()
         if not target:
             return {"tags_removed": 0, "files_updated": 0, "workspaces_updated": 0}
         low = target.lower()
         now = utc_now_iso()
 
+        if not strip_applied:
+            self.hide_tag_suggestion(target)
+            cur = self.conn.execute("DELETE FROM tags WHERE name = ? COLLATE NOCASE", (target,))
+            self.conn.commit()
+            return {
+                "tags_removed": int(cur.rowcount or 0),
+                "files_updated": 0,
+                "workspaces_updated": 0,
+            }
+
         cur = self.conn.execute("DELETE FROM tags WHERE name = ? COLLATE NOCASE", (target,))
         tags_removed = int(cur.rowcount or 0)
+        self._ensure_hidden_tags_table()
+        self.conn.execute("DELETE FROM hidden_tag_suggestions WHERE tag_key = ?", (low,))
 
         files_updated = 0
         f_rows = self.conn.execute(

@@ -2049,31 +2049,14 @@ class MainWindow(QMainWindow):
         cleaned = " ".join((tag or "").split()).strip()
         if not cleaned:
             return
-        from app.ui.dialog_base import ask_confirm
-
-        if not ask_confirm(
-            self,
-            "Delete Tag Suggestion",
-            f"Delete '{cleaned}' from Style Tags suggestions?\n\n"
-            "This also removes it from any saved file or workspace Style Tags where it appears.",
-            confirm_text="Delete",
-            danger=True,
-        ):
-            return
-        res = self.store.delete_tag_suggestion(cleaned)
-        if self.workspace_inspector._workspace_id:
-            ws = self.store.get_workspace(self.workspace_inspector._workspace_id)
-            if ws is not None:
-                self.workspace_inspector.tags_edit.setText(ws.get("style_tags_raw") or "")
-        if self.inspector._current_file_id:
-            frec = self.store.get_file_record(self.inspector._current_file_id)
-            if frec is not None:
-                self.inspector.tags_edit.setText(frec.get("style_tags_raw") or "")
+        # Non-destructive hide: permanently prunes suggestion without wiping applied tags on workspaces!
+        self.store.hide_tag_suggestion(cleaned)
+        self.workspace_inspector.refresh_tag_suggestions()
+        self.inspector.refresh_tag_suggestions()
         self.bus.tags_changed.emit()
         self._show_temp_message(
-            f"Deleted tag suggestion '{cleaned}' "
-            f"({res['files_updated']} file(s), {res['workspaces_updated']} workspace(s) updated).",
-            5000,
+            f"Hid suggestion '{cleaned}' (applied tags kept intact).",
+            4000,
         )
 
     def _toggle_show_hidden_items(self, checked: bool) -> None:
@@ -2834,6 +2817,11 @@ class MainWindow(QMainWindow):
             return
         if self.workspace.is_filter_open():
             self.workspace.close_inline_filter()
+            return
+        if (
+            hasattr(self, "workspace_inspector")
+            and self.workspace_inspector.close_combo_or_completer_popups()
+        ):
             return
         if (
             hasattr(self, "workspace_inspector")

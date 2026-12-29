@@ -6,9 +6,11 @@ from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDateEdit,
     QDoubleSpinBox,
     QFrame,
@@ -16,10 +18,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -70,13 +75,148 @@ def _field_header(icon_name: str, text: str, help_text: str = "") -> tuple[QWidg
     return wrap, lbl, ico
 
 
+def _attach_clear_action(le: QLineEdit, on_clear) -> QAction:
+    act = le.addAction(lucide_icon("x", color="#9E9E9E", size=12), QLineEdit.ActionPosition.TrailingPosition)
+    act.setToolTip("Clear value")
+    act.setVisible(bool(le.text()))
+    le.textChanged.connect(lambda txt: act.setVisible(bool(txt)))
+    act.triggered.connect(on_clear)
+    return act
+
+
 def _make_editable_combo(placeholder: str = "") -> QComboBox:
     combo = QComboBox()
     combo.setEditable(True)
     combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-    if combo.lineEdit() is not None and placeholder:
-        combo.lineEdit().setPlaceholderText(placeholder)
+    le = combo.lineEdit()
+    if le is not None:
+        if placeholder:
+            le.setPlaceholderText(placeholder)
+        le.setClearButtonEnabled(True)
+        # Replace Qt's faint native dark-mode clear glyph with a crisp theme-matched Lucide × action
+        le.setClearButtonEnabled(False)
+        _attach_clear_action(le, lambda: (combo.setCurrentText(""), le.clear()))
+    completer = QCompleter(combo.model(), combo)
+    completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    completer.setFilterMode(Qt.MatchFlag.MatchContains)
+    if completer.popup() is not None:
+        completer.popup().setObjectName("completerPopup")
+    combo.setCompleter(completer)
     return combo
+
+
+class _ManageTagsDialog(QWidget):
+    """Modal dialog for reviewing usage counts and safely pruning/hiding tag suggestions."""
+
+    def __init__(self, store: DataStore, parent: QWidget | None = None):
+        from PySide6.QtWidgets import QDialog
+
+        self._dlg = QDialog(parent)
+        self._dlg.setWindowTitle("Manage Tag Suggestions")
+        self._dlg.resize(420, 460)
+        self.store = store
+        self.changed = False
+
+        lay = QVBoxLayout(self._dlg)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        info = QLabel("Hide removes suggestions without altering saved tags. Delete Everywhere strips applied tags.")
+        info.setWordWrap(True)
+        info.setObjectName("mutedLabel")
+        info.setStyleSheet("font-size: 8pt;")
+        lay.addWidget(info)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search tags…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self.reload_list)
+        lay.addWidget(self.search_edit)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        lay.addWidget(self.list_widget, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.hide_btn = QPushButton("Hide Selected")
+        self.hide_btn.setObjectName("secondaryBtn")
+        self.hide_btn.clicked.connect(self.hide_selected)
+        btn_row.addWidget(self.hide_btn)
+
+        self.delete_btn = QPushButton("Delete Everywhere…")
+        self.delete_btn.setObjectName("dangerBtn")
+        self.delete_btn.clicked.connect(self.delete_selected_everywhere)
+        btn_row.addWidget(self.delete_btn)
+
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Done")
+        close_btn.setObjectName("primaryBtn")
+        close_btn.clicked.connect(self._dlg.accept)
+        btn_row.addWidget(close_btn)
+        lay.addLayout(btn_row)
+
+        self.reload_list()
+
+    def reload_list(self) -> None:
+        q = self.search_edit.text().strip().lower()
+        self.list_widget.clear()
+        for st in self.store.list_tag_stats(include_hidden=False):
+            name = st["name"]
+            if q and q not in name.lower():
+                continue
+            fc = int(st["file_count"])
+            wc = int(st["workspace_count"])
+            total = int(st["count"])
+            suffix = f"{total} use{'s' if total != 1 else ''}"
+            if fc or wc:
+                suffix += f" ({fc} file{'s' if fc != 1 else ''}, {wc} ws)"
+            it = QListWidgetItem(f"{name}  ·  {suffix}")
+            it.setData(Qt.ItemDataRole.UserRole, st)
+            self.list_widget.addItem(it)
+
+    def _selected_stats(self) -> list[dict]:
+        return [it.data(Qt.ItemDataRole.UserRole) for it in self.list_widget.selectedItems()]
+
+    def hide_selected(self) -> int:
+        chosen = self._selected_stats()
+        if not chosen:
+            return 0
+        for st in chosen:
+            self.store.hide_tag_suggestion(st["name"])
+        self.changed = True
+        self.reload_list()
+        return len(chosen)
+
+    def delete_selected_everywhere(self) -> int:
+        from app.ui.dialog_base import ask_confirm
+
+        chosen = self._selected_stats()
+        if not chosen:
+            return 0
+        total_used = sum(int(st["count"]) for st in chosen)
+        if total_used > 0:
+            names = ", ".join(st["name"] for st in chosen[:4])
+            if len(chosen) > 4:
+                names += f" (+{len(chosen) - 4} more)"
+            if not ask_confirm(
+                self._dlg,
+                "Delete Tags Everywhere",
+                f"Remove {len(chosen)} tag(s) ({names}) from suggestions AND strip them from "
+                f"{total_used} saved file/workspace assignment(s)?",
+                confirm_text="Delete Everywhere",
+                danger=True,
+            ):
+                return 0
+        for st in chosen:
+            self.store.delete_tag_suggestion(st["name"], strip_applied=True)
+        self.changed = True
+        self.reload_list()
+        return len(chosen)
+
+    def exec(self) -> bool:
+        self._dlg.exec()
+        return self.changed
 
 
 def _ensure_combo_option(combo: QComboBox, value: str) -> None:
@@ -248,17 +388,35 @@ class WorkspaceInspectorPane(QWidget):
             _WS_STATUS_TOOLTIP,
         )
         lay.addWidget(self.hdr_ws_status)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(4)
         self.status_combo = QComboBox()
         self.status_combo.setToolTip(_WS_STATUS_TOOLTIP)
         self.status_combo.setAccessibleName("Workspace Status")
-        self.status_combo.currentIndexChanged.connect(self._mark_dirty)
-        lay.addWidget(self.status_combo)
+        self.status_combo.currentIndexChanged.connect(self._on_status_combo_changed)
+        status_row.addWidget(self.status_combo, 1)
+        self.status_clear_btn = QToolButton()
+        self.status_clear_btn.setIcon(lucide_icon("x", color="#9E9E9E", size=12))
+        self.status_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_clear_btn.setFixedSize(22, 22)
+        self.status_clear_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; border-radius: 3px; "
+            "min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px; padding: 0px; }"
+            "QToolButton:hover { background: rgba(255,255,255,0.12); }"
+        )
+        self.status_clear_btn.setToolTip("Reset Workspace Status to Unlabeled")
+        self.status_clear_btn.setVisible(False)
+        self.status_clear_btn.clicked.connect(self.reset_workspace_status)
+        status_row.addWidget(self.status_clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(status_row)
 
         self.hdr_client, self.lbl_client, self.ico_client = _field_header(
             "briefcase", "Client / Brand", "The customer or brand name this design belongs to."
         )
         self.client_edit = QLineEdit()
         self.client_edit.setPlaceholderText("e.g. Demo Studio")
+        self.client_clear_action = _attach_clear_action(self.client_edit, self.client_edit.clear)
         self.client_edit.textChanged.connect(self._mark_dirty)
         lay.addWidget(self.hdr_client)
         lay.addWidget(self.client_edit)
@@ -279,19 +437,19 @@ class WorkspaceInspectorPane(QWidget):
             "tag", "Product", "The product or publication this design is for."
         )
         self.product_combo = _make_editable_combo("e.g. Notebook")
-        self.product_combo.currentTextChanged.connect(self._mark_dirty)
+        self._wire_editable_combo("product", self.product_combo)
 
         self.hdr_design_type, self.lbl_design_type, self.ico_design_type = _field_header(
             "layers", "Design Type", "The type of artwork you are creating."
         )
         self.design_type_combo = _make_editable_combo("e.g. Cover")
-        self.design_type_combo.currentTextChanged.connect(self._mark_dirty)
+        self._wire_editable_combo("design_type", self.design_type_combo)
 
         self.hdr_prod_type, self.lbl_prod_type, self.ico_prod_type = _field_header(
             "sliders-horizontal", "Production", "The printing or cutting process used in production."
         )
         self.prod_type_combo = _make_editable_combo("e.g. Offset")
-        self.prod_type_combo.currentTextChanged.connect(self._mark_dirty)
+        self._wire_editable_combo("production_type", self.prod_type_combo)
 
         self.hdr_approval, self.lbl_approval, self.ico_approval = _field_header(
             "circle-check", "Approval", _APPROVAL_TOOLTIP
@@ -299,14 +457,27 @@ class WorkspaceInspectorPane(QWidget):
         self.approval_combo = _make_editable_combo("e.g. Draft")
         self.approval_combo.setToolTip(_APPROVAL_TOOLTIP)
         self.approval_combo.setAccessibleName("Approval")
-        self.approval_combo.currentTextChanged.connect(self._mark_dirty)
+        self._wire_editable_combo("approval_status", self.approval_combo)
 
         self.hdr_tags, self.lbl_tags, self.ico_tags = _field_header(
             "hash", "Style Tags", "Short keywords to filter and find similar designs later."
         )
+        self.manage_tags_btn = QPushButton("Manage Tags…")
+        self.manage_tags_btn.setObjectName("manageTagsBtn")
+        self.manage_tags_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manage_tags_btn.setToolTip("Review tag usage counts and hide or delete junk suggestions")
+        self.manage_tags_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #4FC1FF; "
+            "font-size: 7.2pt; font-weight: 600; padding: 0px 2px; min-height: 16px; }"
+            "QPushButton:hover { color: #FFFFFF; text-decoration: underline; }"
+        )
+        self.manage_tags_btn.clicked.connect(self.open_manage_tags_dialog)
+        self.hdr_tags.layout().addWidget(self.manage_tags_btn)
+
         self.tags_edit = TagChipsEditor("e.g. minimal, foil")
-        self.tags_edit.tags_changed.connect(self._mark_dirty)
+        self.tags_edit.tags_changed.connect(self._on_tags_changed)
         self.tags_edit.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
+        self.tags_edit.manage_tags_requested.connect(self.open_manage_tags_dialog)
 
         for hdr_w, w in (
             (self.hdr_product, self.product_combo),
@@ -426,6 +597,91 @@ class WorkspaceInspectorPane(QWidget):
         self._install_input_filters()
         self._apply_tab_order()
 
+    def _wire_editable_combo(self, field_key: str, combo: QComboBox) -> None:
+        combo.currentTextChanged.connect(self._mark_dirty)
+        combo.activated.connect(lambda _idx, fk=field_key, c=combo: self._commit_combo_option(fk, c))
+        le = combo.lineEdit()
+        if le is not None:
+            le.returnPressed.connect(lambda fk=field_key, c=combo: self._commit_combo_option(fk, c))
+            le.editingFinished.connect(lambda fk=field_key, c=combo: self._commit_combo_option(fk, c))
+
+    def _commit_combo_option(self, field_key: str, combo: QComboBox) -> None:
+        """Remember dropdown option ONLY on explicit commit (Enter, pick, or blur) — never mid-typing!"""
+        if self._loading:
+            return
+        val = combo.currentText().strip()
+        if val and self.store.remember_field_option(field_key, val):
+            _ensure_combo_option(combo, val)
+
+    def _on_status_combo_changed(self) -> None:
+        if hasattr(self, "status_clear_btn"):
+            self.status_clear_btn.setVisible(str(self.status_combo.currentData() or "unlabeled") != "unlabeled")
+        self._mark_dirty()
+
+    def reset_workspace_status(self) -> None:
+        idx = self.status_combo.findData("unlabeled")
+        if idx >= 0:
+            self.status_combo.setCurrentIndex(idx)
+
+    def _on_tags_changed(self, _text: str = "") -> None:
+        self.update_more_fields_summary()
+        self._mark_dirty()
+
+    def open_manage_tags_dialog(self) -> bool:
+        dlg = _ManageTagsDialog(self.store, self)
+        changed = dlg.exec()
+        if changed:
+            if self._workspace_id:
+                ws = self.store.get_workspace(self._workspace_id)
+                if ws is not None:
+                    self.tags_edit.setText(ws.get("style_tags_raw") or "")
+            self.refresh_tag_suggestions()
+            self.update_more_fields_summary()
+            self.status_message.emit("Updated tag suggestions.")
+        return changed
+
+    def has_open_combo_or_completer_popup(self) -> bool:
+        for combo in (
+            self.status_combo,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+        ):
+            v = combo.view()
+            if v is not None and v.isVisible():
+                return True
+            comp = combo.completer()
+            if comp is not None and comp.popup() is not None and comp.popup().isVisible():
+                return True
+        tcomp = self.tags_edit._completer
+        if tcomp is not None and tcomp.popup() is not None and tcomp.popup().isVisible():
+            return True
+        return False
+
+    def close_combo_or_completer_popups(self) -> bool:
+        closed = False
+        for combo in (
+            self.status_combo,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+        ):
+            v = combo.view()
+            if v is not None and v.isVisible():
+                combo.hidePopup()
+                closed = True
+            comp = combo.completer()
+            if comp is not None and comp.popup() is not None and comp.popup().isVisible():
+                comp.popup().hide()
+                closed = True
+        tcomp = self.tags_edit._completer
+        if tcomp is not None and tcomp.popup() is not None and tcomp.popup().isVisible():
+            tcomp.popup().hide()
+            closed = True
+        return closed
+
     def _insert_at_trigger(self) -> None:
         self.note_edit.insert_at_trigger()
 
@@ -538,6 +794,9 @@ class WorkspaceInspectorPane(QWidget):
             if obj is getattr(self, "title_edit", None) and key == Qt.Key.Key_Escape:
                 event.accept()
                 return True
+            if key == Qt.Key.Key_Escape and self.has_open_combo_or_completer_popup():
+                event.accept()
+                return True
             if obj is getattr(self, "note_edit", None) and self.note_edit._popup.isVisible():
                 if key in (
                     Qt.Key.Key_Escape,
@@ -585,6 +844,8 @@ class WorkspaceInspectorPane(QWidget):
                 return True
             if obj is getattr(self, "title_edit", None) and key == Qt.Key.Key_Escape:
                 self.revert_title_edit()
+                return True
+            if key == Qt.Key.Key_Escape and self.close_combo_or_completer_popups():
                 return True
         return super().eventFilter(obj, event)
 
@@ -714,11 +975,11 @@ class WorkspaceInspectorPane(QWidget):
             self.load_workspace(self._workspace_id)
 
     def refresh_tag_suggestions(self) -> None:
-        tags = self.store.list_all_tags()
-        self.tags_edit.set_suggestions(tags)
+        stats = self.store.list_tag_stats(include_hidden=False)
+        self.tags_edit.set_suggestions(stats)
         for ftype, cw in self._custom_widgets.values():
             if ftype == "tags" and isinstance(cw, TagChipsEditor):
-                cw.set_suggestions(tags)
+                cw.set_suggestions(stats)
 
     def set_link_color(self, color_hex: str) -> None:
         self.note_edit.set_link_color(color_hex)
@@ -824,6 +1085,8 @@ class WorkspaceInspectorPane(QWidget):
             self._update_note_char_count()
             idx = self.status_combo.findData(ws.get("status") or "unlabeled")
             self.status_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            if hasattr(self, "status_clear_btn"):
+                self.status_clear_btn.setVisible(str(self.status_combo.currentData() or "unlabeled") != "unlabeled")
             self.client_edit.setText(ws.get("client_brand") or "")
             self.product_combo.setCurrentText(ws.get("product") or "")
             self.design_type_combo.setCurrentText(ws.get("design_type") or "")
@@ -937,20 +1200,7 @@ class WorkspaceInspectorPane(QWidget):
             self.status_message.emit(f"Save failed: {exc}")
             return False
         self._saved_title = str(ws.get("name") or self._saved_title)
-        # Remember newly typed dropdown choices immediately across restarts & panels
-        for fk, val, combo in (
-            ("product", prod_val, self.product_combo),
-            ("design_type", dt_val, self.design_type_combo),
-            ("production_type", pt_val, self.prod_type_combo),
-            ("approval_status", ap_val, self.approval_combo),
-        ):
-            if val and self.store.remember_field_option(fk, val):
-                _ensure_combo_option(combo, val)
-        for fk, (ftype, cw) in self._custom_widgets.items():
-            if ftype == "dropdown" and isinstance(cw, QComboBox):
-                cval = str(cf_vals.get(fk) or "").strip()
-                if cval and self.store.remember_field_option(fk, cval):
-                    _ensure_combo_option(cw, cval)
+        # Note: dropdown options are recorded ONLY on explicit commit (Enter/pick/blur), never during autosave!
         self.refresh_tag_suggestions()
         self._dirty = False
         self._save_state = "saved"
