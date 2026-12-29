@@ -364,6 +364,14 @@ class _ZoomEventFilter(QObject):
             if key == Qt.Key.Key_0:
                 self.win.dispatch_zoom("reset", use_pointer=False)
                 return True
+            if (
+                key == Qt.Key.Key_S
+                and not (mods & Qt.KeyboardModifier.ShiftModifier)
+                and self.win.is_workflow_active()
+                and self.win._workflow_canvas is not None
+            ):
+                self.win._workflow_canvas.flush_save()
+                return True
             return False
 
         # 2) Ctrl + mouse wheel (skip ScreenshotEditorCanvas & LargePreviewOverlay which anchor zoom themselves)
@@ -1162,7 +1170,7 @@ class MainWindow(QMainWindow):
         self.act_export_res.triggered.connect(lambda: self._save_prompt_bundle("resources"))
         self.act_save_prompt = self.menu_file.addAction("Repeat Last Export")
         self.act_save_prompt.setShortcut(QKeySequence("Ctrl+S"))
-        self.act_save_prompt.triggered.connect(lambda: self._save_prompt_bundle(None))
+        self.act_save_prompt.triggered.connect(self._on_ctrl_s)
         self.act_open_output = self.menu_file.addAction("Open Output Folder")
         self.act_open_output.triggered.connect(self._open_output_folder)
         self.menu_file.addSeparator()
@@ -1831,8 +1839,7 @@ class MainWindow(QMainWindow):
             elif action == "out":
                 z = wc.zoom_out()
             else:
-                wc.fit_to_view()
-                z = wc.view.zoom_level()
+                z = wc.reset_zoom()
             self._show_zoom_badge(f"Canvas {int(round(z * 100))}%")
             return target
         if target == "files":
@@ -2370,6 +2377,7 @@ class MainWindow(QMainWindow):
                 on_open_shortcuts=self._show_shortcuts_dialog,
                 get_export_dir=lambda: self.config.export_dir,
                 on_export_dir_used=self._on_workflow_export_dir_used,
+                open_file_preview=lambda p: self._open_quick_preview(str(p)),
                 minimap_visible=self.config.wf_minimap_visible,
                 parent=self,
             )
@@ -2430,6 +2438,8 @@ class MainWindow(QMainWindow):
         )
         wc.open_for_workspace(ws_id, ws_name)
         self.center_stack.setCurrentWidget(wc)
+        wc.mark_clean_if_no_edits()
+        QTimer.singleShot(0, wc.mark_clean_if_no_edits)
         wc._emit_status_hint()
         self._sync_window_title()
 
@@ -2781,16 +2791,11 @@ class MainWindow(QMainWindow):
             self.shot_editor.close_editor()
             return
         if self.is_workflow_active():
-            if self._workflow_canvas.search_bar.isVisible():
-                self._workflow_canvas.search_bar.close_bar()
+            overlay = getattr(self.inspector, "_large_overlay", None)
+            if overlay is not None and overlay.isVisible():
+                overlay.close_overlay()
                 return
-            if self._workflow_canvas.label_popup.isVisible():
-                self._workflow_canvas.label_popup.cancel()
-                return
-            if self._workflow_canvas.view._wire_active:
-                self._workflow_canvas.view._cancel_wire_drag()
-                return
-            self._workflow_canvas.close_canvas()
+            self._workflow_canvas.handle_escape()
             return
         if self.center_stack.currentIndex() != 0:
             self.return_to_files()
@@ -3411,7 +3416,16 @@ class MainWindow(QMainWindow):
     def _jump_back(self) -> None:
         self.nav_back()
 
+    def _on_ctrl_s(self) -> None:
+        if self.is_workflow_active() and self._workflow_canvas is not None:
+            self._workflow_canvas.flush_save()
+            return
+        self._save_prompt_bundle(None)
+
     def _save_prompt_bundle(self, mode: str | None = None) -> None:
+        if mode is None and self.is_workflow_active() and self._workflow_canvas is not None:
+            self._workflow_canvas.flush_save()
+            return
         from app.services.prompt_export import collect_workspace_prompt_plan, format_bytes
         from app.ui.save_prompt_dialog import SavePromptDialog, run_prompt_export_with_progress
 

@@ -6,10 +6,13 @@ Built purely on PySide6 QGraphicsView / QGraphicsScene (LGPL-3.0, zero extra dep
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from pathlib import Path
 from typing import Any, Callable
+
+_LOG = logging.getLogger(__name__)
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
@@ -50,6 +53,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -1466,10 +1470,43 @@ class _WorkflowGraphicsView(QGraphicsView):
         super().contextMenuEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+        key = event.key()
+        mods = event.modifiers()
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        if key == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space_held = True
             self._update_drag_mode()
             event.accept()
+            return
+        # Let WorkflowCanvasPane handle layered Esc, nudging, Enter quick action, Ctrl+S & zoom
+        if key == Qt.Key.Key_Escape:
+            event.ignore()
+            return
+        if (
+            not has_ctrl
+            and not has_alt
+            and key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)
+            and self.scene().selectedItems()
+        ):
+            event.ignore()
+            return
+        if (
+            not has_ctrl
+            and not has_alt
+            and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and len(self.scene().selectedItems()) == 1
+        ):
+            event.ignore()
+            return
+        if has_ctrl and not has_alt and key in (
+            Qt.Key.Key_Plus,
+            Qt.Key.Key_Equal,
+            Qt.Key.Key_Minus,
+            Qt.Key.Key_0,
+            Qt.Key.Key_S,
+        ):
+            event.ignore()
             return
         super().keyPressEvent(event)
 
@@ -1499,6 +1536,7 @@ class WorkflowCanvasPane(QWidget):
     minimap_toggled = Signal(bool)
     file_data_changed = Signal(str)  # file_id — keeps Explorer/Workspace synced when edited or relinked
     open_job_requested = Signal(str)  # job_id — jumps straight to linked Job in Job Board
+    save_state_changed = Signal(str, str)  # (state: "saving"|"saved"|"error", message)
 
     def __init__(
         self,
@@ -1509,6 +1547,7 @@ class WorkflowCanvasPane(QWidget):
         on_open_shortcuts: Callable[[], None] | None = None,
         get_export_dir: Callable[[], str] | None = None,
         on_export_dir_used: Callable[[str], None] | None = None,
+        open_file_preview: Callable[[Path], None] | None = None,
         minimap_visible: bool = True,
         parent: QWidget | None = None,
     ):
@@ -1520,6 +1559,7 @@ class WorkflowCanvasPane(QWidget):
         self._on_open_shortcuts = on_open_shortcuts
         self._get_export_dir = get_export_dir
         self._on_export_dir_used = on_export_dir_used
+        self._open_file_preview = open_file_preview
         self._minimap_visible = bool(minimap_visible)
         self._batching_layout = False
         self._workflow_id: str = ""
@@ -1569,6 +1609,12 @@ class WorkflowCanvasPane(QWidget):
         self._minimap_timer.setSingleShot(True)
         self._minimap_timer.setInterval(30)
         self._minimap_timer.timeout.connect(self._refresh_minimap)
+
+        self._nudge_undo_before: dict[str, tuple[str, float, float]] | None = None
+        self._nudge_undo_timer = QTimer(self)
+        self._nudge_undo_timer.setSingleShot(True)
+        self._nudge_undo_timer.setInterval(450)
+        self._nudge_undo_timer.timeout.connect(self._commit_nudge_undo)
 
         self._build_ui()
         self.apply_theme()
@@ -2319,12 +2365,25 @@ class WorkflowCanvasPane(QWidget):
     def save_state(self) -> str:
         return self._save_state
 
+    def mark_clean_if_no_edits(self) -> None:
+        """Clear spurious viewport-dirty state caused by initial widget show/layout."""
+        if (
+            not self._pending_positions
+            and not self._pending_group_positions
+            and not self._pending_edge_meta
+            and not self._pending_node_meta
+        ):
+            self._save_timer.stop()
+            self._viewport_dirty = False
+            self.set_save_state("saved")
+
     def set_save_state(self, state: str, message: str = "") -> None:
         st = state if state in ("saving", "saved", "error") else "saved"
         self._save_state = st
         self._save_error_msg = str(message or "").strip()
         _eff, c = _current_palette_colors()
         self._apply_save_pill_style(c)
+        self.save_state_changed.emit(self._save_state, self._save_error_msg)
 
     def _apply_save_pill_style(self, c: dict[str, str]) -> None:
         if not hasattr(self, "wf_save_pill"):
@@ -2451,6 +2510,7 @@ class WorkflowCanvasPane(QWidget):
 
     def _on_group_position_changed(self, group_id: str, x: float, y: float) -> None:
         self._pending_group_positions[group_id] = (x, y)
+        self.set_save_state("saving")
         self._save_timer.start()
 
     def _on_snap_toggled(self, checked: bool) -> None:
@@ -3446,6 +3506,7 @@ class WorkflowCanvasPane(QWidget):
         item.set_meta(title=new_t, note=new_n)
         self._pending_node_meta[item.node_id] = (old, self._snapshot_node_meta(item))
         self.np_saved_lbl.setText("Saving…")
+        self.set_save_state("saving")
         self._save_timer.start()
 
     def _on_node_panel_kind_changed(self) -> None:
@@ -3487,11 +3548,12 @@ class WorkflowCanvasPane(QWidget):
         self.store.update_workflow_node_meta(item.node_id, color=hex_col)
         self._push_undo({"kind": "node_meta", "node_id": item.node_id, "old": old, "new": new})
 
-    def _flush_pending_node_meta(self) -> None:
+    def _flush_pending_node_meta(self) -> list[str]:
         if not self._pending_node_meta:
-            return
+            return []
         items = list(self._pending_node_meta.items())
         self._pending_node_meta.clear()
+        errors: list[str] = []
         for nid, (old, new) in items:
             if old == new:
                 continue
@@ -3505,10 +3567,13 @@ class WorkflowCanvasPane(QWidget):
                     meta=new["meta"],
                 )
                 self._push_undo({"kind": "node_meta", "node_id": nid, "old": old, "new": new})
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.exception("Failed to save workflow node metadata for %s", nid)
+                self._pending_node_meta[nid] = (old, new)
+                errors.append(f"Node metadata save failed: {exc}")
         if self._editing_node_id:
-            self.np_saved_lbl.setText("✓ Saved")
+            self.np_saved_lbl.setText("Save failed — Retry" if errors else "✓ Saved")
+        return errors
 
     def attach_files_to_step(self, step_id: str, paths: list[Path]) -> int:
         item = self._nodes_by_id.get(step_id)
@@ -4117,13 +4182,15 @@ class WorkflowCanvasPane(QWidget):
         edge.set_meta(new_l, new_n)
         self._layout_edge_labels()
         self.ep_saved_lbl.setText("Saving…")
+        self.set_save_state("saving")
         self._save_timer.start()
 
-    def _flush_pending_edge_meta(self) -> None:
+    def _flush_pending_edge_meta(self) -> list[str]:
         if not self._pending_edge_meta:
-            return
+            return []
         items = list(self._pending_edge_meta.items())
         self._pending_edge_meta.clear()
+        errors: list[str] = []
         for eid, (old_l, old_n, new_l, new_n) in items:
             if (old_l, old_n) == (new_l, new_n):
                 continue
@@ -4137,10 +4204,13 @@ class WorkflowCanvasPane(QWidget):
                         "new": (new_l, new_n),
                     }
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.exception("Failed to save workflow edge metadata for %s", eid)
+                self._pending_edge_meta[eid] = (old_l, old_n, new_l, new_n)
+                errors.append(f"Connection metadata save failed: {exc}")
         if self._editing_edge_id:
-            self.ep_saved_lbl.setText("✓ Saved")
+            self.ep_saved_lbl.setText("Save failed — Retry" if errors else "✓ Saved")
+        return errors
 
     def open_inline_label_editor(self, edge_id: str) -> None:
         edge = self._edges_by_id.get(edge_id)
@@ -4276,10 +4346,12 @@ class WorkflowCanvasPane(QWidget):
             self._batching_layout = False
 
         self.view.set_viewport_state(wf.get("viewport") or {})
+        self._save_timer.stop()
         self._viewport_dirty = False
         self._pending_positions.clear()
         self._pending_group_positions.clear()
         self._pending_edge_meta.clear()
+        self.set_save_state("saved")
         self._pending_node_meta.clear()
         self._redo_stack.clear()
         self.details_panel.setVisible(False)
@@ -4855,6 +4927,20 @@ class WorkflowCanvasPane(QWidget):
                 "meta": g.meta(),
             }
 
+        # Safe bulk-delete guard (> 5 nodes/groups requires explicit confirmation; Cancel is default)
+        bulk_count = len(sel_nodes) + len(sel_groups)
+        if bulk_count > 5:
+            ok = ask_confirm(
+                self,
+                "Remove Items From Canvas",
+                f"Remove {bulk_count} items from this workflow canvas?\n\nOriginal files on disk will NOT be deleted.",
+                confirm_text="Remove",
+                cancel_text="Cancel",
+                danger=True,
+            )
+            if not ok:
+                return 0
+
         # Pure group removal (keep member nodes inside)
         if sel_groups and not sel_nodes and not sel_edges:
             return self.ungroup_selected()
@@ -5264,6 +5350,7 @@ class WorkflowCanvasPane(QWidget):
 
     def undo(self) -> bool:
         """Undo the last canvas action and push it onto redo stack (Ctrl+Z)."""
+        self._commit_nudge_undo()
         if not self._undo_stack:
             self._emit_status_hint(extra="Nothing to undo")
             return False
@@ -5275,6 +5362,7 @@ class WorkflowCanvasPane(QWidget):
 
     def redo(self) -> bool:
         """Redo the last undone canvas action (Ctrl+Y / Ctrl+Shift+Z)."""
+        self._commit_nudge_undo()
         if not self._redo_stack:
             self._emit_status_hint(extra="Nothing to redo")
             return False
@@ -5417,7 +5505,124 @@ class WorkflowCanvasPane(QWidget):
 
     def _on_node_position_changed(self, node_id: str, x: float, y: float) -> None:
         self._pending_positions[node_id] = (x, y)
+        self.set_save_state("saving")
         self._save_timer.start()
+
+    def _commit_nudge_undo(self) -> None:
+        self._nudge_undo_timer.stop()
+        if self._nudge_undo_before is None:
+            return
+        before = self._nudge_undo_before
+        self._nudge_undo_before = None
+        after = self._all_positions_snapshot()
+        old_m: dict[str, tuple[str, float, float]] = {}
+        new_m: dict[str, tuple[str, float, float]] = {}
+        for iid, old_pos in before.items():
+            new_pos = after.get(iid)
+            if new_pos is not None and (abs(old_pos[1] - new_pos[1]) > 0.01 or abs(old_pos[2] - new_pos[2]) > 0.01):
+                old_m[iid] = old_pos
+                new_m[iid] = new_pos
+        if old_m:
+            self._push_undo({"kind": "move_items", "old": old_m, "new": new_m})
+
+    def nudge_selected(self, dx: float, dy: float) -> int:
+        """Nudge selected nodes/groups (and group members) by (dx, dy), coalescing undo into one step."""
+        sel = self.scene.selectedItems()
+        sel_groups = [it for it in sel if isinstance(it, GroupFrameItem)]
+        sel_nodes_map: dict[str, Any] = {
+            it.node_id: it
+            for it in sel
+            if isinstance(it, (_FileNodeItem, StepNodeItem, StickyNodeItem))
+        }
+        # Include members of any selected group consistently with drag behavior
+        for grp in sel_groups:
+            for mid in grp.member_ids():
+                m = self._nodes_by_id.get(mid)
+                if m is not None and mid not in sel_nodes_map:
+                    sel_nodes_map[mid] = m
+        if not sel_nodes_map and not sel_groups:
+            return 0
+        if self._nudge_undo_before is None:
+            self._nudge_undo_before = self._all_positions_snapshot()
+        delta = QPointF(float(dx), float(dy))
+        self._moving_group_members = True
+        try:
+            for grp in sel_groups:
+                new_gp = grp.pos() + delta
+                grp.set_pos_silent(new_gp)
+                self._pending_group_positions[grp.group_id] = (float(new_gp.x()), float(new_gp.y()))
+            for it in sel_nodes_map.values():
+                it.setPos(it.pos() + delta)
+        finally:
+            self._moving_group_members = False
+        self._relayout_rework_edges()
+        self._layout_edge_labels()
+        self._schedule_minimap_refresh()
+        self.set_save_state("saving")
+        self._save_timer.start()
+        self._nudge_undo_timer.start()
+        return len(sel_nodes_map) + len(sel_groups)
+
+    def _trigger_enter_quick_action(self) -> bool:
+        """Handle Enter on exactly one selected item (Quick Preview for files, title focus otherwise)."""
+        sel = self.scene.selectedItems()
+        if len(sel) != 1:
+            return False
+        it = sel[0]
+        if isinstance(it, _FileNodeItem):
+            p_str = it.file_path()
+            p = Path(p_str) if p_str else None
+            if p is not None and p.is_file() and callable(self._open_file_preview):
+                self._open_file_preview(p)
+                return True
+            self._load_file_panel(it)
+            if self.file_inspector is not None and self.file_inspector.isEnabled():
+                self.file_inspector.note_edit.setFocus()
+            return True
+        if isinstance(it, (StepNodeItem, StickyNodeItem)):
+            self._load_node_panel(it)
+            self.np_title_edit.setFocus()
+            self.np_title_edit.selectAll()
+            return True
+        if isinstance(it, GroupFrameItem):
+            self._load_group_panel(it)
+            self.gp_title_edit.setFocus()
+            self.gp_title_edit.selectAll()
+            return True
+        return False
+
+    def _dismiss_mention_popups(self) -> bool:
+        """Hide any open WorkflowMentionNoteEdit autocomplete popup; return True if one was closed."""
+        editors = [self.ep_note_edit, self.np_note_edit]
+        fi = getattr(self, "file_inspector", None)
+        if fi is not None and hasattr(fi, "note_edit"):
+            editors.append(fi.note_edit)
+        for ed in editors:
+            popup = getattr(ed, "_popup", None)
+            if popup is not None and popup.isVisible():
+                popup.hide()
+                return True
+        return False
+
+    def handle_escape(self) -> str:
+        """Single source of truth for layered Esc (WF2) so accidental canvas exits never happen."""
+        if self.search_bar.isVisible():
+            self.search_bar.close_bar()
+            self.view.setFocus()
+            return "search"
+        if self.label_popup.isVisible():
+            self.label_popup.cancel()
+            return "label_popup"
+        if self._dismiss_mention_popups():
+            return "mention_popup"
+        if self.view._wire_active:
+            self.view._cancel_wire_drag()
+            return "wire"
+        if self.scene.selectedItems():
+            self.scene.clearSelection()
+            return "selection"
+        self.close_canvas()
+        return "close"
 
     # ------------------------------------------------------------------
     # Tools, Zoom, Save, Close
@@ -5522,6 +5727,7 @@ class WorkflowCanvasPane(QWidget):
         if not self._workflow_id:
             return
         self._viewport_dirty = True
+        self.set_save_state("saving")
         self._save_timer.start()
         self._schedule_minimap_refresh()
 
@@ -5536,33 +5742,50 @@ class WorkflowCanvasPane(QWidget):
         )
         self.status_hint.emit(f"{extra}  ·  {base}" if extra else base)
 
-    def flush_save(self) -> None:
+    def flush_save(self) -> bool:
         self._save_timer.stop()
+        self._commit_nudge_undo()
+        errors: list[str] = []
         if getattr(self, "file_inspector", None) is not None:
-            self.file_inspector.flush_save()
-        self._flush_pending_edge_meta()
-        self._flush_pending_node_meta()
+            try:
+                self.file_inspector.flush_save()
+            except Exception as exc:
+                _LOG.exception("Failed to flush file inspector save from workflow canvas")
+                errors.append(f"File labels save failed: {exc}")
+        errors.extend(self._flush_pending_edge_meta())
+        errors.extend(self._flush_pending_node_meta())
         if self._viewport_dirty and self._workflow_id:
             try:
                 self.store.save_workflow_viewport(self._workflow_id, self.view.get_viewport_state())
                 self._viewport_dirty = False
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.exception("Failed to save workflow viewport for %s", self._workflow_id)
+                errors.append(f"Viewport save failed: {exc}")
         if self._pending_positions:
             batch = dict(self._pending_positions)
-            self._pending_positions.clear()
             try:
                 self.store.update_workflow_node_positions(batch)
-            except Exception:
-                pass
+                for k, v in batch.items():
+                    if self._pending_positions.get(k) == v:
+                        self._pending_positions.pop(k, None)
+            except Exception as exc:
+                _LOG.exception("Failed to save workflow node positions")
+                errors.append(f"Node position save failed: {exc}")
         if self._pending_group_positions:
             gbatch = dict(self._pending_group_positions)
-            self._pending_group_positions.clear()
             for gid, (gx, gy) in gbatch.items():
                 try:
                     self.store.update_workflow_group(gid, x=gx, y=gy)
-                except Exception:
-                    pass
+                    if self._pending_group_positions.get(gid) == (gx, gy):
+                        self._pending_group_positions.pop(gid, None)
+                except Exception as exc:
+                    _LOG.exception("Failed to save workflow group position for %s", gid)
+                    errors.append(f"Group position save failed: {exc}")
+        if errors:
+            self.set_save_state("error", errors[0])
+            return False
+        self.set_save_state("saved")
+        return True
 
     def close_canvas(self) -> None:
         self.flush_save()
@@ -5572,31 +5795,69 @@ class WorkflowCanvasPane(QWidget):
         key = event.key()
         mods = event.modifiers()
         if key == Qt.Key.Key_Escape:
-            if self.search_bar.isVisible():
-                self.search_bar.close_bar()
-                event.accept()
-                return
-            if self.label_popup.isVisible():
-                self.label_popup.cancel()
-                event.accept()
-                return
-            if self.view._wire_active:
-                self.view._cancel_wire_drag()
-                event.accept()
-                return
-            self.close_canvas()
+            self.handle_escape()
             event.accept()
             return
-        # Ignore canvas single-key shortcuts while typing in text inputs
+        # Strict text-input isolation: never intercept typing/editing shortcuts
         focus = QApplication.focusWidget()
-        in_text = isinstance(focus, (QLineEdit, QPlainTextEdit, WorkflowMentionNoteEdit))
+        in_text = isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit, WorkflowMentionNoteEdit))
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+
+        # Ctrl+S flushes workflow canvas save immediately (never triggers Inspector export)
+        if has_ctrl and not has_shift and not has_alt and key == Qt.Key.Key_S:
+            self.flush_save()
+            event.accept()
+            return
+
+        # Canvas-scoped zoom shortcuts (Ctrl++, Ctrl+=, Ctrl+-, Ctrl+0)
+        if has_ctrl and not has_alt and not in_text:
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.zoom_in()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Minus:
+                self.zoom_out()
+                event.accept()
+                return
+            if key == Qt.Key.Key_0:
+                self.reset_zoom()
+                event.accept()
+                return
+
+        # CorelDraw arrow-key node nudging (24px snap on / 4px snap off; Shift = 4x)
+        if (
+            not in_text
+            and not has_ctrl
+            and not has_alt
+            and key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)
+        ):
+            step = GRID_SIZE if self._snap_enabled else 4.0
+            if has_shift:
+                step *= 4.0
+            dx = -step if key == Qt.Key.Key_Left else (step if key == Qt.Key.Key_Right else 0.0)
+            dy = -step if key == Qt.Key.Key_Up else (step if key == Qt.Key.Key_Down else 0.0)
+            if self.nudge_selected(dx, dy) > 0:
+                event.accept()
+                return
+
+        # Enter quick action on exactly 1 selected node/group
+        if (
+            not in_text
+            and not has_ctrl
+            and not has_alt
+            and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        ):
+            if self._trigger_enter_quick_action():
+                event.accept()
+                return
+
         if key == Qt.Key.Key_Backspace and not in_text:
             if self.delete_selected_nodes() > 0:
                 event.accept()
                 return
-        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
-        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-        if has_ctrl and has_shift and key == Qt.Key.Key_Z:
+        if has_ctrl and has_shift and key == Qt.Key.Key_Z and not in_text:
             self.redo()
             event.accept()
             return

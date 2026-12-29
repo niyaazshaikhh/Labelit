@@ -211,13 +211,13 @@ def test_canvas_apply_theme_and_save_pill_states(tmp_path: Path):
         wc = win._workflow_canvas
         assert wc is not None
 
+        # Default save pill state (before dirty edits)
+        assert wc.save_state() == "saved"
+        assert "Saved" in wc.wf_save_pill.text()
+
         wc.add_files([f1], scene_pos=QPointF(160, 160))
         wc.add_step_node("design", scene_pos=QPointF(420, 160))
         app.processEvents()
-
-        # Default save pill state
-        assert wc.save_state() == "saved"
-        assert "Saved" in wc.wf_save_pill.text()
 
         # Saving state
         wc.set_save_state("saving")
