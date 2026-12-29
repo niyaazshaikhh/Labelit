@@ -2067,6 +2067,8 @@ class MainWindow(QMainWindow):
                 get_current_folder=lambda: self.explorer.current_folder,
                 get_shortcut_overrides=lambda: self.config.shortcut_overrides,
                 on_open_shortcuts=self._show_shortcuts_dialog,
+                get_export_dir=lambda: self.config.export_dir,
+                on_export_dir_used=self._on_workflow_export_dir_used,
                 minimap_visible=self.config.wf_minimap_visible,
                 parent=self,
             )
@@ -2083,6 +2085,11 @@ class MainWindow(QMainWindow):
     def _on_workflow_minimap_toggled(self, visible: bool) -> None:
         self.config.wf_minimap_visible = bool(visible)
         self.config.save(self.data_paths["root"])
+
+    def _on_workflow_export_dir_used(self, folder: str) -> None:
+        if folder:
+            self.config.export_dir = folder
+            self.config.save(self.data_paths["root"])
 
     def _on_workflow_status_hint(self, text: str) -> None:
         if self.is_workflow_active():

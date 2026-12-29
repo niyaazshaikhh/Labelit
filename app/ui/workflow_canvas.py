@@ -1475,6 +1475,8 @@ class WorkflowCanvasPane(QWidget):
         get_current_folder: Callable[[], str] | None = None,
         get_shortcut_overrides: Callable[[], dict[str, str]] | None = None,
         on_open_shortcuts: Callable[[], None] | None = None,
+        get_export_dir: Callable[[], str] | None = None,
+        on_export_dir_used: Callable[[str], None] | None = None,
         minimap_visible: bool = True,
         parent: QWidget | None = None,
     ):
@@ -1484,7 +1486,10 @@ class WorkflowCanvasPane(QWidget):
         self._get_current_folder = get_current_folder
         self._get_shortcut_overrides = get_shortcut_overrides
         self._on_open_shortcuts = on_open_shortcuts
+        self._get_export_dir = get_export_dir
+        self._on_export_dir_used = on_export_dir_used
         self._minimap_visible = bool(minimap_visible)
+        self._batching_layout = False
         self._workflow_id: str = ""
         self._workspace_id: str = ""
         self._workflow_name: str = "Main Workflow"
@@ -1683,6 +1688,13 @@ class WorkflowCanvasPane(QWidget):
             "This canvas maps your production process only — it never executes or modifies real files."
         )
         tb.addWidget(self.mapping_pill)
+
+        self.export_btn = QPushButton("Export")
+        self.export_btn.setObjectName("iconBtn")
+        self.export_btn.setFixedHeight(28)
+        self.export_btn.setToolTip("Export workflow as PNG, PDF, prompt.md & labels.jsonl (References or Resources)")
+        self.export_btn.clicked.connect(self.export_workflow_dialog)
+        tb.addWidget(self.export_btn)
 
         self.done_btn = QPushButton("Done")
         self.done_btn.setObjectName("primaryBtn")
@@ -2202,6 +2214,7 @@ class WorkflowCanvasPane(QWidget):
         self.arrange_btn.setIcon(lucide_icon("layout-grid", color=text, size=14))
         self.auto_arrange_btn.setIcon(lucide_icon("arrow-right", color=accent, size=14))
         self.search_btn.setIcon(lucide_icon("search", color=text, size=14))
+        self.export_btn.setIcon(lucide_icon("folder-output", color=text, size=14))
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
         self.done_btn.setIcon(lucide_icon("arrow-left", color="#FFFFFF", size=14))
 
@@ -3788,6 +3801,7 @@ class WorkflowCanvasPane(QWidget):
         group_bounds: dict[str, tuple[float, float, float, float]],
     ) -> None:
         self._moving_group_members = True
+        self._batching_layout = True
         try:
             batch: dict[str, tuple[float, float]] = {}
             for nid, (nx, ny) in node_pos.items():
@@ -3805,6 +3819,9 @@ class WorkflowCanvasPane(QWidget):
                     self.store.update_workflow_group(gid, x=gx, y=gy, width=gw, height=gh)
         finally:
             self._moving_group_members = False
+            self._batching_layout = False
+        for edge in self._edges_by_id.values():
+            edge.update_geometry()
         self._pending_positions.clear()
         self._pending_group_positions.clear()
         self._relayout_rework_edges()
@@ -4080,6 +4097,8 @@ class WorkflowCanvasPane(QWidget):
             self.scene.removeItem(edge)
 
     def _on_node_geometry_changed(self, node_id: str) -> None:
+        if self._batching_layout:
+            return
         for edge in self._edges_by_node.get(node_id, []):
             try:
                 edge.update_geometry()
@@ -4139,17 +4158,21 @@ class WorkflowCanvasPane(QWidget):
         self._refresh_job_pill()
 
         eff, c = _current_palette_colors()
-        self._clear_scene_items()
-        for nd in self.store.list_workflow_nodes(self._workflow_id):
-            item = self._create_graphics_node(nd, eff, c)
-            self._register_node_item(item)
-        for gd in self.store.list_workflow_groups(self._workflow_id):
-            self._register_group_item(GroupFrameItem(gd, theme_eff=eff, colors=c))
-        for ed in self.store.list_workflow_edges(self._workflow_id):
-            src = self._nodes_by_id.get(str(ed["source_node_id"]))
-            tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
-            if src is not None and tgt is not None:
-                self._register_edge_item(_WorkflowEdgeItem(ed, src, tgt, theme_eff=eff, colors=c))
+        self._batching_layout = True
+        try:
+            self._clear_scene_items()
+            for nd in self.store.list_workflow_nodes(self._workflow_id):
+                item = self._create_graphics_node(nd, eff, c)
+                self._register_node_item(item)
+            for gd in self.store.list_workflow_groups(self._workflow_id):
+                self._register_group_item(GroupFrameItem(gd, theme_eff=eff, colors=c))
+            for ed in self.store.list_workflow_edges(self._workflow_id):
+                src = self._nodes_by_id.get(str(ed["source_node_id"]))
+                tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
+                if src is not None and tgt is not None:
+                    self._register_edge_item(_WorkflowEdgeItem(ed, src, tgt, theme_eff=eff, colors=c))
+        finally:
+            self._batching_layout = False
 
         self.view.set_viewport_state(wf.get("viewport") or {})
         self._viewport_dirty = False
@@ -4395,6 +4418,8 @@ class WorkflowCanvasPane(QWidget):
         if self._linked_job_id:
             a_open_job = menu.addAction(lucide_icon("external-link", size=14), "Open Linked Job")
         menu.addSeparator()
+        a_export = menu.addAction(lucide_icon("folder-output", size=14), "Export Workflow…")
+        menu.addSeparator()
         a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Workflow…")
         a_del.setEnabled(len(self.store.list_workflows(self._workspace_id)) > 1)
         a_undo_del = menu.addAction(lucide_icon("undo-2", size=14), "Undo Delete Workflow")
@@ -4418,6 +4443,8 @@ class WorkflowCanvasPane(QWidget):
             self.link_job_dialog()
         elif a_open_job is not None and chosen is a_open_job:
             self._on_job_pill_clicked()
+        elif chosen is a_export:
+            self.export_workflow_dialog()
         elif chosen is a_del:
             self.delete_current_workflow_with_confirm()
         elif chosen is a_undo_del:
@@ -5313,6 +5340,76 @@ class WorkflowCanvasPane(QWidget):
 
     def fit_to_view(self) -> None:
         self.view.fit_to_contents()
+
+    def export_workflow_dialog(self):
+        """Open shared Export Workflow dialog (PNG, PDF, prompt.md, labels.jsonl, References/Resources)."""
+        if not self._workflow_id:
+            return None
+        from app.services.workflow_export import collect_workflow_file_paths, export_workflow_bundle
+        from app.ui.dialog_base import show_info, show_warning
+        from app.ui.workflow_export_dialog import ExportWorkflowDialog
+
+        self.flush_save()
+        files = collect_workflow_file_paths(self.store, self._workflow_id)
+        total_bytes = sum(int(f.get("size_bytes") or 0) for f in files if f.get("exists"))
+        missing_cnt = sum(1 for f in files if not f.get("exists"))
+        default_dir = (
+            self._get_export_dir()
+            if callable(self._get_export_dir)
+            else str(Path.cwd() / "output")
+        )
+        dlg = ExportWorkflowDialog(
+            default_name=self._workflow_name,
+            default_dir=default_dir,
+            file_count=len(files),
+            total_bytes=total_bytes,
+            missing_count=missing_cnt,
+            parent=self,
+        )
+        if not dlg.exec():
+            return None
+        name, out_dir, include_res = dlg.values()
+        if callable(self._on_export_dir_used):
+            self._on_export_dir_used(str(out_dir))
+        eff, _c = _current_palette_colors()
+        bg = QColor("#1F1F1F" if eff == "dark" else "#FFFFFF")
+        prev_sel = list(self.scene.selectedItems())
+        self.scene.clearSelection()
+        try:
+            res = export_workflow_bundle(
+                self.store,
+                self._workflow_id,
+                out_dir,
+                bundle_name=name,
+                include_resources=include_res,
+                scene=self.scene,
+                content_rect=self.scene.itemsBoundingRect(),
+                bg_color=bg,
+            )
+        finally:
+            for it in prev_sel:
+                try:
+                    it.setSelected(True)
+                except RuntimeError:
+                    pass
+        if res.verified_ok:
+            msg = (
+                f"Exported & verified ({res.elapsed_ms:.0f} ms):\n{res.bundle_dir}\n\n"
+                f"• workflow.png\n• workflow.pdf\n• prompt.md\n• labels.jsonl"
+                + (f"\n• resources/ ({res.copied_files} file(s) copied)" if include_res else "")
+            )
+            if res.warnings:
+                msg += "\n\nNotes:\n- " + "\n- ".join(res.warnings)
+            show_info(self, "Workflow Exported", msg)
+            self._emit_status_hint(extra=f"Exported '{name}' ({res.mode})")
+        else:
+            show_warning(
+                self,
+                "Export Completed With Warnings",
+                f"Bundle written to:\n{res.bundle_dir}\n\nIssues:\n- "
+                + "\n- ".join(res.warnings + res.leaked_original_paths),
+            )
+        return res
 
     def _on_zoom_changed(self, zoom: float) -> None:
         self.zoom_pct_btn.setText(f"{int(round(zoom * 100))}%")
