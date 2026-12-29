@@ -16,6 +16,7 @@ class LargePreviewOverlay(QWidget):
     - Hold mode: closes automatically on mouse release.
     """
 
+    opened = Signal(str)  # safe title (basename only)
     closed = Signal()
 
     def __init__(self, parent: QWidget | None = None):
@@ -83,10 +84,14 @@ class LargePreviewOverlay(QWidget):
         lay.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignHCenter)
 
     def show_preview(self, pixmap: QPixmap, title: str = "", status_text: str = "") -> None:
+        from pathlib import Path
+
         self._pixmap = pixmap
         self._zoom = 1.0
-        self.title_label.setText(title)
-        self.title_label.setVisible(bool(title))
+        safe_title = Path(title).name if title and ("\\" in title or "/" in title) else (title or "").strip()
+        self.title_label.setText(safe_title)
+        self.title_label.setVisible(bool(safe_title))
+        self.setWindowTitle(f"Labelit - {safe_title or 'Preview'}")
         self.set_status(status_text)
 
         screen = QApplication.primaryScreen()
@@ -96,6 +101,7 @@ class LargePreviewOverlay(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        self.opened.emit(safe_title)
 
     def zoom_level(self) -> float:
         return self._zoom

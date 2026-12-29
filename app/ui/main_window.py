@@ -479,7 +479,7 @@ class MainWindow(QMainWindow):
         self._active_file_id: str = ""
         self._pre_editor_state: dict | None = None
 
-        self.setWindowTitle(f"Labelit v{__version__}")
+        self.setWindowTitle("Labelit")
         icon = app_window_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
@@ -841,6 +841,12 @@ class MainWindow(QMainWindow):
         )
         self.shot_editor.side_panel_state_changed.connect(self._on_editor_side_state_changed)
         self.shot_editor.status_hint.connect(self._on_editor_status_hint)
+        self.shot_editor.item_title_edit.textChanged.connect(lambda _t: self._sync_window_title())
+        self.workspace_inspector.title_edit.textChanged.connect(lambda _t: self._sync_window_title())
+        self.center_stack.currentChanged.connect(lambda _i: self._sync_window_title())
+        if hasattr(self.inspector, "_large_overlay"):
+            self.inspector._large_overlay.opened.connect(lambda _t: self._sync_window_title())
+            self.inspector._large_overlay.closed.connect(self._sync_window_title)
         self.shot_editor.set_side_panel_width(config.editor_side_width)
         self.shot_editor.set_side_panel_visible(config.editor_side_visible)
         self._editor_sc_filter = _EditorShortcutFilter(self)
@@ -889,6 +895,7 @@ class MainWindow(QMainWindow):
         self.store.reconcile_workspace_statuses()
         self.explorer.update_file_statuses()
         self.workspace.refresh()
+        self._sync_window_title()
         QTimer.singleShot(800, lambda: self._check_exports_in_background(force=True))
 
     def _build_menu_bar(self) -> None:
@@ -1782,6 +1789,41 @@ class MainWindow(QMainWindow):
             return
         self._apply_panel_visibility(right=bool(visible))
 
+    def _safe_title_part(self, raw: str, *, strip_path: bool = False) -> str:
+        """Clean newlines/whitespace and optionally strip full directory paths (never expose paths on taskbar)."""
+        text = " ".join((raw or "").split()).strip()
+        if not text:
+            return ""
+        if strip_path and ("\\" in text or "/" in text):
+            name = Path(text).name
+            if name:
+                return name
+        return text
+
+    def _sync_window_title(self) -> None:
+        """CorelDRAW-style dynamic title bar ('Labelit - <context>'), no version number."""
+        overlay = getattr(self.inspector, "_large_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            part = self._safe_title_part(overlay.title_label.text(), strip_path=True) or "Preview"
+            self.setWindowTitle(f"Labelit - {part}")
+            return
+        idx = self.center_stack.currentIndex()
+        if idx == 4:
+            part = (
+                self._safe_title_part(self.shot_editor.item_title_edit.text(), strip_path=True)
+                or self._safe_title_part(self.shot_editor.title_label.text(), strip_path=True)
+                or "Screenshot"
+            )
+            self.setWindowTitle(f"Labelit - {part}")
+            return
+        view_names = {1: "Jobs", 2: "Search", 3: "Links"}
+        if idx in view_names:
+            self.setWindowTitle(f"Labelit - {view_names[idx]}")
+            return
+        ws_live = self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=False)
+        ws_name = ws_live or self._safe_title_part(self.workspace.active_workspace_name(), strip_path=False) or "Workspace"
+        self.setWindowTitle(f"Labelit - {ws_name}")
+
     def _switch_center_view(self, index: int) -> None:
         """Safely transition between middle views; always restores panels when leaving Editor."""
         cur = self.center_stack.currentIndex()
@@ -1793,11 +1835,13 @@ class MainWindow(QMainWindow):
             self._restore_pre_editor_state()
             self.workspace.refresh()
             self._update_counts(len(self.explorer.selected_file_paths()))
+            self._sync_window_title()
             return
         self.center_stack.setCurrentIndex(index)
         if index == 0 and self._pre_editor_state is not None:
             self._restore_pre_editor_state()
         self._sync_restore_strips()
+        self._sync_window_title()
 
     def go_home_layout(self) -> None:
         """Return to main screen with all 3 panels visible — never changes folder or workspace."""
@@ -1820,6 +1864,7 @@ class MainWindow(QMainWindow):
             self.mid_splitter.setSizes(self._sanitize_mid_sizes(None))
         self.restore_layout_banner.setVisible(False)
         self._update_counts(len(self.explorer.selected_file_paths()))
+        self._sync_window_title()
         self._show_temp_message("Main layout restored (folder and workspace unchanged).")
 
     def reset_layout(self) -> None:
@@ -2268,12 +2313,14 @@ class MainWindow(QMainWindow):
             self.workspace_inspector.meta_label.setToolTip(
                 f"{kind_txt} · {count} item{'s' if count != 1 else ''}"
             )
+        self._sync_window_title()
 
     def _on_active_workspace_changed(self, workspace_id: str) -> None:
         self.config.active_workspace_id = workspace_id
         self.config.save(self.data_paths["root"])
         self.workspace_inspector.load_workspace(workspace_id)
         self._update_counts(len(self.explorer.selected_file_paths()))
+        self._sync_window_title()
 
     def _on_preview_height_changed(self, height: int) -> None:
         self.config.preview_height = max(110, min(520, int(height)))
