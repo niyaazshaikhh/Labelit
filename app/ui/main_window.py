@@ -1098,7 +1098,13 @@ class MainWindow(QMainWindow):
         self.job_board.groups_changed.connect(self._refresh_groups_everywhere)
         self.job_board.status_message.connect(self._show_temp_message)
 
+        self.search_pane.set_workspace_name_getter(self.workspace.active_workspace_name)
         self.search_pane.open_file_requested.connect(self._jump_to_reference)
+        self.search_pane.reveal_in_browser_requested.connect(self._reveal_file_in_browser)
+        self.search_pane.add_to_workspace_requested.connect(
+            lambda ps: self.workspace.add_files([Path(ps)]) if ps and Path(ps).exists() else None
+        )
+        self.search_pane.status_message.connect(self._show_temp_message)
 
         self._update_counts(0)
         if self.explorer.current_folder:
@@ -3071,6 +3077,11 @@ class MainWindow(QMainWindow):
                 focus is self.workspace or self.workspace.isAncestorOf(focus)
             ):
                 self.workspace.open_inline_filter()
+                return
+            if self.center_stack.currentIndex() == 2 and (
+                focus is self.search_pane or self.search_pane.isAncestorOf(focus)
+            ):
+                self.search_pane.focus_query()
                 return
         self._switch_center_view(2)
         self.search_pane.refresh_filter_choices()
