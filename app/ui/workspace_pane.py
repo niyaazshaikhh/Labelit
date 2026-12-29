@@ -17,14 +17,31 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 
 from typing import Literal
 
-from PySide6.QtCore import QBuffer, QEvent, QIODevice, QMimeData, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QEvent,
+    QIODevice,
+    QMimeData,
+    QObject,
+    QPoint,
+    QRect,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QColor, QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
@@ -66,6 +83,48 @@ LABELIT_PATHS_MIME = "application/x-labelit-paths"
 _WS_REORDER_MIME = "application/x-labelit-ws-reorder"
 _WS_CARD_REORDER_MIME = "application/x-labelit-ws-card-reorder"
 _MAX_WS_NAME_LEN = 64
+
+
+class _WsCheckSignals(QObject):
+    finished = Signal(int, str, str, str)  # (gen, row_id, state, detail)
+
+
+class _WsItemCheckTask(QRunnable):
+    """Off-UI-thread disk existence check for a workspace file reference."""
+
+    def __init__(
+        self,
+        gen: int,
+        row_id: str,
+        path_str: str,
+        checker,
+        cancel_event: threading.Event,
+    ):
+        super().__init__()
+        self.gen = gen
+        self.row_id = row_id
+        self.path_str = path_str
+        self.checker = checker
+        self.cancel_event = cancel_event
+        self.signals = _WsCheckSignals()
+
+    def run(self) -> None:
+        if self.cancel_event.is_set():
+            return
+        try:
+            exists = bool(self.checker(self.path_str))
+            if self.cancel_event.is_set():
+                return
+            if exists:
+                self.signals.finished.emit(self.gen, self.row_id, "ok", "")
+            else:
+                self.signals.finished.emit(self.gen, self.row_id, "missing", f"File not found: {self.path_str}")
+        except PermissionError:
+            if not self.cancel_event.is_set():
+                self.signals.finished.emit(self.gen, self.row_id, "offline", "Access denied or drive locked")
+        except OSError as exc:
+            if not self.cancel_event.is_set():
+                self.signals.finished.emit(self.gen, self.row_id, "offline", str(exc) or "Drive unreachable")
 
 
 def compute_workspace_initials(workspaces: list[dict]) -> dict[str, str]:
@@ -628,6 +687,8 @@ class _WorkspaceCard(QFrame):
     double_clicked = Signal(str, str, str)  # open image/screenshot editor
     remove_clicked = Signal(str)
     kind_icon_clicked = Signal(str, str, str)  # (row_id, item_type, item_id)
+    locate_clicked = Signal(str, str)  # (row_id, item_id)
+    retry_check_clicked = Signal(str)  # (row_id)
     context_menu_requested = Signal(str, str, str, object)  # (row_id, item_type, item_id, global_pos)
 
     def __init__(
@@ -658,6 +719,9 @@ class _WorkspaceCard(QFrame):
         self._colors = dict(colors or theme_colors("dark"))
         self._has_real_preview = bool(has_real_preview)
         self._kb_focused = False
+        self._health_state = "ok"
+        self._health_detail = ""
+        self._base_source_tooltip = source_tooltip
         self._drag_start_pos: QPoint | None = None
         self._drag_paths_provider = None
         self._drag_payload_provider = None
@@ -707,6 +771,26 @@ class _WorkspaceCard(QFrame):
         self.rem_btn.setGraphicsEffect(self._rem_opacity)
         self.rem_btn.installEventFilter(self)
         self.rem_btn.clicked.connect(lambda: self.remove_clicked.emit(self.workspace_id))
+
+        # Phase 5: Health status pill ("Missing" / "Offline" / "Image missing") + quick Locate/Retry
+        self.health_badge = QLabel(self.thumb)
+        self.health_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.health_badge.setFixedHeight(16)
+        self.health_badge.move(3, max(20, tile_h - 19))
+        self.health_badge.hide()
+
+        self.health_action_btn = QPushButton(self.thumb)
+        self.health_action_btn.setObjectName("smallSideBtn")
+        self.health_action_btn.setFixedHeight(16)
+        self.health_action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.health_action_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(24,24,24,0.92); color: #FFFFFF; "
+            "border: 1px solid #0078D4; border-radius: 3px; font-size: 6.5pt; "
+            "font-weight: 600; padding: 0px 4px; min-height: 14px; max-height: 16px; }"
+            "QPushButton:hover { background-color: #0078D4; }"
+        )
+        self.health_action_btn.clicked.connect(self._on_health_action_clicked)
+        self.health_action_btn.hide()
 
         # Uniform 2-line elided filename box across every card
         self.name_lbl = QLabel(title)
@@ -840,6 +924,110 @@ class _WorkspaceCard(QFrame):
             self._kb_focused = val
             self.update()
 
+    def health_state(self) -> str:
+        return self._health_state
+
+    def _on_health_action_clicked(self) -> None:
+        if self._health_state == "missing":
+            self.locate_clicked.emit(self.workspace_id, self.item_id)
+        elif self._health_state == "offline":
+            self.retry_check_clicked.emit(self.workspace_id)
+
+    def set_health_state(self, state: str, detail: str = "") -> None:
+        st = state if state in ("ok", "missing", "offline", "img_missing") else "ok"
+        self._health_state = st
+        self._health_detail = detail or ""
+        tile_w = self.thumb.width()
+        tile_h = self.thumb.height()
+        if st == "ok":
+            self.health_badge.hide()
+            self.health_action_btn.hide()
+            self.setWindowOpacity(1.0)
+            self.thumb.setStyleSheet(
+                f"background-color: {self._colors['ws_thumb_bg']}; "
+                f"border: 1px solid {self._colors['ws_thumb_border']}; border-radius: 5px;"
+            )
+            self.name_lbl.setStyleSheet(
+                f"font-weight: 600; font-size: 8.2pt; color: {self._colors['text']}; border: none; background: transparent;"
+            )
+            return
+        if st == "missing":
+            self.health_badge.setText("Missing")
+            self.health_badge.setStyleSheet(
+                "background-color: rgba(120, 65, 10, 0.92); color: #FDE68A; "
+                "border: 1px solid #D97706; border-radius: 3px; font-size: 6.5pt; "
+                "font-weight: 700; padding: 0px 4px;"
+            )
+            self.health_badge.setToolTip(detail or "File was moved or deleted on disk. Click Locate… to relink.")
+            self.health_badge.adjustSize()
+            self.health_badge.setFixedHeight(16)
+            self.health_badge.move(3, max(20, tile_h - 19))
+            self.health_badge.raise_()
+            self.health_badge.show()
+
+            self.health_action_btn.setText("Locate…")
+            self.health_action_btn.setToolTip("Locate moved file and relink reference (originals untouched)")
+            self.health_action_btn.adjustSize()
+            bw = max(44, self.health_action_btn.sizeHint().width() + 2)
+            self.health_action_btn.setFixedSize(bw, 16)
+            self.health_action_btn.move(max(4, tile_w - bw - 3), max(20, tile_h - 19))
+            self.health_action_btn.raise_()
+            self.health_action_btn.show()
+            self.thumb.setStyleSheet(
+                f"background-color: {self._colors['ws_thumb_bg']}; "
+                "border: 1px solid #D97706; border-radius: 5px;"
+            )
+            self.name_lbl.setStyleSheet(
+                "font-weight: 600; font-size: 8.2pt; color: #D4B483; border: none; background: transparent;"
+            )
+        elif st == "offline":
+            self.health_badge.setText("Offline")
+            self.health_badge.setStyleSheet(
+                "background-color: rgba(52, 46, 38, 0.94); color: #E0B060; "
+                "border: 1px solid #8A6D3B; border-radius: 3px; font-size: 6.5pt; "
+                "font-weight: 700; padding: 0px 4px;"
+            )
+            self.health_badge.setToolTip(detail or "Network drive unreachable or timed out. Click Retry.")
+            self.health_badge.adjustSize()
+            self.health_badge.setFixedHeight(16)
+            self.health_badge.move(3, max(20, tile_h - 19))
+            self.health_badge.raise_()
+            self.health_badge.show()
+
+            self.health_action_btn.setText("Retry")
+            self.health_action_btn.setToolTip("Retry checking this drive reference")
+            self.health_action_btn.adjustSize()
+            bw = max(36, self.health_action_btn.sizeHint().width() + 2)
+            self.health_action_btn.setFixedSize(bw, 16)
+            self.health_action_btn.move(max(4, tile_w - bw - 3), max(20, tile_h - 19))
+            self.health_action_btn.raise_()
+            self.health_action_btn.show()
+            self.thumb.setStyleSheet(
+                f"background-color: {self._colors['ws_thumb_bg']}; "
+                "border: 1px solid #8A6D3B; border-radius: 5px;"
+            )
+            self.name_lbl.setStyleSheet(
+                "font-weight: 600; font-size: 8.2pt; color: #B8AD9E; border: none; background: transparent;"
+            )
+        else:  # img_missing
+            self.health_badge.setText("Image missing")
+            self.health_badge.setStyleSheet(
+                "background-color: rgba(120, 65, 10, 0.92); color: #FDE68A; "
+                "border: 1px solid #D97706; border-radius: 3px; font-size: 6.5pt; "
+                "font-weight: 700; padding: 0px 4px;"
+            )
+            self.health_badge.setToolTip(detail or "Backing screenshot media file is missing.")
+            self.health_badge.adjustSize()
+            self.health_badge.setFixedHeight(16)
+            self.health_badge.move(3, max(20, tile_h - 19))
+            self.health_badge.raise_()
+            self.health_badge.show()
+            self.health_action_btn.hide()
+            self.thumb.setStyleSheet(
+                f"background-color: {self._colors['ws_thumb_bg']}; "
+                "border: 1px solid #D97706; border-radius: 5px;"
+            )
+
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         if self._kb_focused:
@@ -862,7 +1050,9 @@ class _WorkspaceCard(QFrame):
             if hit is not None and (
                 hit is getattr(self, "rem_btn", None)
                 or hit is getattr(self, "kind_icon", None)
-                or getattr(self, "rem_btn", None) is not None and self.rem_btn.isAncestorOf(hit)
+                or hit is getattr(self, "health_action_btn", None)
+                or (getattr(self, "rem_btn", None) is not None and self.rem_btn.isAncestorOf(hit))
+                or (getattr(self, "health_action_btn", None) is not None and self.health_action_btn.isAncestorOf(hit))
             ):
                 self._drag_start_pos = None
                 return
@@ -970,6 +1160,22 @@ class WorkspacePane(QWidget):
         self._tray_drop_active: bool = False
         self._card_insert_index: int = -1
         self._deleted_stack: list[dict] = []
+        # Phase 5: async health checks, filter, and non-destructive display sort
+        self._sort_mode: str = "manual"  # manual | name | type | status | added
+        self._filter_text: str = ""
+        self._item_health: dict[str, tuple[str, str]] = {}
+        self._check_gen: int = 0
+        self._check_cancel = threading.Event()
+        self._check_local_pool = QThreadPool(self)
+        self._check_local_pool.setMaxThreadCount(4)
+        self._check_net_pool = QThreadPool(self)
+        self._check_net_pool.setMaxThreadCount(2)
+        self._check_timers: dict[str, QTimer] = {}
+        self._check_timeout_local_ms: int = 3000
+        self._check_timeout_net_ms: int = 6000
+        self._exists_checker = lambda p: Path(p).exists()
+        self._network_roots_cache: set[str] | None = None
+        self._closing: bool = False
         self._syncing_list: bool = False
         self._saved_sidebar_width: int = max(200, int(sidebar_width or 215))
         self._sidebar_expanded: bool = bool(sidebar_visible)
@@ -1079,15 +1285,28 @@ class WorkspacePane(QWidget):
                     if key == Qt.Key.Key_A and not has_shift:
                         event.accept()
                         return True
+                    if key == Qt.Key.Key_F and not has_shift:
+                        event.accept()
+                        return True
                     if key == Qt.Key.Key_C and has_shift:
                         event.accept()
                         return True
                     if key == Qt.Key.Key_Z and not has_shift:
                         event.accept()
                         return True
+                if not has_alt and ((key == Qt.Key.Key_F10 and has_shift) or (key == Qt.Key.Key_Menu and not has_ctrl)):
+                    event.accept()
+                    return True
             elif etype == QEvent.Type.KeyPress:
                 if self._handle_tray_key_event(event.key(), event.modifiers()):
                     return True
+        if obj is getattr(self, "ws_filter_edit", None):
+            if etype == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Escape:
+                event.accept()
+                return True
+            if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self.close_inline_filter()
+                return True
         if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
             if obj is self.ws_list.viewport():
                 return False
@@ -1441,7 +1660,83 @@ class WorkspacePane(QWidget):
         ub_lay.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.undo_banner.installEventFilter(self)
         hdr.addWidget(self.undo_banner, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        # Quiet compact tray header actions (right-aligned)
+        self.filter_btn = QToolButton()
+        self.filter_btn.setObjectName("iconBtn")
+        self.filter_btn.setIcon(lucide_icon("search", size=13))
+        self.filter_btn.setCheckable(True)
+        self.filter_btn.setToolTip("Filter workspace (Ctrl+F)")
+        self.filter_btn.clicked.connect(lambda on: self.open_inline_filter() if on else self.close_inline_filter())
+        hdr.addWidget(self.filter_btn)
+
+        self.sort_btn = QToolButton()
+        self.sort_btn.setObjectName("iconBtn")
+        self.sort_btn.setIcon(lucide_icon("arrow-up-down", size=13))
+        self.sort_btn.setToolTip("Sort cards (Manual Order)")
+        self.sort_btn.clicked.connect(self._show_sort_menu)
+        hdr.addWidget(self.sort_btn)
+
+        self.add_files_btn = QToolButton()
+        self.add_files_btn.setObjectName("iconBtn")
+        self.add_files_btn.setIcon(lucide_icon("plus", size=13))
+        self.add_files_btn.setToolTip("Add files… (references only)")
+        self.add_files_btn.clicked.connect(self.add_files_dialog)
+        hdr.addWidget(self.add_files_btn)
+
+        self.copy_paths_btn = QToolButton()
+        self.copy_paths_btn.setObjectName("iconBtn")
+        self.copy_paths_btn.setIcon(lucide_icon("copy", size=13))
+        self.copy_paths_btn.setToolTip("Copy all disk paths")
+        self.copy_paths_btn.clicked.connect(self.copy_workspace_paths)
+        hdr.addWidget(self.copy_paths_btn)
+
+        self.clear_refs_btn = QToolButton()
+        self.clear_refs_btn.setObjectName("iconBtn")
+        self.clear_refs_btn.setIcon(lucide_icon("x", size=13))
+        self.clear_refs_btn.setToolTip("Clear references… (originals stay on disk)")
+        self.clear_refs_btn.clicked.connect(self.clear_references_with_batch_undo)
+        hdr.addWidget(self.clear_refs_btn)
         outer.addLayout(hdr)
+
+        # Inline tray filter bar (opened with Ctrl+F when tray has focus or Filter button)
+        self.ws_filter_bar = QFrame()
+        self.ws_filter_bar.setObjectName("wsFilterBar")
+        self.ws_filter_bar.setStyleSheet(
+            "QFrame#wsFilterBar { background-color: #252526; border: 1px solid #3C3C3C; "
+            "border-radius: 4px; }"
+        )
+        self.ws_filter_bar.setFixedHeight(28)
+        self.ws_filter_bar.setVisible(False)
+        fb_lay = QHBoxLayout(self.ws_filter_bar)
+        fb_lay.setContentsMargins(6, 2, 4, 2)
+        fb_lay.setSpacing(4)
+        fb_ico = QLabel()
+        fb_ico.setPixmap(lucide_pixmap("search", color="#8B8B8B", size=12))
+        fb_lay.addWidget(fb_ico)
+        self.ws_filter_edit = QLineEdit()
+        self.ws_filter_edit.setPlaceholderText("Filter by name, path, or status…")
+        self.ws_filter_edit.setStyleSheet(
+            "QLineEdit { background: transparent; border: none; color: #CCCCCC; font-size: 8pt; padding: 0px; }"
+        )
+        self.ws_filter_edit.textChanged.connect(self._on_filter_text_changed)
+        self.ws_filter_edit.installEventFilter(self)
+        fb_lay.addWidget(self.ws_filter_edit, 1)
+        self.ws_filter_count = QLabel("")
+        self.ws_filter_count.setStyleSheet("color: #8B8B8B; font-size: 7.5pt;")
+        fb_lay.addWidget(self.ws_filter_count)
+        self.ws_filter_close_btn = QToolButton()
+        self.ws_filter_close_btn.setIcon(lucide_icon("x", size=12, color="#CCCCCC"))
+        self.ws_filter_close_btn.setFixedSize(20, 20)
+        self.ws_filter_close_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; border-radius: 3px; "
+            "min-width: 20px; min-height: 20px; max-width: 20px; max-height: 20px; padding: 0px; }"
+            "QToolButton:hover { background: rgba(255,255,255,0.14); }"
+        )
+        self.ws_filter_close_btn.setToolTip("Close filter (Esc)")
+        self.ws_filter_close_btn.clicked.connect(self.close_inline_filter)
+        fb_lay.addWidget(self.ws_filter_close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        outer.addWidget(self.ws_filter_bar)
 
         # Scroll ONLY vertically, wrap cards into rows to fill ALL remaining space
         self.cards_scroll = QScrollArea()
@@ -1651,8 +1946,297 @@ class WorkspacePane(QWidget):
         super().hideEvent(event)
 
     def shutdown(self) -> None:
+        self._closing = True
+        self._cancel_health_checks()
         self.clear_drag_visuals()
         self._banner_timer.stop()
+        self._check_local_pool.waitForDone(500)
+        self._check_net_pool.waitForDone(500)
+
+    def _cancel_health_checks(self) -> None:
+        self._check_gen += 1
+        self._check_cancel.set()
+        for t in list(self._check_timers.values()):
+            try:
+                t.stop()
+                t.deleteLater()
+            except RuntimeError:
+                pass
+        self._check_timers.clear()
+        self._check_cancel = threading.Event()
+
+    def _get_network_roots(self) -> set[str]:
+        if self._network_roots_cache is None:
+            try:
+                from app.services.win_nav import get_network_drive_roots
+
+                self._network_roots_cache = set(get_network_drive_roots())
+            except Exception:
+                self._network_roots_cache = set()
+        return self._network_roots_cache
+
+    def _start_async_validation(self, items: list[dict], *, force_rows: set[str] | None = None) -> None:
+        if self._closing:
+            return
+        from app.services.win_nav import is_network_or_unc_path
+
+        gen = self._check_gen
+        net_roots = self._get_network_roots()
+        for it in items:
+            wid = str(it["workspace_id"])
+            if it["item_type"] != "file":
+                continue
+            if force_rows is not None and wid not in force_rows:
+                continue
+            if force_rows is None and wid in self._item_health:
+                continue
+            path_str = str((it.get("record") or {}).get("resolved_path") or "")
+            if not path_str:
+                self._item_health[wid] = ("missing", "Empty file path")
+                card = self._cards_by_row_id.get(wid)
+                if card is not None:
+                    card.set_health_state("missing", "Empty file path")
+                continue
+            is_net = is_network_or_unc_path(path_str, net_roots)
+            pool = self._check_net_pool if is_net else self._check_local_pool
+            timeout_ms = self._check_timeout_net_ms if is_net else self._check_timeout_local_ms
+
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(
+                lambda g=gen, r=wid, p=path_str: self._on_check_timeout(g, r, p)
+            )
+            old_t = self._check_timers.pop(wid, None)
+            if old_t is not None:
+                old_t.stop()
+                old_t.deleteLater()
+            self._check_timers[wid] = timer
+            timer.start(max(50, int(timeout_ms)))
+
+            task = _WsItemCheckTask(gen, wid, path_str, self._exists_checker, self._check_cancel)
+            task.signals.finished.connect(self._on_check_finished)
+            pool.start(task)
+
+    def _on_check_finished(self, gen: int, row_id: str, state: str, detail: str) -> None:
+        if self._closing or gen != self._check_gen:
+            return
+        t = self._check_timers.pop(row_id, None)
+        if t is not None:
+            t.stop()
+            t.deleteLater()
+        self._item_health[row_id] = (state, detail)
+        card = self._cards_by_row_id.get(row_id)
+        if card is not None:
+            try:
+                card.set_health_state(state, detail)
+            except RuntimeError:
+                pass
+
+    def _on_check_timeout(self, gen: int, row_id: str, path_str: str) -> None:
+        if self._closing or gen != self._check_gen:
+            return
+        self._check_timers.pop(row_id, None)
+        detail = f"Timed out checking: {path_str}"
+        self._item_health[row_id] = ("offline", detail)
+        card = self._cards_by_row_id.get(row_id)
+        if card is not None:
+            try:
+                card.set_health_state("offline", detail)
+            except RuntimeError:
+                pass
+
+    def retry_item_check(self, row_id: str) -> None:
+        self._item_health.pop(row_id, None)
+        card = self._cards_by_row_id.get(row_id)
+        if card is not None:
+            card.set_health_state("ok")
+        items = self.store.list_workspace_items(self.active_workspace_id())
+        self._start_async_validation(items, force_rows={row_id})
+        self.status_message.emit("Retrying drive check…")
+
+    def locate_missing_file(self, row_id: str, item_id: str) -> bool:
+        rec = self.store.get_file_record(item_id)
+        if rec is None:
+            return False
+        cur_path = Path(str(rec.get("resolved_path") or ""))
+        start_dir = str(cur_path.parent) if cur_path.parent.is_dir() else str(self.store.library_root)
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Locate '{rec.get('name', 'file')}'",
+            start_dir,
+            "All Files (*.*)",
+        )
+        if not chosen:
+            return False
+        new_path = Path(chosen)
+        if not new_path.is_file():
+            self.status_message.emit("Selected path is not a readable file.")
+            return False
+        self.store.relink_file_path(item_id, new_path)
+        self._item_health[row_id] = ("ok", "")
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Relinked '{new_path.name}' (originals untouched)")
+        return True
+
+    def is_filter_open(self) -> bool:
+        return bool(hasattr(self, "ws_filter_bar") and self.ws_filter_bar.isVisible())
+
+    def open_inline_filter(self) -> None:
+        self.ws_filter_bar.setVisible(True)
+        self.filter_btn.setChecked(True)
+        self.ws_filter_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.ws_filter_edit.selectAll()
+
+    def close_inline_filter(self) -> bool:
+        was_open = self.is_filter_open()
+        had_text = bool(self._filter_text)
+        if had_text or self.ws_filter_edit.text():
+            self._filter_text = ""
+            self.ws_filter_edit.blockSignals(True)
+            self.ws_filter_edit.clear()
+            self.ws_filter_edit.blockSignals(False)
+            self.refresh()
+        self.ws_filter_bar.setVisible(False)
+        self.filter_btn.setChecked(False)
+        if was_open:
+            self.focus_tray(Qt.FocusReason.ShortcutFocusReason)
+        return was_open or had_text
+
+    def _on_filter_text_changed(self, text: str) -> None:
+        self._filter_text = text.strip().lower()
+        self.refresh()
+
+    def sort_mode(self) -> str:
+        return self._sort_mode
+
+    def set_sort_mode(self, mode: str) -> None:
+        valid = ("manual", "name", "type", "status", "added")
+        m = mode if mode in valid else "manual"
+        self._sort_mode = m
+        labels = {
+            "manual": "Manual Order",
+            "name": "Name",
+            "type": "Type",
+            "status": "Status",
+            "added": "Date Added",
+        }
+        self.sort_btn.setToolTip(f"Sort cards ({labels[m]})")
+        self.refresh()
+
+    def _show_sort_menu(self) -> None:
+        menu = QMenu(self)
+        choices = [
+            ("manual", "Manual Order"),
+            ("name", "Name"),
+            ("type", "Type"),
+            ("status", "Status"),
+            ("added", "Date Added"),
+        ]
+        actions = {}
+        for key, lbl in choices:
+            act = menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(self._sort_mode == key)
+            actions[act] = key
+        pos = self.sort_btn.mapToGlobal(QPoint(0, self.sort_btn.height()))
+        chosen = menu.exec(pos)
+        if chosen in actions:
+            self.set_sort_mode(actions[chosen])
+
+    def _filter_and_sort_items(self, items: list[dict]) -> list[dict]:
+        q = self._filter_text
+        if q:
+            filtered: list[dict] = []
+            for it in items:
+                wid = str(it["workspace_id"])
+                rec = it.get("record") or {}
+                name = str(it.get("name") or "").lower()
+                path = str(rec.get("resolved_path") or "").lower()
+                st = str(rec.get("status") or "").lower()
+                hlth = self._item_health.get(wid, ("ok", ""))[0].lower()
+                if q in name or q in path or q in st or (hlth != "ok" and q in hlth):
+                    filtered.append(it)
+            out = filtered
+        else:
+            out = list(items)
+        mode = self._sort_mode
+        if mode == "name":
+            out.sort(key=lambda it: str(it.get("name") or "").lower())
+        elif mode == "type":
+            out.sort(
+                key=lambda it: (
+                    "~shot" if it["item_type"] == "screenshot" else Path(str(it.get("name") or "")).suffix.lower(),
+                    str(it.get("name") or "").lower(),
+                )
+            )
+        elif mode == "status":
+            rank = {"in_progress": 0, "done": 1, "unlabeled": 2}
+            out.sort(
+                key=lambda it: (
+                    rank.get(str((it.get("record") or {}).get("status") or "unlabeled"), 3),
+                    str(it.get("name") or "").lower(),
+                )
+            )
+        elif mode == "added":
+            out.sort(key=lambda it: str((it.get("record") or {}).get("updated_at") or ""), reverse=True)
+        return out
+
+    def add_files_dialog(self) -> int:
+        lib_root = Path(str(self.store.library_root or ""))
+        start_dir = str(lib_root) if str(self.store.library_root or "") and lib_root.is_dir() else ""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            f"Add File References to '{self.active_workspace_name()}'",
+            start_dir,
+            "All Files (*.*)",
+        )
+        if not paths:
+            return 0
+        return self.add_files([Path(p) for p in paths])
+
+    def clear_references_with_batch_undo(self) -> bool:
+        ws_id = self.active_workspace_id()
+        ws_name = self.active_workspace_name()
+        items = self.store.list_workspace_items(ws_id)
+        if not items:
+            self.status_message.emit(f"'{ws_name}' is already empty.")
+            return False
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
+            self,
+            "Clear References",
+            f"Remove all {len(items)} reference{'s' if len(items) != 1 else ''} from '{ws_name}'?\n\n"
+            "Your real design files on disk will NOT be moved or deleted.\n"
+            "You can undo this with Ctrl+Z.",
+            confirm_text="Clear References",
+            danger=True,
+        ):
+            return False
+        snaps: list[dict] = []
+        for it in items:
+            snap = self.store.remove_workspace_item(it["workspace_id"])
+            if snap is not None:
+                snaps.append(snap)
+        if snaps:
+            n = len(snaps)
+            self._deleted_stack.append(
+                {
+                    "kind": "items_batch",
+                    "snapshots": snaps,
+                    "label": f"{n} item{'s' if n != 1 else ''}",
+                }
+            )
+        self._selected_row_ids.clear()
+        self._selection_anchor_id = ""
+        self._focused_row_id = ""
+        self._item_health.clear()
+        self._update_undo_banner()
+        self.refresh()
+        self.workspace_changed.emit()
+        self.status_message.emit(f"Cleared {len(snaps)} references from '{ws_name}' — Ctrl+Z to undo")
+        return True
 
     def _map_obj_pos_to_holder(self, obj, pos: QPoint) -> QPoint:
         if obj is self.cards_holder:
@@ -1730,6 +2314,9 @@ class WorkspacePane(QWidget):
 
     def reorder_cards(self, row_ids: list[str], insert_index: int, *, record_undo: bool = True) -> bool:
         """Reorder dragged cards inside the active workspace and record Undo snapshot."""
+        if self._sort_mode != "manual" or self._filter_text:
+            self.status_message.emit("Clear filter and switch Sort to Manual Order to reorder cards.")
+            return False
         ws_id = self.active_workspace_id()
         old_order = list(self._selection_order)
         drag_set = {str(r) for r in row_ids if str(r) in old_order}
@@ -1852,6 +2439,7 @@ class WorkspacePane(QWidget):
         return transferred
 
     def refresh(self) -> None:
+        self._cancel_health_checks()
         self._refresh_sidebar_list()
         for old_c in self._cards_by_row_id.values():
             try:
@@ -1875,13 +2463,25 @@ class WorkspacePane(QWidget):
         ws = self.store.get_workspace(ws_id)
         ws_name = ws["name"] if ws else "Workspace 1"
         is_temp = bool(ws.get("is_temp", 0)) if ws else False
-        items = self.store.list_workspace_items(ws_id)
+        all_items = self.store.list_workspace_items(ws_id)
+        items = self._filter_and_sort_items(all_items)
 
         self.header_label.setText(ws_name.upper())
-        self.header_label.setToolTip(f"{ws_name} — {len(items)} item{'s' if len(items) != 1 else ''}")
-        self.count_pill.setText(str(len(items)))
-        self.count_pill.setToolTip(f"{len(items)} item{'s' if len(items) != 1 else ''}")
+        self.header_label.setToolTip(f"{ws_name} — {len(all_items)} item{'s' if len(all_items) != 1 else ''}")
+        self.count_pill.setText(str(len(all_items)))
+        self.count_pill.setToolTip(f"{len(all_items)} item{'s' if len(all_items) != 1 else ''}")
         self.temp_badge.setVisible(is_temp)
+
+        if hasattr(self, "ws_filter_count"):
+            if self._filter_text:
+                if items:
+                    self.ws_filter_count.setText(f"{len(items)} / {len(all_items)}")
+                    self.ws_filter_count.setStyleSheet("color: #8B8B8B; font-size: 7.5pt;")
+                else:
+                    self.ws_filter_count.setText("No matches")
+                    self.ws_filter_count.setStyleSheet("color: #CCA700; font-size: 7.5pt;")
+            else:
+                self.ws_filter_count.setText("")
 
         valid_ids = {item["workspace_id"] for item in items}
         self._selected_row_ids.intersection_update(valid_ids)
@@ -1979,7 +2579,15 @@ class WorkspacePane(QWidget):
             card.double_clicked.connect(self._on_card_double_clicked)
             card.remove_clicked.connect(self._on_remove_clicked)
             card.kind_icon_clicked.connect(self._on_card_kind_icon_clicked)
+            card.locate_clicked.connect(self.locate_missing_file)
+            card.retry_check_clicked.connect(self.retry_item_check)
             card.context_menu_requested.connect(self._on_card_context_menu)
+            if itype == "file":
+                cached_hlth = self._item_health.get(wid)
+                if cached_hlth is not None:
+                    card.set_health_state(cached_hlth[0], cached_hlth[1])
+            elif pix is None:
+                card.set_health_state("img_missing", f"Screenshot file missing: {img_path}")
             card.setAcceptDrops(True)
             card.installEventFilter(self)
             self.cards_layout.addWidget(card)
@@ -1987,8 +2595,9 @@ class WorkspacePane(QWidget):
                 animate_opacity(card, 0.0, 1.0, 150)
 
         self._sync_card_selection_visuals()
+        self._start_async_validation(all_items)
 
-        self.drop_slot = QFrame()
+        self.drop_slot = QFrame(self.cards_holder)
         self.drop_slot.setObjectName("dropSlot")
         self.drop_slot.setMinimumSize(360, 108)
         self.drop_slot.setMaximumWidth(560)
@@ -2000,7 +2609,11 @@ class WorkspacePane(QWidget):
         d_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
         d_ico.setPixmap(lucide_pixmap("image-plus", color=self._colors["ws_empty_hint_fg"], size=22))
         dl.addWidget(d_ico)
-        d_lbl = QLabel("Drop files here to collect references — originals are never moved or deleted")
+        d_lbl = QLabel("")
+        if self._filter_text and not items:
+            d_lbl.setText(f"No matches for '{self._filter_text}'")
+        else:
+            d_lbl.setText("Drop files here to collect references — originals are never moved or deleted")
         d_lbl.setWordWrap(True)
         d_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         d_lbl.setStyleSheet(f"color: {self._colors['ws_empty_hint_fg']}; font-size: 8.5pt; border: none; background: transparent;")
@@ -2008,8 +2621,8 @@ class WorkspacePane(QWidget):
         dl.addWidget(d_lbl)
         self.drop_slot.setAcceptDrops(True)
         self.drop_slot.installEventFilter(self)
-        self.drop_slot.setVisible(len(items) == 0)
         self.cards_layout.addWidget(self.drop_slot)
+        self.drop_slot.setVisible(len(items) == 0)
         self.cards_layout.invalidate()
         self.cards_holder.updateGeometry()
 
@@ -2085,6 +2698,8 @@ class WorkspacePane(QWidget):
             self.switch_workspace(str(ws_id))
 
     def switch_workspace(self, workspace_id: str) -> None:
+        self._cancel_health_checks()
+        self._item_health.clear()
         ws = self.store.set_active_workspace(workspace_id)
         self._active_ws_id = ws["id"]
         self._selected_workspace_item_id = ""
@@ -2459,7 +3074,7 @@ class WorkspacePane(QWidget):
             + self.header_label.sizeHint().width()
             + self.count_pill.sizeHint().width()
             + (self.temp_badge.sizeHint().width() if self.temp_badge.isVisible() else 0)
-            + 135
+            + 265
         )
         max_lbl_w = max(90, min(420, content_w - reserved))
         elided = self.undo_banner_label.fontMetrics().elidedText(
@@ -2580,6 +3195,7 @@ class WorkspacePane(QWidget):
         sender = self.sender()
         widget = sender if isinstance(sender, QWidget) else self.cards_scroll
         menu = QMenu(self)
+        a_add_files = menu.addAction(lucide_icon("plus", size=14), "Add Files…")
         paste_label = "Paste (Ctrl+V)"
         cb_mime = QApplication.clipboard().mimeData()
         if cb_mime is not None:
@@ -2593,7 +3209,13 @@ class WorkspacePane(QWidget):
         a_add_sel = menu.addAction(lucide_icon("plus", size=14), "Add Selected Files")
         a_add_sel.setEnabled(bool(self.get_selected_explorer_paths()))
         menu.addSeparator()
-        a_clear = menu.addAction(lucide_icon("trash", size=14), "Clear Workspace…")
+        a_sel_all = menu.addAction(lucide_icon("square-check", size=14), "Select All\tCtrl+A")
+        a_sel_all.setEnabled(bool(self._selection_order))
+        a_filter = menu.addAction(lucide_icon("search", size=14), "Filter\tCtrl+F")
+        a_copy_all = menu.addAction(lucide_icon("copy", size=14), "Copy All Paths")
+        a_copy_all.setEnabled(bool(self.store.list_workspace_items(self.active_workspace_id())))
+        menu.addSeparator()
+        a_clear = menu.addAction(lucide_icon("x", size=14), "Clear References…")
         a_clear.setEnabled(bool(self.store.list_workspace_items(self.active_workspace_id())))
         a_undo = None
         if self._deleted_stack:
@@ -2602,6 +3224,12 @@ class WorkspacePane(QWidget):
             lbl = top.get("label") or top.get("workspace", {}).get("name", "item")
             if kind == "added_items":
                 undo_txt = f"Undo Add {lbl}"
+            elif kind == "items_batch":
+                undo_txt = f"Undo Remove {lbl}"
+            elif kind == "reorder":
+                undo_txt = "Undo Reorder"
+            elif kind == "transfer":
+                undo_txt = f"Undo {lbl}"
             elif kind == "item":
                 undo_txt = f"Undo Remove '{lbl}'"
             else:
@@ -2609,12 +3237,20 @@ class WorkspacePane(QWidget):
             menu.addSeparator()
             a_undo = menu.addAction(lucide_icon("undo-2", size=14), undo_txt)
         chosen = menu.exec(widget.mapToGlobal(pos))
-        if chosen is a_paste:
+        if chosen is a_add_files:
+            self.add_files_dialog()
+        elif chosen is a_paste:
             self.paste_from_clipboard()
         elif chosen is a_add_sel:
             self.add_current_selection()
+        elif chosen is a_sel_all:
+            self.select_all_cards()
+        elif chosen is a_filter:
+            self.open_inline_filter()
+        elif chosen is a_copy_all:
+            self.copy_workspace_paths()
         elif chosen is a_clear:
-            self.clear_with_confirm()
+            self.clear_references_with_batch_undo()
         elif a_undo is not None and chosen is a_undo:
             self.undo_last_removal()
 
@@ -2886,6 +3522,18 @@ class WorkspacePane(QWidget):
         if has_ctrl and key == Qt.Key.Key_A and not has_shift:
             self.select_all_cards()
             return True
+        if has_ctrl and key == Qt.Key.Key_F and not has_shift:
+            self.open_inline_filter()
+            return True
+        if (key == Qt.Key.Key_F10 and has_shift) or (key == Qt.Key.Key_Menu and not has_ctrl):
+            target = self.focused_row_id()
+            card = self._cards_by_row_id.get(target) if target else None
+            if card is not None:
+                gpos = card.mapToGlobal(card.rect().center())
+                self._on_card_context_menu(card.workspace_id, card.item_type, card.item_id, gpos)
+            else:
+                self._show_content_context_menu(QPoint(24, 24))
+            return True
         if has_ctrl and key == Qt.Key.Key_C and has_shift:
             self.copy_selected_paths_text()
             return True
@@ -3009,70 +3657,135 @@ class WorkspacePane(QWidget):
         self._sync_card_selection_visuals()
         self.item_edit_requested.emit(item_type, item_id)
 
-    def _on_card_context_menu(self, row_id: str, item_type: str, item_id: str, global_pos) -> None:
-        from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw, open_in_default_app
+    def _build_card_context_menu(self, row_id: str, item_type: str, item_id: str) -> tuple[QMenu, dict]:
+        """Build full capability-guarded reference-only context menu (zero disk delete actions!)."""
+        from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS
 
-        # Preserve multi-selection when right-clicking a selected card; otherwise select just it
         if row_id not in self._selected_row_ids:
             self._selected_row_ids = {row_id}
             self._selection_anchor_id = row_id
+            self._focused_row_id = row_id
             self._sync_card_selection_visuals()
         sel_ids = self.selected_row_ids()
         sel_count = len(sel_ids)
+        active_ws = self.active_workspace_id()
+        card = self._cards_by_row_id.get(row_id)
+        hlth = card.health_state() if card is not None else "ok"
 
         menu = QMenu(self)
-        a_note = menu.addAction(lucide_icon("file-text", size=14), "Edit Item Note & Labels…")
-        a_edit = None
-        a_open = None
-        a_copy = None
-        a_copy_sel = None
-        if sel_count > 1:
-            items_map = {it["workspace_id"]: it for it in self.store.list_workspace_items(self.active_workspace_id())}
-            sel_files = [
-                Path(items_map[rid]["record"]["resolved_path"])
-                for rid in sel_ids
-                if rid in items_map and items_map[rid]["item_type"] == "file"
-            ]
-            if sel_files:
-                a_copy_sel = menu.addAction(lucide_icon("copy", size=14), f"Copy {len(sel_files)} Selected Files")
-        elif item_type == "screenshot":
-            a_edit = menu.addAction(lucide_icon("pencil", size=14), "Annotate Screenshot")
-        else:
-            rec = self.store.get_file_record(item_id)
-            if rec:
-                fp = Path(rec["resolved_path"])
-                if fp.suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
-                    a_edit = menu.addAction(lucide_icon("pencil", size=14), "Annotate Image")
-                a_open = menu.addAction(
-                    lucide_icon("external-link", size=14),
-                    "Open in CorelDRAW" if fp.suffix.lower() == ".cdr" else "Open in Default App",
-                )
-                a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy File")
-        menu.addSeparator()
-        rem_label = f"Remove {sel_count} Selected from Workspace" if sel_count > 1 else "Remove from Workspace"
-        a_remove = menu.addAction(lucide_icon("x", size=14), rem_label)
+        handlers: dict = {}
 
-        chosen = menu.exec(global_pos)
-        if chosen is a_note:
-            self.item_note_requested.emit(item_type, item_id)
-        elif a_edit is not None and chosen is a_edit:
-            self.item_edit_requested.emit(item_type, item_id)
-        elif a_copy_sel is not None and chosen is a_copy_sel:
-            self.copy_selected_file_to_clipboard()
-        elif a_copy is not None and chosen is a_copy:
-            self.copy_item_to_clipboard(item_type, item_id)
-        elif a_open is not None and chosen is a_open:
+        a_open = menu.addAction(lucide_icon("external-link", size=14), "Open\tEnter")
+        handlers["open"] = a_open
+        a_preview = menu.addAction(lucide_icon("eye", size=14), "Quick Preview\tSpace")
+        handlers["preview"] = a_preview
+        a_note = menu.addAction(lucide_icon("file-text", size=14), "Edit Item Note & Labels…")
+        handlers["note"] = a_note
+        if sel_count == 1 and item_type == "screenshot":
+            handlers["edit"] = menu.addAction(lucide_icon("pencil", size=14), "Annotate Screenshot")
+        elif sel_count == 1 and item_type == "file":
             rec = self.store.get_file_record(item_id)
-            if rec:
-                fp = Path(rec["resolved_path"])
-                _ok, msg = open_in_coreldraw(fp) if fp.suffix.lower() == ".cdr" else open_in_default_app(fp)
-                self.status_message.emit(msg)
-        elif chosen is a_remove:
-            if sel_count > 1:
-                for rid in list(sel_ids):
-                    self._on_remove_clicked(rid)
-            else:
-                self._on_remove_clicked(row_id)
+            if rec and Path(rec["resolved_path"]).suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
+                handlers["edit"] = menu.addAction(lucide_icon("pencil", size=14), "Annotate Image")
+
+        if item_type == "file":
+            menu.addSeparator()
+            a_rev_app = menu.addAction(lucide_icon("folder", size=14), "Reveal in Labelit Browser")
+            handlers["reveal_browser"] = a_rev_app
+            a_rev_win = menu.addAction(lucide_icon("folder-open", size=14), "Reveal in Windows Explorer")
+            a_rev_win.setEnabled(hlth not in ("missing", "offline"))
+            handlers["reveal_explorer"] = a_rev_win
+            if hlth == "missing":
+                handlers["locate"] = menu.addAction(lucide_icon("search", size=14), "Locate…")
+            elif hlth == "offline":
+                handlers["retry"] = menu.addAction(lucide_icon("refresh-cw", size=14), "Retry Check")
+
+        other_ws = [ws for ws in self.store.list_workspaces() if str(ws["id"]) != active_ws]
+        move_map: dict = {}
+        copy_map: dict = {}
+        if other_ws:
+            menu.addSeparator()
+            move_menu = menu.addMenu(lucide_icon("folder-output", size=14), "Move to Workspace")
+            copy_menu = menu.addMenu(lucide_icon("copy-plus", size=14), "Copy to Workspace")
+            for ws in other_ws:
+                wid = str(ws["id"])
+                wname = str(ws["name"])
+                move_map[move_menu.addAction(wname)] = wid
+                copy_map[copy_menu.addAction(wname)] = wid
+        handlers["move_map"] = move_map
+        handlers["copy_map"] = copy_map
+
+        status_menu = menu.addMenu(lucide_icon("circle-check", size=14), "Set Status")
+        status_map = {}
+        for skey, slbl in (("unlabeled", "Unlabeled"), ("in_progress", "In Progress"), ("done", "Done")):
+            status_map[status_menu.addAction(slbl)] = skey
+        handlers["status_map"] = status_map
+
+        if item_type == "file" or sel_count > 1:
+            menu.addSeparator()
+            handlers["copy_path"] = menu.addAction(lucide_icon("copy", size=14), "Copy Path\tCtrl+Shift+C")
+
+        menu.addSeparator()
+        rem_label = f"Remove {sel_count} References\tDel" if sel_count > 1 else "Remove Reference\tDel"
+        handlers["remove"] = menu.addAction(lucide_icon("x", size=14), rem_label)
+        handlers["sel_ids"] = sel_ids
+        return menu, handlers
+
+    def _on_card_context_menu(self, row_id: str, item_type: str, item_id: str, global_pos) -> None:
+        from app.services.win_nav import reveal_in_windows_explorer
+
+        menu, h = self._build_card_context_menu(row_id, item_type, item_id)
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        sel_ids = h["sel_ids"]
+        if chosen is h.get("open"):
+            self._activate_focused_or_selected()
+        elif chosen is h.get("preview"):
+            self.quick_preview_requested.emit(row_id)
+        elif chosen is h.get("note"):
+            self.item_note_requested.emit(item_type, item_id)
+        elif chosen is h.get("edit"):
+            self.item_edit_requested.emit(item_type, item_id)
+        elif chosen is h.get("reveal_browser"):
+            rec = self.store.get_file_record(item_id)
+            if rec and rec.get("resolved_path"):
+                self.reveal_in_browser_requested.emit(str(rec["resolved_path"]))
+        elif chosen is h.get("reveal_explorer"):
+            rec = self.store.get_file_record(item_id)
+            if rec and rec.get("resolved_path"):
+                fp = Path(str(rec["resolved_path"]))
+                _ok, msg = reveal_in_windows_explorer(fp if fp.exists() else fp.parent)
+                if msg:
+                    self.status_message.emit(msg)
+        elif chosen is h.get("locate"):
+            self.locate_missing_file(row_id, item_id)
+        elif chosen is h.get("retry"):
+            self.retry_item_check(row_id)
+        elif chosen in h["move_map"]:
+            self.transfer_cards_to_workspace(
+                h["move_map"][chosen], self.active_workspace_id(), sel_ids, copy=False
+            )
+        elif chosen in h["copy_map"]:
+            self.transfer_cards_to_workspace(
+                h["copy_map"][chosen], self.active_workspace_id(), sel_ids, copy=True
+            )
+        elif chosen in h["status_map"]:
+            new_st = h["status_map"][chosen]
+            items_by_id = {it["workspace_id"]: it for it in self.store.list_workspace_items(self.active_workspace_id())}
+            updated = 0
+            for rid in sel_ids:
+                it = items_by_id.get(rid)
+                if it is not None and self.store.set_workspace_item_status(it["item_type"], it["item_id"], new_st):
+                    updated += 1
+            if updated:
+                self.refresh()
+                self.workspace_changed.emit()
+                self.status_message.emit(f"Set status to '{new_st.replace('_', ' ').title()}' on {updated} item(s)")
+        elif chosen is h.get("copy_path"):
+            self.copy_selected_paths_text()
+        elif chosen is h.get("remove"):
+            self.remove_selected_cards_with_guard()
 
     def _on_remove_clicked(self, workspace_id: str) -> None:
         name = "item"

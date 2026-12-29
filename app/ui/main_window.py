@@ -2824,6 +2824,9 @@ class MainWindow(QMainWindow):
             return
         if self.explorer.clear_cut_state():
             return
+        if self.workspace.is_filter_open():
+            self.workspace.close_inline_filter()
+            return
         self.workspace.clear_drag_visuals()
         self.workspace.clear_selection()
         self.explorer.clear_selection()
@@ -2991,6 +2994,11 @@ class MainWindow(QMainWindow):
                 focus is self.explorer or self.explorer.isAncestorOf(focus)
             ):
                 self.explorer.focus_search()
+                return
+            if self.center_stack.currentIndex() == 0 and (
+                focus is self.workspace or self.workspace.isAncestorOf(focus)
+            ):
+                self.workspace.open_inline_filter()
                 return
         self._switch_center_view(2)
         self.search_pane.refresh_filter_choices()

@@ -2888,6 +2888,30 @@ class DataStore:
         self.conn.commit()
         return self.get_workspace_screenshot(screenshot_id)
 
+    def set_workspace_item_status(self, item_type: str, item_id: str, status: str) -> bool:
+        """Explicitly set status ('unlabeled'|'in_progress'|'done') on a file or screenshot."""
+        if status not in VALID_STATUSES:
+            raise ValueError(f"Invalid status: {status}")
+        now = utc_now_iso()
+        if item_type == "file":
+            cur = self.conn.execute(
+                "UPDATE files SET status = ?, status_manual = 1, updated_at = ? WHERE id = ?",
+                (status, now, item_id),
+            )
+            if cur.rowcount == 0:
+                return False
+            self._update_fts_for_file(item_id)
+            self.conn.commit()
+            return True
+        if item_type == "screenshot":
+            cur = self.conn.execute(
+                "UPDATE workspace_screenshots SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, item_id),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+        return False
+
     def list_workspace_items(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         target_ws = workspace_id or self.get_active_workspace_id()
         rows = self.conn.execute(
