@@ -1788,6 +1788,81 @@ class DataStore:
             )
         self.conn.commit()
 
+    def add_workflow_node(
+        self,
+        workflow_id: str,
+        *,
+        node_kind: str,
+        title: str,
+        step_kind: str = "",
+        color: str = "",
+        note: str = "",
+        x: float = 0.0,
+        y: float = 0.0,
+        width: float = 216.0,
+        height: float = 78.0,
+        meta: dict[str, Any] | None = None,
+        node_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a step or sticky note node on a workflow (never touches real files)."""
+        nid = node_id or str(uuid.uuid4())
+        now = utc_now_iso()
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        self.conn.execute(
+            "INSERT INTO workflow_nodes("
+            "id, workflow_id, node_kind, ref_type, ref_id, title, note, step_kind, color, "
+            "x, y, width, height, meta_json, updated_at"
+            ") VALUES (?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                nid,
+                workflow_id,
+                str(node_kind),
+                str(title),
+                str(note),
+                str(step_kind),
+                str(color),
+                float(x),
+                float(y),
+                float(width),
+                float(height),
+                meta_json,
+                now,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_nodes WHERE id = ?", (nid,)).fetchone()
+        out = dict(row)
+        out["file_record"] = None
+        return out
+
+    def update_workflow_node_meta(
+        self,
+        node_id: str,
+        *,
+        title: str | None = None,
+        note: str | None = None,
+        color: str | None = None,
+        step_kind: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update a step/sticky node's title, note, colour, step kind, or metadata (e.g. attached files)."""
+        cur = self.conn.execute("SELECT * FROM workflow_nodes WHERE id = ?", (node_id,)).fetchone()
+        if cur is None:
+            return None
+        new_title = str(cur["title"] or "") if title is None else str(title)
+        new_note = str(cur["note"] or "") if note is None else str(note)
+        new_color = str(cur["color"] or "") if color is None else str(color)
+        new_sk = str(cur["step_kind"] or "") if step_kind is None else str(step_kind)
+        new_meta = str(cur["meta_json"] or "{}") if meta is None else json.dumps(meta, ensure_ascii=False)
+        self.conn.execute(
+            "UPDATE workflow_nodes SET title = ?, note = ?, color = ?, step_kind = ?, "
+            "meta_json = ?, updated_at = ? WHERE id = ?",
+            (new_title, new_note, new_color, new_sk, new_meta, utc_now_iso(), node_id),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM workflow_nodes WHERE id = ?", (node_id,)).fetchone()
+        return dict(row) if row is not None else None
+
     def delete_workflow_node(self, node_id: str) -> None:
         self.conn.execute(
             "DELETE FROM workflow_edges WHERE source_node_id = ? OR target_node_id = ?",

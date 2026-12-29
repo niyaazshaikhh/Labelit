@@ -1,0 +1,493 @@
+"""Step nodes and Sticky Note items for Workflow Canvas Phase 5 (mapping only)."""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Any
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject
+
+from app.ui.icons import lucide_pixmap
+from app.ui.theme import theme_colors
+
+STEP_W = 216.0
+STEP_H = 78.0
+STICKY_W = 224.0
+STICKY_H = 118.0
+PORT_HIT_RADIUS = 14.0
+
+# step_kind -> (display_label, lucide_icon_name, default_hex_color, badge_text)
+STEP_SPECS: dict[str, tuple[str, str, str, str]] = {
+    "design": ("Design", "pencil", "#4FC1FF", "STEP"),
+    "approval": ("Approval", "circle-check", "#E5B567", "CHECK"),
+    "dai": ("Dai", "crop", "#E2934A", "STEP"),
+    "punch": ("Punch", "circle", "#B180D7", "STEP"),
+    "sheet": ("Sheet", "layers", "#73C991", "FINAL"),
+    "custom": ("Custom Step", "tag", "#9CDCFE", "STEP"),
+}
+
+STEP_ORDER = ("design", "approval", "dai", "punch", "sheet", "custom")
+
+
+def parse_meta(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            d = json.loads(raw)
+            if isinstance(d, dict):
+                return d
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return {}
+
+
+class StepNodeItem(QGraphicsObject):
+    """Production step node (Design, Approval, Dai, Punch, Sheet, Custom) with ports & attached files."""
+
+    position_changed = Signal(str, float, float)
+    geometry_changed = Signal(str)
+    context_menu_requested = Signal(str, object)
+    edit_requested = Signal(str)
+
+    def __init__(
+        self,
+        node_data: dict[str, Any],
+        *,
+        theme_eff: str = "dark",
+        colors: dict[str, str] | None = None,
+        parent: QGraphicsItem | None = None,
+    ):
+        super().__init__(parent)
+        self.node_id = str(node_data["id"])
+        self.node_kind = "step"
+        sk = str(node_data.get("step_kind") or "custom").lower()
+        self.step_kind = sk if sk in STEP_SPECS else "custom"
+        spec_lbl, _spec_ic, spec_col, _badge = STEP_SPECS[self.step_kind]
+        self._title = str(node_data.get("title") or spec_lbl)
+        self._note = str(node_data.get("note") or "")
+        self._color = str(node_data.get("color") or spec_col)
+        self._meta = parse_meta(node_data.get("meta_json"))
+        self._theme_eff = theme_eff
+        self._colors = colors or theme_colors("dark")
+        self._hovered = False
+        self._hovered_port: str | None = None
+        self._snap_port: str | None = None
+        self._drop_hover = False
+        self._suppress_pos_signal = True
+
+        self.setFlags(
+            QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+            | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+            | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
+        )
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setZValue(2.0)
+        self.setPos(float(node_data.get("x", 0.0) or 0.0), float(node_data.get("y", 0.0) or 0.0))
+        self._refresh_tooltip()
+        self._suppress_pos_signal = False
+
+    def title(self) -> str:
+        return self._title
+
+    def note(self) -> str:
+        return self._note
+
+    def color(self) -> str:
+        return self._color
+
+    def meta(self) -> dict[str, Any]:
+        return dict(self._meta)
+
+    def attached_files(self) -> list[dict[str, str]]:
+        raw = self._meta.get("attached_files")
+        if not isinstance(raw, list):
+            return []
+        return [dict(x) for x in raw if isinstance(x, dict) and (x.get("path") or x.get("name"))]
+
+    def set_meta(
+        self,
+        *,
+        title: str | None = None,
+        note: str | None = None,
+        color: str | None = None,
+        step_kind: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if title is not None:
+            self._title = str(title)
+        if note is not None:
+            self._note = str(note)
+        if color is not None and color.strip():
+            self._color = color.strip()
+        if step_kind is not None and step_kind.lower() in STEP_SPECS:
+            self.step_kind = step_kind.lower()
+        if meta is not None:
+            self._meta = dict(meta)
+        self._refresh_tooltip()
+        self.update()
+
+    def set_drop_hover(self, on: bool) -> None:
+        if self._drop_hover != on:
+            self._drop_hover = on
+            self.update()
+
+    def _refresh_tooltip(self) -> None:
+        files = self.attached_files()
+        parts = [f"{self._title} ({STEP_SPECS[self.step_kind][0]})"]
+        if files:
+            names = ", ".join(str(f.get("name") or "") for f in files[:4] if f.get("name"))
+            if len(files) > 4:
+                names += f" (+{len(files) - 4} more)"
+            parts.append(f"Attached: {names}")
+        if self._note.strip():
+            parts.append(f"Note: {self._note.strip().replace(chr(10), ' ')[:140]}")
+        parts.append("Double-click to rename, edit note, or attach files")
+        self.setToolTip("\n".join(parts))
+
+    def port_local_pos(self, port: str) -> QPointF:
+        return QPointF(STEP_W if port == "out" else 0.0, STEP_H / 2.0)
+
+    def port_scene_pos(self, port: str) -> QPointF:
+        return self.mapToScene(self.port_local_pos(port))
+
+    def port_at(self, local_pos: QPointF) -> str | None:
+        p_out = self.port_local_pos("out")
+        if math.hypot(local_pos.x() - p_out.x(), local_pos.y() - p_out.y()) <= PORT_HIT_RADIUS:
+            return "out"
+        p_in = self.port_local_pos("in")
+        if math.hypot(local_pos.x() - p_in.x(), local_pos.y() - p_in.y()) <= PORT_HIT_RADIUS:
+            return "in"
+        return None
+
+    def set_snap_port(self, port: str | None) -> None:
+        if self._snap_port != port:
+            self._snap_port = port
+            self.update()
+
+    def apply_theme(self, theme_eff: str, colors: dict[str, str]) -> None:
+        self._theme_eff = theme_eff
+        self._colors = colors
+        self.update()
+
+    def card_size(self) -> tuple[float, float]:
+        return STEP_W, STEP_H
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return QRectF(-16.0, -8.0, STEP_W + 32.0, STEP_H + 16.0)
+
+    def shape(self) -> QPainterPath:  # noqa: N802
+        p = QPainterPath()
+        p.addRoundedRect(QRectF(0.0, 0.0, STEP_W, STEP_H), 8.0, 8.0)
+        p.addEllipse(self.port_local_pos("in"), PORT_HIT_RADIUS, PORT_HIT_RADIUS)
+        p.addEllipse(self.port_local_pos("out"), PORT_HIT_RADIUS, PORT_HIT_RADIUS)
+        return p
+
+    def paint(self, painter: QPainter, _option, _widget=None) -> None:  # noqa: N802
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        card_rect = QRectF(0.0, 0.0, STEP_W, STEP_H)
+        selected = self.isSelected()
+        is_dark = self._theme_eff == "dark"
+        spec_lbl, icon_name, _def_col, badge_txt = STEP_SPECS[self.step_kind]
+        accent = QColor(self._color)
+
+        bg = QColor("#252526" if is_dark else "#FFFFFF")
+        if self._drop_hover:
+            border_col = QColor("#4FC1FF")
+            border_w = 2.4
+        elif selected:
+            border_col = QColor(self._colors["primary"])
+            border_w = 2.0
+        elif self._hovered:
+            border_col = accent
+            border_w = 1.5
+        else:
+            border_col = QColor(accent.red(), accent.green(), accent.blue(), 125)
+            border_w = 1.1
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 68 if is_dark else 26))
+        painter.drawRoundedRect(card_rect.translated(0.0, 2.0), 8.0, 8.0)
+
+        painter.setBrush(bg)
+        painter.setPen(QPen(border_col, border_w))
+        painter.drawRoundedRect(card_rect, 8.0, 8.0)
+
+        # Top colour bar
+        clip = QPainterPath()
+        clip.addRoundedRect(card_rect, 8.0, 8.0)
+        painter.save()
+        painter.setClipPath(clip)
+        painter.fillRect(QRectF(0.0, 0.0, STEP_W, 3.5), accent)
+        painter.restore()
+
+        # Tinted icon tile
+        tile = QRectF(12.0, 20.0, 40.0, 40.0)
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 46 if is_dark else 34))
+        painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 130), 1.0))
+        painter.drawRoundedRect(tile, 8.0, 8.0)
+        pm = lucide_pixmap(icon_name, color=accent.name(), size=20, dpr=2.0)
+        if not pm.isNull():
+            painter.drawPixmap(QPointF(tile.center().x() - 10.0, tile.center().y() - 10.0), pm)
+
+        # Title + badge
+        text_x = 62.0
+        badge_w = 46.0
+        title_w = STEP_W - text_x - badge_w - 14.0
+        tf = QFont("Segoe UI", 9.5)
+        tf.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(tf)
+        painter.setPen(QColor(self._colors["text_strong"] if selected else self._colors["text"]))
+        elided_t = QFontMetrics(tf).elidedText(self._title, Qt.TextElideMode.ElideRight, int(max(40, title_w)))
+        painter.drawText(QRectF(text_x, 18.0, max(40, title_w), 22.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_t)
+
+        # Step badge pill (STEP / CHECK / FINAL)
+        b_rect = QRectF(STEP_W - badge_w - 10.0, 20.0, badge_w, 17.0)
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 38))
+        painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 120), 0.9))
+        painter.drawRoundedRect(b_rect, 4.0, 4.0)
+        bf = QFont("Segoe UI", 6.5)
+        bf.setBold(True)
+        painter.setFont(bf)
+        painter.setPen(accent)
+        painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+        # Subtitle: attached files count or step hint
+        files = self.attached_files()
+        sub_txt = (
+            f"{len(files)} file{'s' if len(files) != 1 else ''} attached"
+            if files
+            else ("Branch: approved / changes" if self.step_kind == "approval" else spec_lbl)
+        )
+        sf = QFont("Segoe UI", 7)
+        painter.setFont(sf)
+        painter.setPen(QColor(self._colors["text"] if files else self._colors["muted"]))
+        elided_sub = QFontMetrics(sf).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(STEP_W - text_x - 14.0))
+        painter.drawText(QRectF(text_x, 42.0, STEP_W - text_x - 14.0, 18.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_sub)
+
+        # Input/output ports with hover & snap glow
+        for port_name in ("in", "out"):
+            pt = self.port_local_pos(port_name)
+            hot = (self._hovered_port == port_name) or (self._snap_port == port_name)
+            if hot:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(0, 120, 212, 78))
+                painter.drawEllipse(pt, 12.0, 12.0)
+                painter.setBrush(QColor("#0078D4"))
+                painter.setPen(QPen(QColor("#4FC1FF" if is_dark else "#FFFFFF"), 2.0))
+                painter.drawEllipse(pt, 7.0, 7.0)
+            else:
+                painter.setBrush(QColor("#1F1F1F" if is_dark else "#F8FAFC"))
+                painter.setPen(QPen(accent if (selected or self._hovered) else QColor("#8A909B" if is_dark else "#64748B"), 1.8))
+                painter.drawEllipse(pt, 5.5, 5.5)
+
+        painter.restore()
+
+    def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:  # noqa: N802
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            self.geometry_changed.emit(self.node_id)
+            if not self._suppress_pos_signal:
+                pos = value
+                self.position_changed.emit(self.node_id, float(pos.x()), float(pos.y()))
+        return super().itemChange(change, value)
+
+    def hoverEnterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._hovered_port = self.port_at(event.pos())
+        self.setCursor(Qt.CursorShape.CrossCursor if self._hovered_port else Qt.CursorShape.OpenHandCursor)
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverMoveEvent(self, event) -> None:  # noqa: N802
+        np = self.port_at(event.pos())
+        if np != self._hovered_port:
+            self._hovered_port = np
+            self.setCursor(Qt.CursorShape.CrossCursor if np else Qt.CursorShape.OpenHandCursor)
+            self.update()
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._hovered_port = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self.setCursor(Qt.CursorShape.CrossCursor if self._hovered_port else Qt.CursorShape.OpenHandCursor)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.edit_requested.emit(self.node_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self.context_menu_requested.emit(self.node_id, event.screenPos())
+        event.accept()
+
+
+class StickyNodeItem(QGraphicsObject):
+    """Warm amber Sticky Note remark card (no ports; editable inline via right details panel)."""
+
+    position_changed = Signal(str, float, float)
+    geometry_changed = Signal(str)
+    context_menu_requested = Signal(str, object)
+    edit_requested = Signal(str)
+
+    def __init__(
+        self,
+        node_data: dict[str, Any],
+        *,
+        theme_eff: str = "dark",
+        colors: dict[str, str] | None = None,
+        parent: QGraphicsItem | None = None,
+    ):
+        super().__init__(parent)
+        self.node_id = str(node_data["id"])
+        self.node_kind = "sticky"
+        self.step_kind = ""
+        self._title = str(node_data.get("title") or "STICKY NOTE")
+        self._note = str(node_data.get("note") or "")
+        self._color = str(node_data.get("color") or "#CCA700")
+        self._meta = parse_meta(node_data.get("meta_json"))
+        self._theme_eff = theme_eff
+        self._colors = colors or theme_colors("dark")
+        self._hovered = False
+        self._suppress_pos_signal = True
+
+        self.setFlags(
+            QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
+            | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+            | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
+        )
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setZValue(1.5)
+        self.setPos(float(node_data.get("x", 0.0) or 0.0), float(node_data.get("y", 0.0) or 0.0))
+        self.setToolTip("Sticky note · Double-click to edit remarks")
+        self._suppress_pos_signal = False
+
+    def title(self) -> str:
+        return self._title
+
+    def note(self) -> str:
+        return self._note
+
+    def color(self) -> str:
+        return self._color
+
+    def meta(self) -> dict[str, Any]:
+        return dict(self._meta)
+
+    def card_size(self) -> tuple[float, float]:
+        return STICKY_W, STICKY_H
+
+    def set_meta(
+        self,
+        *,
+        title: str | None = None,
+        note: str | None = None,
+        color: str | None = None,
+        step_kind: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if title is not None:
+            self._title = str(title)
+        if note is not None:
+            self._note = str(note)
+        if color is not None and color.strip():
+            self._color = color.strip()
+        if meta is not None:
+            self._meta = dict(meta)
+        self.update()
+
+    def apply_theme(self, theme_eff: str, colors: dict[str, str]) -> None:
+        self._theme_eff = theme_eff
+        self._colors = colors
+        self.update()
+
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        return QRectF(-4.0, -4.0, STICKY_W + 8.0, STICKY_H + 10.0)
+
+    def paint(self, painter: QPainter, _option, _widget=None) -> None:  # noqa: N802
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_dark = self._theme_eff == "dark"
+        selected = self.isSelected()
+        accent = QColor(self._color)
+        rect = QRectF(0.0, 0.0, STICKY_W, STICKY_H)
+
+        bg = QColor("#2B2516" if is_dark else "#FEF9C3")
+        bd = QColor(self._colors["primary"] if selected else (accent.darker(115) if is_dark else accent))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 62 if is_dark else 24))
+        painter.drawRoundedRect(rect.translated(0.0, 2.0), 8.0, 8.0)
+        painter.setBrush(bg)
+        painter.setPen(QPen(bd, 2.0 if selected else 1.2))
+        painter.drawRoundedRect(rect, 8.0, 8.0)
+
+        # Header
+        hf = QFont("Segoe UI", 7.2)
+        hf.setBold(True)
+        painter.setFont(hf)
+        painter.setPen(accent if is_dark else accent.darker(160))
+        hdr = (self._title or "STICKY NOTE").upper()
+        painter.drawText(QRectF(12.0, 10.0, STICKY_W - 24.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, hdr)
+
+        # Wrapped body text
+        bf = QFont("Segoe UI", 8.5)
+        painter.setFont(bf)
+        painter.setPen(QColor("#E5DEC8" if is_dark else "#3B3112"))
+        body_txt = self._note.strip() or "Double-click to write a remark…"
+        if not self._note.strip():
+            painter.setPen(QColor(self._colors["muted"]))
+        painter.drawText(
+            QRectF(12.0, 30.0, STICKY_W - 24.0, STICKY_H - 40.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+            body_txt,
+        )
+        painter.restore()
+
+    def itemChange(self, change: QGraphicsItem.GraphicsItemChange, value: Any) -> Any:  # noqa: N802
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            self.geometry_changed.emit(self.node_id)
+            if not self._suppress_pos_signal:
+                pos = value
+                self.position_changed.emit(self.node_id, float(pos.x()), float(pos.y()))
+        return super().itemChange(change, value)
+
+    def hoverEnterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.edit_requested.emit(self.node_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self.context_menu_requested.emit(self.node_id, event.screenPos())
+        event.accept()

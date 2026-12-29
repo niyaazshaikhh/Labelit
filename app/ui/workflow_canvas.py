@@ -32,6 +32,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGraphicsItem,
@@ -51,7 +52,19 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from app.ui.dialog_base import ask_text, pick_color
 from app.ui.widgets import FlowLayout
+from app.ui.workflow_nodes import (
+    STEP_H,
+    STEP_ORDER,
+    STEP_SPECS,
+    STEP_W,
+    STICKY_H,
+    STICKY_W,
+    StepNodeItem,
+    StickyNodeItem,
+    parse_meta,
+)
 
 from app.db.store import DataStore
 from app.services.filesystem import open_in_coreldraw, open_in_default_app
@@ -103,19 +116,31 @@ def _can_accept_mime(mime: QMimeData | None) -> bool:
     return bool(mime is not None and (mime.hasFormat(LABELIT_PATHS_MIME) or mime.hasUrls()))
 
 
-def _bezier_edge_geometry(p1: QPointF, p2: QPointF) -> tuple[QPainterPath, QPolygonF]:
-    """Compute smooth directional cubic Bezier path and target arrowhead polygon."""
+def _bezier_edge_geometry(
+    p1: QPointF,
+    p2: QPointF,
+    *,
+    rework_top_y: float | None = None,
+    same_col_down: bool = False,
+) -> tuple[QPainterPath, QPolygonF]:
+    """Compute directional cubic Bezier path & arrowhead (with high arched rework loops)."""
     dx = p2.x() - p1.x()
-    if dx >= -12.0:
+    if same_col_down:
+        # Clean solid drop-bend down to a stacked step in the same column (never misread as rework)
+        mid_y = (p1.y() + p2.y()) / 2.0
+        c1 = QPointF(p1.x() + 42.0, mid_y)
+        c2 = QPointF(p2.x() - 42.0, mid_y)
+    elif rework_top_y is not None or dx < -12.0:
+        # Elevated arch cleanly ABOVE intermediate nodes so rework arrows never overlap forward edges/cards
+        top_y = rework_top_y if rework_top_y is not None else (min(p1.y(), p2.y()) - 92.0)
+        lift = max(84.0, max(p1.y(), p2.y()) - top_y)
+        out_x = 56.0
+        c1 = QPointF(p1.x() + out_x, top_y - lift * 0.25)
+        c2 = QPointF(p2.x() - out_x, top_y - lift * 0.25)
+    else:
         ctrl = max(56.0, min(220.0, abs(dx) * 0.5))
         c1 = QPointF(p1.x() + ctrl, p1.y())
         c2 = QPointF(p2.x() - ctrl, p2.y())
-    else:
-        # Backward loop bows gently outward so the arrowhead stays crisp & legible
-        ctrl = max(90.0, min(220.0, abs(dx) * 0.45 + 56.0))
-        y_off = 54.0 if p2.y() >= p1.y() else -54.0
-        c1 = QPointF(p1.x() + ctrl, p1.y() + y_off)
-        c2 = QPointF(p2.x() - ctrl, p2.y() + y_off)
 
     path = QPainterPath(p1)
     path.cubicTo(c1, c2, p2)
@@ -581,6 +606,8 @@ class _WorkflowEdgeItem(QGraphicsObject):
         self._label_center: QPointF | None = None
         self._pill_scale: float = 1.0
         self._pill_rect = QRectF()
+        self._rework_top_y: float | None = None
+        self.is_rework: bool = False
 
         self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setAcceptHoverEvents(True)
@@ -683,11 +710,32 @@ class _WorkflowEdgeItem(QGraphicsObject):
             return "target"
         return None
 
-    def update_geometry(self) -> None:
+    def _is_same_col_down(self) -> bool:
+        sx = self._source_node.pos().x()
+        tx = self._target_node.pos().x()
+        sy = self._source_node.pos().y()
+        ty = self._target_node.pos().y()
+        return abs(tx - sx) < 60.0 and ty > sy + 40.0
+
+    def update_geometry(self, *, rework_top_y: float | None = None) -> None:
         self.prepareGeometryChange()
         self._p1 = self._source_node.port_scene_pos(self.source_port)
         self._p2 = self._target_node.port_scene_pos(self.target_port)
-        self._path, self._arrow = _bezier_edge_geometry(self._p1, self._p2)
+        same_col = self._is_same_col_down()
+        self.is_rework = (not same_col) and (
+            (self._target_node.pos().x() < self._source_node.pos().x() - 60.0)
+            or (rework_top_y is not None)
+        )
+        if rework_top_y is not None and not same_col:
+            self._rework_top_y = rework_top_y
+        elif not self.is_rework:
+            self._rework_top_y = None
+        self._path, self._arrow = _bezier_edge_geometry(
+            self._p1,
+            self._p2,
+            rework_top_y=(self._rework_top_y if self.is_rework else None),
+            same_col_down=same_col,
+        )
         self._refresh_tooltip()
         self._recompute_pill_rect()
         self.update()
@@ -726,11 +774,18 @@ class _WorkflowEdgeItem(QGraphicsObject):
         elif self._hovered:
             stroke_col = QColor("#4FC1FF" if is_dark else "#0078D4")
             stroke_w = 2.5
+        elif self.is_rework:
+            stroke_col = QColor("#E5B567" if is_dark else "#B45309")
+            stroke_w = 2.1
         else:
             stroke_col = QColor("#8A909B" if is_dark else "#64748B")
             stroke_w = 2.0
 
-        painter.setPen(QPen(stroke_col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        pen_style = Qt.PenStyle.DashLine if self.is_rework else Qt.PenStyle.SolidLine
+        pen = QPen(stroke_col, stroke_w, pen_style, Qt.PenCapStyle.RoundCap)
+        if self.is_rework:
+            pen.setDashPattern([6.0, 4.0])
+        painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(self._path)
 
@@ -883,7 +938,10 @@ class _WorkflowGraphicsView(QGraphicsView):
     viewport_changed = Signal()
     zoom_changed = Signal(float)
     files_dropped = Signal(list, object)  # (list[Path], QPointF scene_pos)
+    files_dropped_on_step = Signal(str, list)  # (step_node_id, list[Path])
     connection_dropped = Signal(str, str, str, str, str)  # (fixed_node, fixed_port, target_node, target_port, reconnect_edge_id)
+    connection_dropped_on_empty = Signal(str, str, object, object)  # (fixed_node_id, fixed_port, scene_pos, global_pos)
+    canvas_context_menu_requested = Signal(object, object)  # (scene_pos, global_pos)
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None):
         super().__init__(scene, parent)
@@ -899,11 +957,12 @@ class _WorkflowGraphicsView(QGraphicsView):
 
         # Active wire drag state (new connection OR reconnecting an existing edge end)
         self._wire_active = False
-        self._wire_fixed_node: _FileNodeItem | None = None
+        self._wire_fixed_node: Any = None
         self._wire_fixed_port: str = "out"
         self._wire_reconnect_edge_id: str = ""
         self._wire_cursor_scene = QPointF()
-        self._wire_snap_target: tuple[_FileNodeItem, str] | None = None
+        self._wire_snap_target: tuple[Any, str] | None = None
+        self._step_drop_target: StepNodeItem | None = None
 
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing
@@ -1035,11 +1094,11 @@ class _WorkflowGraphicsView(QGraphicsView):
         radius: float,
         require_port: str | None = None,
         exclude_node_id: str = "",
-    ) -> tuple[_FileNodeItem, str] | None:
-        best: tuple[float, _FileNodeItem, str] | None = None
+    ) -> tuple[Any, str] | None:
+        best: tuple[float, Any, str] | None = None
         ports = (require_port,) if require_port else ("out", "in")
         for it in self.scene().items():
-            if not isinstance(it, _FileNodeItem):
+            if not isinstance(it, (_FileNodeItem, StepNodeItem)):
                 continue
             if exclude_node_id and it.node_id == exclude_node_id:
                 continue
@@ -1051,6 +1110,12 @@ class _WorkflowGraphicsView(QGraphicsView):
         if best is None:
             return None
         return best[1], best[2]
+
+    def _step_item_at_scene(self, scene_pos: QPointF) -> StepNodeItem | None:
+        for it in self.scene().items(scene_pos):
+            if isinstance(it, StepNodeItem):
+                return it
+        return None
 
     def _clear_snap_highlight(self) -> None:
         if self._wire_snap_target is not None:
@@ -1155,23 +1220,39 @@ class _WorkflowGraphicsView(QGraphicsView):
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
         if _can_accept_mime(event.mimeData()):
+            hit = self._step_item_at_scene(self.mapToScene(event.position().toPoint()))
+            if self._step_drop_target is not None and self._step_drop_target is not hit:
+                self._step_drop_target.set_drop_hover(False)
+            self._step_drop_target = hit
+            if hit is not None:
+                hit.set_drop_hover(True)
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        if self._step_drop_target is not None:
+            self._step_drop_target.set_drop_hover(False)
+            self._step_drop_target = None
         if self._drop_active:
             self._drop_active = False
             self.viewport().update()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        if self._step_drop_target is not None:
+            self._step_drop_target.set_drop_hover(False)
+            self._step_drop_target = None
         self._drop_active = False
         self.viewport().update()
         paths = extract_drop_paths(event.mimeData())
         if paths:
             scene_pos = self.mapToScene(event.position().toPoint())
-            self.files_dropped.emit(paths, scene_pos)
+            hit_step = self._step_item_at_scene(scene_pos)
+            if hit_step is not None:
+                self.files_dropped_on_step.emit(hit_step.node_id, paths)
+            else:
+                self.files_dropped.emit(paths, scene_pos)
             event.acceptProposedAction()
             return
         super().dropEvent(event)
@@ -1281,6 +1362,14 @@ class _WorkflowGraphicsView(QGraphicsView):
                     snap[1],
                     reconnect_id,
                 )
+            elif fixed_node is not None and not reconnect_id:
+                scene_pos = self.mapToScene(event.pos())
+                self.connection_dropped_on_empty.emit(
+                    fixed_node.node_id,
+                    fixed_port,
+                    scene_pos,
+                    event.globalPosition().toPoint(),
+                )
             event.accept()
             return
         if event.button() == Qt.MouseButton.MiddleButton and self._mid_panning:
@@ -1289,6 +1378,14 @@ class _WorkflowGraphicsView(QGraphicsView):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        scene_pos = self.mapToScene(event.pos())
+        if self.scene().itemAt(scene_pos, self.transform()) is None:
+            self.canvas_context_menu_requested.emit(scene_pos, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
@@ -1339,8 +1436,11 @@ class WorkflowCanvasPane(QWidget):
         self._sources_mode = "workspace"
         self._drawer_items_by_path: dict[str, list[QListWidgetItem]] = {}
         self._editing_edge_id: str = ""
+        self._editing_node_id: str = ""
         self._loading_edge_panel = False
+        self._loading_node_panel = False
         self._pending_edge_meta: dict[str, tuple[str, str, str, str]] = {}  # id -> (old_l, old_n, new_l, new_n)
+        self._pending_node_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
 
         if self.thumbnails is not None:
             self.thumbnails.thumbnail_ready.connect(self._on_thumbnail_ready)
@@ -1423,6 +1523,13 @@ class WorkflowCanvasPane(QWidget):
         self.pan_btn.setToolTip("Pan tool (H / Space / Middle-drag)")
         self.pan_btn.clicked.connect(lambda: self._set_tool("pan"))
         tb.addWidget(self.pan_btn)
+
+        self.add_btn = QPushButton("Add")
+        self.add_btn.setObjectName("iconBtn")
+        self.add_btn.setFixedHeight(28)
+        self.add_btn.setToolTip("Add a production step (Design, Approval, Dai, Punch, Sheet, Custom) or Sticky Note")
+        self.add_btn.clicked.connect(self._show_top_add_menu)
+        tb.addWidget(self.add_btn)
 
         tb.addStretch(1)
 
@@ -1508,7 +1615,10 @@ class WorkflowCanvasPane(QWidget):
         self.view.viewport_changed.connect(self._on_viewport_changed)
         self.view.zoom_changed.connect(self._on_zoom_changed)
         self.view.files_dropped.connect(self._on_files_dropped)
+        self.view.files_dropped_on_step.connect(self._on_files_dropped_on_step)
         self.view.connection_dropped.connect(self._on_connection_dropped)
+        self.view.connection_dropped_on_empty.connect(self._on_connection_dropped_on_empty)
+        self.view.canvas_context_menu_requested.connect(self._show_canvas_context_menu)
         host_lay.addWidget(self.view, 1)
 
         # Inline floating popup for double-clicking an arrow
@@ -1638,6 +1748,92 @@ class WorkflowCanvasPane(QWidget):
         self.ep_saved_lbl = QLabel("Saved automatically")
         ep_lay.addWidget(self.ep_saved_lbl)
 
+        # ---- Right Step / Sticky Details Panel (floating overlay, zero canvas jump!) ----
+        self.node_panel = QFrame(self.canvas_host)
+        self.node_panel.setObjectName("sidePanel")
+        self.node_panel.setFixedWidth(256)
+        self.node_panel.setVisible(False)
+        np_lay = QVBoxLayout(self.node_panel)
+        np_lay.setContentsMargins(10, 10, 10, 10)
+        np_lay.setSpacing(6)
+
+        np_hdr = QHBoxLayout()
+        np_hdr.setSpacing(6)
+        self.np_ico = QLabel()
+        self.np_ico.setFixedSize(16, 16)
+        np_hdr.addWidget(self.np_ico)
+        self.np_hdr_lbl = QLabel("STEP")
+        self.np_hdr_lbl.setObjectName("sectionHdr")
+        np_hdr.addWidget(self.np_hdr_lbl, 1)
+        self.np_close_btn = QPushButton()
+        self.np_close_btn.setObjectName("iconBtn")
+        self.np_close_btn.setFixedSize(22, 22)
+        self.np_close_btn.setToolTip("Hide details")
+        self.np_close_btn.clicked.connect(lambda: self.node_panel.setVisible(False))
+        np_hdr.addWidget(self.np_close_btn)
+        np_lay.addLayout(np_hdr)
+
+        np_name_cap = QLabel("Name")
+        np_name_cap.setObjectName("mutedLabel")
+        np_name_cap.setStyleSheet("font-size: 8pt; font-weight: 600;")
+        np_lay.addWidget(np_name_cap)
+        self.np_title_edit = QLineEdit()
+        self.np_title_edit.setPlaceholderText("Step or note title…")
+        self.np_title_edit.textChanged.connect(self._on_node_panel_changed)
+        np_lay.addWidget(self.np_title_edit)
+
+        self.np_type_row = QWidget()
+        ntr = QHBoxLayout(self.np_type_row)
+        ntr.setContentsMargins(0, 0, 0, 0)
+        ntr.setSpacing(6)
+        self.np_kind_combo = QComboBox()
+        for sk in STEP_ORDER:
+            self.np_kind_combo.addItem(STEP_SPECS[sk][0], sk)
+        self.np_kind_combo.currentIndexChanged.connect(self._on_node_panel_kind_changed)
+        ntr.addWidget(self.np_kind_combo, 1)
+        self.np_color_btn = QPushButton()
+        self.np_color_btn.setFixedSize(28, 26)
+        self.np_color_btn.setToolTip("Pick colour")
+        self.np_color_btn.clicked.connect(self._pick_node_color)
+        ntr.addWidget(self.np_color_btn)
+        np_lay.addWidget(self.np_type_row)
+
+        np_note_cap = QLabel("Note")
+        np_note_cap.setObjectName("mutedLabel")
+        np_note_cap.setStyleSheet("font-size: 8pt; font-weight: 600; margin-top: 2px;")
+        np_lay.addWidget(np_note_cap)
+        self.np_note_edit = QPlainTextEdit()
+        self.np_note_edit.setPlaceholderText("Write remarks or instructions…")
+        self.np_note_edit.textChanged.connect(self._on_node_panel_changed)
+        np_lay.addWidget(self.np_note_edit, 1)
+
+        self.np_files_box = QWidget()
+        nfb = QVBoxLayout(self.np_files_box)
+        nfb.setContentsMargins(0, 2, 0, 0)
+        nfb.setSpacing(4)
+        nf_hdr = QHBoxLayout()
+        nf_lbl = QLabel("Attached files")
+        nf_lbl.setObjectName("mutedLabel")
+        nf_lbl.setStyleSheet("font-size: 8pt; font-weight: 600;")
+        nf_hdr.addWidget(nf_lbl, 1)
+        self.np_attach_btn = QPushButton("Attach")
+        self.np_attach_btn.setObjectName("iconBtn")
+        self.np_attach_btn.setFixedHeight(22)
+        self.np_attach_btn.setToolTip("Attach file path(s) to this step (never moves or copies originals)")
+        self.np_attach_btn.clicked.connect(self._attach_file_via_dialog)
+        nf_hdr.addWidget(self.np_attach_btn)
+        nfb.addLayout(nf_hdr)
+        self.np_files_list = QListWidget()
+        self.np_files_list.setMaximumHeight(110)
+        self.np_files_list.setToolTip("Right-click a file to detach it from this step")
+        self.np_files_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.np_files_list.customContextMenuRequested.connect(self._show_attached_file_menu)
+        nfb.addWidget(self.np_files_list)
+        np_lay.addWidget(self.np_files_box)
+
+        self.np_saved_lbl = QLabel("Saved automatically")
+        np_lay.addWidget(self.np_saved_lbl)
+
         root.addLayout(body, 1)
         self.canvas_host.installEventFilter(self)
 
@@ -1683,6 +1879,7 @@ class WorkflowCanvasPane(QWidget):
         self.wf_icon_lbl.setPixmap(lucide_pixmap("workflow", color=accent, size=18))
         self.select_btn.setIcon(lucide_icon("mouse-pointer-2", color=text, size=14))
         self.pan_btn.setIcon(lucide_icon("hand", color=text, size=14))
+        self.add_btn.setIcon(lucide_icon("plus", color=accent, size=14))
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
         self.done_btn.setIcon(lucide_icon("arrow-left", color="#FFFFFF", size=14))
 
@@ -1710,6 +1907,12 @@ class WorkflowCanvasPane(QWidget):
         self.ep_close_btn.setIcon(lucide_icon("x", color=text, size=13))
         self.ep_route_lbl.setStyleSheet(f"color: {text}; font-size: 8pt; font-weight: 600;")
         self.ep_saved_lbl.setStyleSheet(f"color: {muted}; font-size: 7.5pt;")
+        self.node_panel.setStyleSheet(
+            f"QFrame#sidePanel {{ background-color: {side}; border-left: 1px solid {border}; }}"
+        )
+        self.np_close_btn.setIcon(lucide_icon("x", color=text, size=13))
+        self.np_attach_btn.setIcon(lucide_icon("paperclip" if False else "plus", color=accent, size=12))
+        self.np_saved_lbl.setStyleSheet(f"color: {muted}; font-size: 7.5pt;")
         self.label_popup.apply_theme(eff, c)
         for item in self._nodes_by_id.values():
             item.apply_theme(eff, c)
@@ -1742,7 +1945,11 @@ class WorkflowCanvasPane(QWidget):
         self.zoom_pill.adjustSize()
         self.zoom_pill.move(14, max(10, h - self.zoom_pill.height() - 14))
         self.edge_panel.setGeometry(max(0, w - 256), 0, 256, h)
-        self.edge_panel.raise_()
+        self.node_panel.setGeometry(max(0, w - 256), 0, 256, h)
+        if self.edge_panel.isVisible():
+            self.edge_panel.raise_()
+        if self.node_panel.isVisible():
+            self.node_panel.raise_()
         if self.label_popup.isVisible():
             self.label_popup.raise_()
         self._sync_empty_visibility()
@@ -1771,17 +1978,42 @@ class WorkflowCanvasPane(QWidget):
         self._edges_by_node.clear()
         self.scene.clear()
 
-    def _register_node_item(self, item: _FileNodeItem) -> None:
+    def _register_node_item(self, item: Any) -> None:
         self._nodes_by_id[item.node_id] = item
-        p_str = item.file_path()
-        if p_str:
-            norm = os.path.normcase(os.path.normpath(p_str))
-            self._nodes_by_path.setdefault(norm, []).append(item)
-            self._attach_node_thumbnail(item, Path(p_str))
+        if isinstance(item, _FileNodeItem):
+            p_str = item.file_path()
+            if p_str:
+                norm = os.path.normcase(os.path.normpath(p_str))
+                self._nodes_by_path.setdefault(norm, []).append(item)
+                self._attach_node_thumbnail(item, Path(p_str))
+        else:
+            item.edit_requested.connect(self._on_node_edit_requested)
         item.position_changed.connect(self._on_node_position_changed)
         item.geometry_changed.connect(self._on_node_geometry_changed)
         item.context_menu_requested.connect(self._show_node_context_menu)
         self.scene.addItem(item)
+
+    def _create_graphics_node(self, nd: dict[str, Any], eff: str, c: dict[str, str]) -> Any:
+        kind = str(nd.get("node_kind") or "file").lower()
+        if kind == "step":
+            return StepNodeItem(nd, theme_eff=eff, colors=c)
+        if kind == "sticky":
+            return StickyNodeItem(nd, theme_eff=eff, colors=c)
+        return _FileNodeItem(nd, theme_eff=eff, colors=c)
+
+    def _relayout_rework_edges(self) -> None:
+        """Stack backward rework arrows cleanly ABOVE all intermediate cards so none overlap."""
+        rework_edges = [
+            e for e in self._edges_by_id.values()
+            if (not e._is_same_col_down())
+            and e._target_node.pos().x() < e._source_node.pos().x() - 60.0
+        ]
+        if not rework_edges:
+            return
+        all_tops = [n.pos().y() for n in self._nodes_by_id.values()]
+        base_top = min(all_tops) if all_tops else 0.0
+        for lane, edge in enumerate(sorted(rework_edges, key=lambda e: e.edge_id)):
+            edge.update_geometry(rework_top_y=base_top - 64.0 - lane * 38.0)
 
     def _register_edge_item(self, edge: _WorkflowEdgeItem) -> None:
         self._edges_by_id[edge.edge_id] = edge
@@ -1870,13 +2102,360 @@ class WorkflowCanvasPane(QWidget):
             placed.append(QRectF(best_pt.x() - hw - 4.0, best_pt.y() - hh - 3.0, sz.width() + 8.0, sz.height() + 6.0))
 
     def _on_scene_selection_changed(self) -> None:
-        sel_edges = [it for it in self.scene.selectedItems() if isinstance(it, _WorkflowEdgeItem)]
-        if len(sel_edges) == 1:
+        sel = self.scene.selectedItems()
+        sel_edges = [it for it in sel if isinstance(it, _WorkflowEdgeItem)]
+        sel_editable_nodes = [it for it in sel if isinstance(it, (StepNodeItem, StickyNodeItem))]
+        if len(sel_edges) == 1 and not sel_editable_nodes:
+            self._flush_pending_node_meta()
+            self._editing_node_id = ""
+            self.node_panel.setVisible(False)
             self._load_edge_panel(sel_edges[0])
-        else:
+        elif len(sel_editable_nodes) == 1 and not sel_edges:
             self._flush_pending_edge_meta()
             self._editing_edge_id = ""
             self.edge_panel.setVisible(False)
+            self._load_node_panel(sel_editable_nodes[0])
+        else:
+            self._flush_pending_edge_meta()
+            self._flush_pending_node_meta()
+            self._editing_edge_id = ""
+            self._editing_node_id = ""
+            self.edge_panel.setVisible(False)
+            self.node_panel.setVisible(False)
+
+    def _on_node_edit_requested(self, node_id: str) -> None:
+        item = self._nodes_by_id.get(node_id)
+        if not isinstance(item, (StepNodeItem, StickyNodeItem)):
+            return
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self._load_node_panel(item)
+        if isinstance(item, StickyNodeItem):
+            self.np_note_edit.setFocus()
+        else:
+            self.np_title_edit.setFocus()
+            self.np_title_edit.selectAll()
+
+    def _load_node_panel(self, item: StepNodeItem | StickyNodeItem) -> None:
+        if self._editing_node_id and self._editing_node_id != item.node_id:
+            self._flush_pending_node_meta()
+        self._editing_node_id = item.node_id
+        self._loading_node_panel = True
+        try:
+            is_sticky = isinstance(item, StickyNodeItem)
+            self.np_hdr_lbl.setText("STICKY NOTE" if is_sticky else "STEP")
+            ic_name = "file-text" if is_sticky else STEP_SPECS[item.step_kind][1]
+            self.np_ico.setPixmap(lucide_pixmap(ic_name, color=item.color(), size=14))
+            self.np_title_edit.setText(item.title())
+            self.np_note_edit.setPlainText(item.note())
+            self.np_color_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {item.color()}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+            )
+            self.np_kind_combo.setVisible(not is_sticky)
+            self.np_files_box.setVisible(not is_sticky)
+            if not is_sticky:
+                idx = self.np_kind_combo.findData(item.step_kind)
+                if idx >= 0:
+                    self.np_kind_combo.setCurrentIndex(idx)
+                self._refresh_attached_files_list(item)
+            self.np_saved_lbl.setText("Saved automatically")
+        finally:
+            self._loading_node_panel = False
+        self.node_panel.setVisible(True)
+        self.node_panel.raise_()
+
+    def _refresh_attached_files_list(self, item: StepNodeItem) -> None:
+        self.np_files_list.clear()
+        for f in item.attached_files():
+            name = str(f.get("name") or Path(str(f.get("path") or "")).name or "File")
+            li = QListWidgetItem(lucide_icon("file", size=13), name)
+            li.setData(Qt.ItemDataRole.UserRole, f)
+            li.setToolTip(str(f.get("path") or name))
+            self.np_files_list.addItem(li)
+
+    def _snapshot_node_meta(self, item: StepNodeItem | StickyNodeItem) -> dict[str, Any]:
+        return {
+            "title": item.title(),
+            "note": item.note(),
+            "color": item.color(),
+            "step_kind": item.step_kind,
+            "meta": item.meta(),
+        }
+
+    def _on_node_panel_changed(self) -> None:
+        if self._loading_node_panel or not self._editing_node_id:
+            return
+        item = self._nodes_by_id.get(self._editing_node_id)
+        if not isinstance(item, (StepNodeItem, StickyNodeItem)):
+            return
+        old = self._pending_node_meta[item.node_id][0] if item.node_id in self._pending_node_meta else self._snapshot_node_meta(item)
+        new_t = self.np_title_edit.text().strip() or ("STICKY NOTE" if isinstance(item, StickyNodeItem) else item.title())
+        new_n = self.np_note_edit.toPlainText()
+        item.set_meta(title=new_t, note=new_n)
+        self._pending_node_meta[item.node_id] = (old, self._snapshot_node_meta(item))
+        self.np_saved_lbl.setText("Saving…")
+        self._save_timer.start()
+
+    def _on_node_panel_kind_changed(self) -> None:
+        if self._loading_node_panel or not self._editing_node_id:
+            return
+        item = self._nodes_by_id.get(self._editing_node_id)
+        if not isinstance(item, StepNodeItem):
+            return
+        new_sk = str(self.np_kind_combo.currentData() or "custom")
+        old = self._snapshot_node_meta(item)
+        _lbl, ic_name, def_col, _bd = STEP_SPECS.get(new_sk, STEP_SPECS["custom"])
+        item.set_meta(step_kind=new_sk, color=def_col)
+        self.np_ico.setPixmap(lucide_pixmap(ic_name, color=def_col, size=14))
+        self.np_color_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {def_col}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+        )
+        new = self._snapshot_node_meta(item)
+        self.store.update_workflow_node_meta(item.node_id, step_kind=new_sk, color=def_col)
+        self._push_undo({"kind": "node_meta", "node_id": item.node_id, "old": old, "new": new})
+
+    def _pick_node_color(self) -> None:
+        if not self._editing_node_id:
+            return
+        item = self._nodes_by_id.get(self._editing_node_id)
+        if not isinstance(item, (StepNodeItem, StickyNodeItem)):
+            return
+        chosen = pick_color(self, QColor(item.color()), "Choose Colour")
+        if chosen is None or not chosen.isValid():
+            return
+        hex_col = chosen.name()
+        old = self._snapshot_node_meta(item)
+        item.set_meta(color=hex_col)
+        self.np_color_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {hex_col}; border: 1px solid #3C3C3C; border-radius: 4px; }}"
+        )
+        new = self._snapshot_node_meta(item)
+        self.store.update_workflow_node_meta(item.node_id, color=hex_col)
+        self._push_undo({"kind": "node_meta", "node_id": item.node_id, "old": old, "new": new})
+
+    def _flush_pending_node_meta(self) -> None:
+        if not self._pending_node_meta:
+            return
+        items = list(self._pending_node_meta.items())
+        self._pending_node_meta.clear()
+        for nid, (old, new) in items:
+            if old == new:
+                continue
+            try:
+                self.store.update_workflow_node_meta(
+                    nid,
+                    title=new["title"],
+                    note=new["note"],
+                    color=new["color"],
+                    step_kind=new["step_kind"],
+                    meta=new["meta"],
+                )
+                self._push_undo({"kind": "node_meta", "node_id": nid, "old": old, "new": new})
+            except Exception:
+                pass
+        if self._editing_node_id:
+            self.np_saved_lbl.setText("✓ Saved")
+
+    def attach_files_to_step(self, step_id: str, paths: list[Path]) -> int:
+        item = self._nodes_by_id.get(step_id)
+        if not isinstance(item, StepNodeItem) or not paths:
+            return 0
+        old = self._snapshot_node_meta(item)
+        meta = item.meta()
+        attached = list(item.attached_files())
+        existing_keys = {os.path.normcase(os.path.normpath(str(f.get("path") or ""))) for f in attached}
+        added = 0
+        for p in paths:
+            if not p.is_file():
+                continue
+            k = os.path.normcase(os.path.normpath(str(p)))
+            if k in existing_keys:
+                continue
+            rec = self.store.get_or_register_file(p, compute_hash=False)
+            attached.append({"file_id": str(rec["id"]), "name": str(rec.get("name") or p.name), "path": str(p)})
+            existing_keys.add(k)
+            added += 1
+        if added == 0:
+            return 0
+        meta["attached_files"] = attached
+        item.set_meta(meta=meta)
+        new = self._snapshot_node_meta(item)
+        self.store.update_workflow_node_meta(step_id, meta=meta)
+        self._push_undo({"kind": "node_meta", "node_id": step_id, "old": old, "new": new})
+        if self._editing_node_id == step_id:
+            self._refresh_attached_files_list(item)
+        self._emit_status_hint(extra=f"Attached {added} file(s) to '{item.title()}'")
+        return added
+
+    def _on_files_dropped_on_step(self, step_id: str, paths: list[Path]) -> None:
+        self.attach_files_to_step(step_id, paths)
+
+    def _attach_file_via_dialog(self) -> None:
+        if not self._editing_node_id:
+            return
+        start = self._get_current_folder() if callable(self._get_current_folder) else ""
+        files, _ = QFileDialog.getOpenFileNames(self, "Attach Files to Step (Paths Only)", start)
+        if files:
+            self.attach_files_to_step(self._editing_node_id, [Path(f) for f in files])
+
+    def _show_attached_file_menu(self, pos: QPoint) -> None:
+        if not self._editing_node_id:
+            return
+        item = self._nodes_by_id.get(self._editing_node_id)
+        li = self.np_files_list.itemAt(pos)
+        if not isinstance(item, StepNodeItem) or li is None:
+            return
+        fdict = li.data(Qt.ItemDataRole.UserRole) or {}
+        menu = QMenu(self)
+        a_det = menu.addAction(lucide_icon("x", size=13), "Detach from Step")
+        if menu.exec(self.np_files_list.mapToGlobal(pos)) is a_det:
+            old = self._snapshot_node_meta(item)
+            meta = item.meta()
+            meta["attached_files"] = [
+                f for f in item.attached_files() if str(f.get("path")) != str(fdict.get("path"))
+            ]
+            item.set_meta(meta=meta)
+            new = self._snapshot_node_meta(item)
+            self.store.update_workflow_node_meta(item.node_id, meta=meta)
+            self._push_undo({"kind": "node_meta", "node_id": item.node_id, "old": old, "new": new})
+            self._refresh_attached_files_list(item)
+
+    def _populate_add_menu(
+        self,
+        menu: QMenu,
+        scene_pos: QPointF,
+        *,
+        connect_from: tuple[str, str] | None = None,
+    ) -> None:
+        def _spawn(sk: str, branch_label: str = "") -> None:
+            if sk == "custom":
+                name, ok = ask_text(self, "New Custom Step", "Step name", icon_name="tag", confirm_text="Add")
+                if not ok or not name.strip():
+                    return
+                node = self.add_step_node("custom", scene_pos=scene_pos, title=name.strip())
+            else:
+                node = self.add_step_node(sk, scene_pos=scene_pos)
+            if node is not None and connect_from is not None:
+                fn_id, fp = connect_from
+                self._on_connection_dropped(fn_id, fp, node.node_id, "in" if fp == "out" else "out", "")
+                if branch_label:
+                    for e in self._edges_by_node.get(node.node_id, []):
+                        if (fp == "out" and e.source_node_id == fn_id) or (fp == "in" and e.target_node_id == fn_id):
+                            self.store.update_workflow_edge_meta(e.edge_id, label=branch_label)
+                            e.set_meta(branch_label, e.note)
+                            self._layout_edge_labels()
+                            break
+
+        # Quick Approval branch shortcuts when dragging a wire out of an Approval node!
+        if connect_from is not None:
+            src_item = self._nodes_by_id.get(connect_from[0])
+            if isinstance(src_item, StepNodeItem) and src_item.step_kind == "approval" and connect_from[1] == "out":
+                a_ok = menu.addAction(lucide_icon("circle-check", size=14, color="#73C991"), "Approved → Sheet")
+                a_ok.triggered.connect(lambda: _spawn("sheet", "approved"))
+                a_chg = menu.addAction(lucide_icon("rotate-ccw", size=14, color="#E5B567"), "Changes needed → Design")
+                a_chg.triggered.connect(lambda: _spawn("design", "changes needed"))
+                menu.addSeparator()
+
+        for sk in STEP_ORDER:
+            lbl, ic_name, col_hex, _bd = STEP_SPECS[sk]
+            text = "Custom Step…" if sk == "custom" else lbl
+            act = menu.addAction(lucide_icon(ic_name, size=14, color=col_hex), text)
+            act.triggered.connect(lambda _c=False, k=sk: _spawn(k))
+
+        if connect_from is None:
+            menu.addSeparator()
+            a_st = menu.addAction(lucide_icon("file-text", size=14, color="#CCA700"), "Sticky Note")
+            a_st.triggered.connect(lambda: self.add_sticky_note(scene_pos=scene_pos))
+
+    def _show_top_add_menu(self) -> None:
+        menu = QMenu(self)
+        center = self.view.mapToScene(self.view.viewport().rect().center())
+        self._populate_add_menu(menu, center)
+        menu.exec(self.add_btn.mapToGlobal(QPoint(0, self.add_btn.height())))
+
+    def _show_canvas_context_menu(self, scene_pos: QPointF, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        self._populate_add_menu(menu, scene_pos)
+        menu.exec(global_pos)
+
+    def _on_connection_dropped_on_empty(
+        self, fixed_node_id: str, fixed_port: str, scene_pos: QPointF, global_pos: QPoint
+    ) -> None:
+        menu = QMenu(self)
+        self._populate_add_menu(menu, scene_pos, connect_from=(fixed_node_id, fixed_port))
+        menu.exec(global_pos)
+
+    def add_step_node(
+        self,
+        step_kind: str,
+        *,
+        scene_pos: QPointF | None = None,
+        title: str | None = None,
+        color: str | None = None,
+        note: str = "",
+    ) -> StepNodeItem | None:
+        if not self._workflow_id:
+            return None
+        sk = step_kind.lower() if step_kind.lower() in STEP_SPECS else "custom"
+        spec_lbl, _ic, spec_col, _bd = STEP_SPECS[sk]
+        if scene_pos is None:
+            scene_pos = self.view.mapToScene(self.view.viewport().rect().center())
+        nd = self.store.add_workflow_node(
+            self._workflow_id,
+            node_kind="step",
+            step_kind=sk,
+            title=(title or spec_lbl).strip(),
+            color=(color or spec_col),
+            note=note,
+            x=float(scene_pos.x()) - STEP_W / 2.0,
+            y=float(scene_pos.y()) - STEP_H / 2.0,
+            width=STEP_W,
+            height=STEP_H,
+        )
+        eff, c = _current_palette_colors()
+        item = StepNodeItem(nd, theme_eff=eff, colors=c)
+        self._register_node_item(item)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self._set_tool("select")
+        self._sync_empty_visibility()
+        self._push_undo({"kind": "add_node", "node_id": item.node_id})
+        self._emit_status_hint(extra=f"Added step: {item.title()}")
+        return item
+
+    def add_sticky_note(
+        self,
+        *,
+        scene_pos: QPointF | None = None,
+        title: str = "STICKY NOTE",
+        note: str = "",
+        color: str = "#CCA700",
+    ) -> StickyNodeItem | None:
+        if not self._workflow_id:
+            return None
+        if scene_pos is None:
+            scene_pos = self.view.mapToScene(self.view.viewport().rect().center())
+        nd = self.store.add_workflow_node(
+            self._workflow_id,
+            node_kind="sticky",
+            title=title,
+            note=note,
+            color=color,
+            x=float(scene_pos.x()) - STICKY_W / 2.0,
+            y=float(scene_pos.y()) - STICKY_H / 2.0,
+            width=STICKY_W,
+            height=STICKY_H,
+        )
+        eff, c = _current_palette_colors()
+        item = StickyNodeItem(nd, theme_eff=eff, colors=c)
+        self._register_node_item(item)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self._set_tool("select")
+        self._sync_empty_visibility()
+        self._push_undo({"kind": "add_node", "node_id": item.node_id})
+        self._emit_status_hint(extra="Added sticky note")
+        return item
 
     def _load_edge_panel(self, edge: _WorkflowEdgeItem) -> None:
         if self._editing_edge_id and self._editing_edge_id != edge.edge_id:
@@ -2025,6 +2604,7 @@ class WorkflowCanvasPane(QWidget):
                 edge.update_geometry()
             except RuntimeError:
                 pass
+        self._relayout_rework_edges()
         self._layout_edge_labels()
 
     def _attach_node_thumbnail(self, item: _FileNodeItem, path: Path) -> None:
@@ -2065,7 +2645,7 @@ class WorkflowCanvasPane(QWidget):
         eff, c = _current_palette_colors()
         self._clear_scene_items()
         for nd in self.store.list_workflow_nodes(self._workflow_id):
-            item = _FileNodeItem(nd, theme_eff=eff, colors=c)
+            item = self._create_graphics_node(nd, eff, c)
             self._register_node_item(item)
         for ed in self.store.list_workflow_edges(self._workflow_id):
             src = self._nodes_by_id.get(str(ed["source_node_id"]))
@@ -2077,8 +2657,11 @@ class WorkflowCanvasPane(QWidget):
         self._viewport_dirty = False
         self._pending_positions.clear()
         self._pending_edge_meta.clear()
+        self._pending_node_meta.clear()
         self.edge_panel.setVisible(False)
+        self.node_panel.setVisible(False)
         self.label_popup.setVisible(False)
+        self._relayout_rework_edges()
         self._layout_edge_labels()
         self.refresh_sources()
         self._reposition_overlays()
@@ -2298,10 +2881,12 @@ class WorkflowCanvasPane(QWidget):
         eff, c = _current_palette_colors()
         item = _WorkflowEdgeItem(ed, src, tgt, theme_eff=eff, colors=c)
         self._register_edge_item(item)
+        self._relayout_rework_edges()
+        self._layout_edge_labels()
         self.scene.clearSelection()
         item.setSelected(True)
         self._push_undo({"kind": "add_edge", "edge": dict(ed)})
-        self._emit_status_hint(extra="Connected")
+        self._emit_status_hint(extra="Rework loop added" if item.is_rework else "Connected")
 
     def _apply_edge_endpoints_in_scene(
         self, edge: _WorkflowEdgeItem, new_src_id: str, new_tgt_id: str
@@ -2333,14 +2918,17 @@ class WorkflowCanvasPane(QWidget):
         return added
 
     def delete_selected_nodes(self) -> int:
-        """Delete selected connection(s) and/or file node(s) from canvas only (never touches real files)."""
+        """Delete selected connection(s) and/or node(s) from canvas only (never touches real files)."""
         sel_edges = [it for it in self.scene.selectedItems() if isinstance(it, _WorkflowEdgeItem)]
-        sel_nodes = [it for it in self.scene.selectedItems() if isinstance(it, _FileNodeItem)]
+        sel_nodes = [
+            it for it in self.scene.selectedItems()
+            if isinstance(it, (_FileNodeItem, StepNodeItem, StickyNodeItem))
+        ]
         if not sel_edges and not sel_nodes:
             return 0
 
         removed_count = 0
-        if sel_edges:
+        if sel_edges and not sel_nodes:
             deleted_snaps: list[dict[str, Any]] = []
             for edge in sel_edges:
                 deleted_snaps.append(
@@ -2358,8 +2946,10 @@ class WorkflowCanvasPane(QWidget):
                 self.store.delete_workflow_edge(edge.edge_id)
                 self._unregister_edge_item(edge)
                 removed_count += 1
-            if deleted_snaps and not sel_nodes:
+            if deleted_snaps:
                 self._push_undo({"kind": "delete_edges", "edges": deleted_snaps})
+                self._relayout_rework_edges()
+                self._layout_edge_labels()
                 self._emit_status_hint(
                     extra=f"Removed {len(deleted_snaps)} connection(s) (Ctrl+Z to undo)"
                 )
@@ -2367,19 +2957,54 @@ class WorkflowCanvasPane(QWidget):
 
         if sel_nodes:
             for item in sel_nodes:
+                node_snap = None
+                if isinstance(item, (StepNodeItem, StickyNodeItem)):
+                    node_snap = {
+                        "id": item.node_id,
+                        "workflow_id": self._workflow_id,
+                        "node_kind": item.node_kind,
+                        "title": item.title(),
+                        "step_kind": item.step_kind,
+                        "color": item.color(),
+                        "note": item.note(),
+                        "x": float(item.pos().x()),
+                        "y": float(item.pos().y()),
+                        "width": item.card_size()[0],
+                        "height": item.card_size()[1],
+                        "meta": item.meta(),
+                    }
+                edge_snaps: list[dict[str, Any]] = []
                 for edge in list(self._edges_by_node.get(item.node_id, [])):
+                    edge_snaps.append(
+                        {
+                            "id": edge.edge_id,
+                            "workflow_id": self._workflow_id,
+                            "source_node_id": edge.source_node_id,
+                            "source_port": edge.source_port,
+                            "target_node_id": edge.target_node_id,
+                            "target_port": edge.target_port,
+                            "label": edge.label,
+                            "note": edge.note,
+                        }
+                    )
                     self._unregister_edge_item(edge)
                 self.store.delete_workflow_node(item.node_id)
                 self._nodes_by_id.pop(item.node_id, None)
                 self._pending_positions.pop(item.node_id, None)
-                p_str = item.file_path()
-                if p_str:
-                    norm = os.path.normcase(os.path.normpath(p_str))
-                    lst = self._nodes_by_path.get(norm)
-                    if lst and item in lst:
-                        lst.remove(item)
+                self._pending_node_meta.pop(item.node_id, None)
+                if isinstance(item, _FileNodeItem):
+                    p_str = item.file_path()
+                    if p_str:
+                        norm = os.path.normcase(os.path.normpath(p_str))
+                        lst = self._nodes_by_path.get(norm)
+                        if lst and item in lst:
+                            lst.remove(item)
                 self.scene.removeItem(item)
+                if node_snap is not None:
+                    self._push_undo({"kind": "delete_node", "node": node_snap, "edges": edge_snaps})
                 removed_count += 1
+            self._relayout_rework_edges()
+            self._layout_edge_labels()
             self._sync_empty_visibility()
             self._emit_status_hint(extra=f"Removed {len(sel_nodes)} node(s) from canvas")
         return removed_count
@@ -2455,6 +3080,82 @@ class WorkflowCanvasPane(QWidget):
                     self._loading_edge_panel = False
             self._emit_status_hint(extra="Undid label / note change")
             return True
+        if kind == "add_node":
+            nid = str(act["node_id"])
+            item = self._nodes_by_id.pop(nid, None)
+            if item is not None:
+                for edge in list(self._edges_by_node.get(nid, [])):
+                    self._unregister_edge_item(edge)
+                self.scene.removeItem(item)
+            self.store.delete_workflow_node(nid)
+            self._sync_empty_visibility()
+            self._emit_status_hint(extra="Undid node add")
+            return True
+        if kind == "delete_node":
+            ns = act["node"]
+            eff, c = _current_palette_colors()
+            saved_n = self.store.add_workflow_node(
+                self._workflow_id,
+                node_kind=ns["node_kind"],
+                title=ns["title"],
+                step_kind=ns.get("step_kind", ""),
+                color=ns.get("color", ""),
+                note=ns.get("note", ""),
+                x=float(ns.get("x", 0.0)),
+                y=float(ns.get("y", 0.0)),
+                width=float(ns.get("width", STEP_W)),
+                height=float(ns.get("height", STEP_H)),
+                meta=ns.get("meta") or {},
+                node_id=ns["id"],
+            )
+            item = self._create_graphics_node(saved_n, eff, c)
+            self._register_node_item(item)
+            for ed in act.get("edges", []):
+                src = self._nodes_by_id.get(str(ed["source_node_id"]))
+                tgt = self._nodes_by_id.get(str(ed["target_node_id"]))
+                if src is not None and tgt is not None:
+                    se, ok = self.store.add_workflow_edge(
+                        self._workflow_id,
+                        src.node_id,
+                        tgt.node_id,
+                        source_port=str(ed.get("source_port") or "out"),
+                        target_port=str(ed.get("target_port") or "in"),
+                        edge_id=str(ed["id"]),
+                        label=str(ed.get("label") or ""),
+                        note=str(ed.get("note") or ""),
+                    )
+                    if ok and se is not None:
+                        self._register_edge_item(_WorkflowEdgeItem(se, src, tgt, theme_eff=eff, colors=c))
+            self._relayout_rework_edges()
+            self._layout_edge_labels()
+            self._sync_empty_visibility()
+            self._emit_status_hint(extra=f"Restored '{item.title()}'")
+            return True
+        if kind == "node_meta":
+            nid = str(act["node_id"])
+            old = act["old"]
+            item = self._nodes_by_id.get(nid)
+            if not isinstance(item, (StepNodeItem, StickyNodeItem)):
+                return False
+            self.store.update_workflow_node_meta(
+                nid,
+                title=old["title"],
+                note=old["note"],
+                color=old["color"],
+                step_kind=old["step_kind"],
+                meta=old["meta"],
+            )
+            item.set_meta(
+                title=old["title"],
+                note=old["note"],
+                color=old["color"],
+                step_kind=old["step_kind"],
+                meta=old["meta"],
+            )
+            if self._editing_node_id == nid:
+                self._load_node_panel(item)
+            self._emit_status_hint(extra="Undid step / note edit")
+            return True
         return False
 
     def _show_node_context_menu(self, node_id: str, global_pos) -> None:
@@ -2465,6 +3166,30 @@ class WorkflowCanvasPane(QWidget):
             self.scene.clearSelection()
             item.setSelected(True)
         menu = QMenu(self)
+        if isinstance(item, StepNodeItem):
+            a_ed = menu.addAction(lucide_icon("pencil", size=14), "Rename / Edit Step…")
+            a_att = menu.addAction(lucide_icon("plus", size=14), "Attach File…")
+            menu.addSeparator()
+            a_del = menu.addAction(lucide_icon("trash", size=14), "Remove Step from Canvas")
+            chosen = menu.exec(global_pos)
+            if chosen is a_ed:
+                self._on_node_edit_requested(node_id)
+            elif chosen is a_att:
+                self._editing_node_id = node_id
+                self._attach_file_via_dialog()
+            elif chosen is a_del:
+                self.delete_selected_nodes()
+            return
+        if isinstance(item, StickyNodeItem):
+            a_ed = menu.addAction(lucide_icon("pencil", size=14), "Edit Sticky Note…")
+            menu.addSeparator()
+            a_del = menu.addAction(lucide_icon("trash", size=14), "Delete Sticky Note")
+            chosen = menu.exec(global_pos)
+            if chosen is a_ed:
+                self._on_node_edit_requested(node_id)
+            elif chosen is a_del:
+                self.delete_selected_nodes()
+            return
         p_str = item.file_path()
         p = Path(p_str) if p_str else None
         a_corel = menu.addAction(lucide_icon("external-link", size=14), "Open in CorelDRAW")
@@ -2505,12 +3230,14 @@ class WorkflowCanvasPane(QWidget):
             self.delete_selected_nodes()
 
     def sync_all_nodes(self) -> None:
-        """Re-read live file records (status, name, missing flag) and keep nodes synced with the app."""
+        """Re-read live file records (status, name, missing flag) and keep file nodes synced with the app."""
         if not self._workflow_id or not self._nodes_by_id:
             self.refresh_sources()
             return
         self._nodes_by_path.clear()
         for item in self._nodes_by_id.values():
+            if not isinstance(item, _FileNodeItem):
+                continue
             rec = self.store.get_file_record(item.ref_id) if item.ref_id else None
             item.update_from_record(rec, fallback_title=item.title())
             p_str = item.file_path()
@@ -2572,6 +3299,7 @@ class WorkflowCanvasPane(QWidget):
     def flush_save(self) -> None:
         self._save_timer.stop()
         self._flush_pending_edge_meta()
+        self._flush_pending_node_meta()
         if self._viewport_dirty and self._workflow_id:
             try:
                 self.store.save_workflow_viewport(self._workflow_id, self.view.get_viewport_state())
@@ -2589,6 +3317,14 @@ class WorkflowCanvasPane(QWidget):
     def close_canvas(self) -> None:
         self.flush_save()
         self.closed.emit()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        scene_pos = self.mapToScene(event.pos())
+        if self.scene().itemAt(scene_pos, self.transform()) is None:
+            self.canvas_context_menu_requested.emit(scene_pos, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
