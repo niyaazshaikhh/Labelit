@@ -26,7 +26,7 @@ def test_format_drive_label_normalizes_blank_prefixes() -> None:
     assert format_drive_label("F", 2, volume_name="USB") == "USB (F:)"
     assert (
         format_drive_label("X", 4, remote=r"\\192.0.2.1\share")
-        == "d (192.0.2.1) (X:)"
+        == "share (192.0.2.1) (X:)"
     )
     assert format_drive_label("Z", 4, remote="") == "Network Drive (Z:)"
 
