@@ -158,3 +158,30 @@ def test_empty_workspace_non_destructive_hint(tmp_path: Path) -> None:
         win.close()
         app.processEvents()
         store.close()
+
+
+def test_workspace_tray_workflow_button_opens_and_syncs_canvas(tmp_path: Path) -> None:
+    lib = tmp_path / "LIB"
+    lib.mkdir()
+    app, win, store = _make_win(tmp_path, lib, sidebar_visible=True)
+    try:
+        ws = win.workspace
+        assert ws.workflow_btn.isVisible() is True
+        assert "workflow" in ws.workflow_btn.toolTip().lower()
+        assert ws.workflow_btn.isChecked() is False
+
+        ws.workflow_btn.click()
+        app.processEvents()
+        assert win.is_workflow_active() is True
+        assert ws.workflow_btn.isChecked() is True
+        assert win.workspace_inspector.workflow_btn.isChecked() is True
+
+        win.return_to_files()
+        app.processEvents()
+        assert win.is_workflow_active() is False
+        assert ws.workflow_btn.isChecked() is False
+        assert win.workspace_inspector.workflow_btn.isChecked() is False
+    finally:
+        win.close()
+        app.processEvents()
+        store.close()

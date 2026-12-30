@@ -1052,6 +1052,7 @@ class MainWindow(QMainWindow):
         self.workspace.active_workspace_changed.connect(self._on_active_workspace_changed)
         self.workspace.active_workspace_changed.connect(lambda _wid: self.explorer.update_file_statuses())
         self.workspace.sidebar_state_changed.connect(self._on_ws_sidebar_state_changed)
+        self.workspace.workflow_requested.connect(self._open_workflow_canvas)
         self.workspace.status_message.connect(self._show_temp_message)
 
         self.shot_editor.closed.connect(self.return_to_files)
@@ -2360,6 +2361,8 @@ class MainWindow(QMainWindow):
             if hasattr(self, "workspace_inspector"):
                 self.workspace_inspector.set_workflow_active(False)
                 self.workspace_inspector.update_workflow_badge()
+            if hasattr(self, "workspace"):
+                self.workspace.set_workflow_active(False)
             self._update_counts(len(self.explorer.selected_file_paths()))
             self._sync_window_title()
             return
@@ -2477,6 +2480,10 @@ class MainWindow(QMainWindow):
         )
         wc.open_for_workspace(ws_id, ws_name)
         self.center_stack.setCurrentWidget(wc)
+        if hasattr(self, "workspace"):
+            self.workspace.set_workflow_active(True)
+        if hasattr(self, "workspace_inspector"):
+            self.workspace_inspector.set_workflow_active(True)
         wc.mark_clean_if_no_edits()
         QTimer.singleShot(0, wc.mark_clean_if_no_edits)
         wc._emit_status_hint()
@@ -2505,6 +2512,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "workspace_inspector"):
             self.workspace_inspector.set_workflow_active(True)
             self.workspace_inspector.update_workflow_badge()
+        if hasattr(self, "workspace"):
+            self.workspace.set_workflow_active(True)
 
     def _open_job_from_workflow(self, job_id: str) -> None:
         self._switch_center_view(1)

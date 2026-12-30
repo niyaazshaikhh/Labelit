@@ -1147,6 +1147,7 @@ class WorkspacePane(QWidget):
     workspace_changed = Signal()
     active_workspace_changed = Signal(str)  # workspace id
     sidebar_state_changed = Signal(bool, int)  # (expanded, width)
+    workflow_requested = Signal()
     status_message = Signal(str)
 
     def __init__(
@@ -1415,6 +1416,20 @@ class WorkspacePane(QWidget):
         ):
             if btn is not None:
                 btn.setIcon(lucide_icon(ic_name, color=self._colors["muted"], size=14))
+        for btn, ic_name in (
+            (getattr(self, "filter_btn", None), "search"),
+            (getattr(self, "sort_btn", None), "arrow-up-down"),
+            (getattr(self, "add_files_btn", None), "plus"),
+            (getattr(self, "copy_paths_btn", None), "copy"),
+            (getattr(self, "clear_refs_btn", None), "list-x"),
+        ):
+            if btn is not None:
+                btn.setIcon(lucide_icon(ic_name, color=self._colors["muted"], size=13))
+        if hasattr(self, "wf_sep"):
+            self.wf_sep.setStyleSheet(f"background-color: {self._colors['border']}; border: none;")
+        if hasattr(self, "workflow_btn"):
+            self.workflow_btn.setIcon(lucide_icon("workflow", color=self._colors["link_fg"], size=14))
+            self.set_workflow_active(bool(getattr(self, "_wf_active", False)))
         self.refresh()
 
     def set_store(self, store: DataStore) -> None:
@@ -1444,6 +1459,20 @@ class WorkspacePane(QWidget):
     def active_workspace_name(self) -> str:
         ws = self.store.get_workspace(self.active_workspace_id())
         return ws["name"] if ws else "Workspace 1"
+
+    def set_workflow_active(self, active: bool) -> None:
+        self._wf_active = bool(active)
+        if not hasattr(self, "workflow_btn"):
+            return
+        self.workflow_btn.setChecked(self._wf_active)
+        if self._wf_active:
+            c = self._colors
+            self.workflow_btn.setStyleSheet(
+                f"QToolButton {{ background-color: {c['insp_chip_bg']}; "
+                f"border: 1px solid {c['insp_chip_border']}; border-radius: 4px; }}"
+            )
+        else:
+            self.workflow_btn.setStyleSheet("")
 
     def can_undo_delete(self) -> bool:
         return bool(self._deleted_stack)
@@ -1743,6 +1772,23 @@ class WorkspacePane(QWidget):
         self.clear_refs_btn.setToolTip("Clear references… (originals stay on disk)")
         self.clear_refs_btn.clicked.connect(self.clear_references_with_batch_undo)
         hdr.addWidget(self.clear_refs_btn)
+
+        self.wf_sep = QFrame()
+        self.wf_sep.setFixedSize(1, 16)
+        self.wf_sep.setStyleSheet(f"background-color: {self._colors['border']}; border: none;")
+        hdr.addWidget(self.wf_sep)
+
+        self._wf_active = False
+        self.workflow_btn = QToolButton()
+        self.workflow_btn.setObjectName("iconBtn")
+        self.workflow_btn.setIcon(lucide_icon("workflow", color=self._colors["link_fg"], size=14))
+        self.workflow_btn.setFixedSize(24, 24)
+        self.workflow_btn.setCheckable(True)
+        self.workflow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.workflow_btn.setToolTip("Open Workflow Canvas — map process steps & links for this workspace")
+        self.workflow_btn.setAccessibleName("Open Workflow Canvas")
+        self.workflow_btn.clicked.connect(self.workflow_requested.emit)
+        hdr.addWidget(self.workflow_btn)
         outer.addLayout(hdr)
 
         # Inline tray filter bar (opened with Ctrl+F when tray has focus or Filter button)
