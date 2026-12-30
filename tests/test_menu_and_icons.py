@@ -122,6 +122,35 @@ def test_bundled_lucide_icons_load_offline_and_license_present() -> None:
     app.processEvents()
 
 
+def test_about_wordmark_font() -> None:
+    from unittest.mock import patch
+
+    from PySide6.QtGui import QRawFont
+    from PySide6.QtWidgets import QLabel, QWidget
+
+    from app.ui.dialog_base import StyledDialog
+    from app.ui.theme import build_stylesheet
+
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+
+    def inspect_about(dlg: StyledDialog) -> int:
+        assert dlg.windowTitle() == "About Labelit"
+        dlg.setStyleSheet(build_stylesheet("dark"))
+        dlg.ensurePolished()
+        title = dlg.header_frame.findChild(QLabel, "dlgTitle")
+        assert title.text() == "Labelit"
+        font = QRawFont.fromFont(title.font())
+        assert font.familyName() == "Labelit Fold"
+        assert all(font.glyphIndexesForString("Labelit LABELIT labelit"))
+        return 0
+
+    with patch.object(StyledDialog, "exec", inspect_about):
+        MainWindow._show_about(parent)
+    parent.close()
+    app.processEvents()
+
+
 def test_app_icon_assets_and_window_icon_load() -> None:
     from PIL import Image
 

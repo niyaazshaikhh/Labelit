@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="app/assets/app_icon.svg" alt="Labelit logo" width="84" height="84" />
-  <h1>Labelit</h1>
+  <img src="app/assets/app_icon.svg" alt="" width="84" height="84" />
+  <h1><img src="app/assets/Labelit-Wordmark.svg" alt="Labelit" width="194" /></h1>
   <p><strong>Offline-first Windows desktop workspace for labeling, annotating, mapping workflows, and exporting LLM-ready bundles.</strong></p>
 
   <p>

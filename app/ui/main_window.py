@@ -1846,14 +1846,18 @@ class MainWindow(QMainWindow):
             self._workflow_canvas.apply_shortcuts()
 
     def _show_about(self) -> None:
+        from app.branding import load_wordmark_font
         from app.ui.dialog_base import StyledDialog, make_action_button, make_section
 
         dlg = StyledDialog(
-            "About Labelit",
+            "Labelit",
             f"Version {__version__} · Offline Windows Workspace",
-            "tag",
+            app_window_icon(),
             parent=self,
         )
+        dlg.setWindowTitle("About Labelit")
+        if load_wordmark_font():
+            dlg.header_frame.setProperty("wordmark", True)
         sec, sl = make_section("info", "Overview")
         lbl = QLabel(
             "Personal, fully offline Windows workspace for organizing files, "

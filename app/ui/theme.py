@@ -1243,6 +1243,10 @@ QLabel#dlgTitle {{
     font-weight: 700;
     background: transparent;
 }}
+QFrame#dlgHeader[wordmark="true"] QLabel#dlgTitle {{
+    font-family: "Labelit Fold";
+    font-size: 25pt;
+}}
 QLabel#dlgSubtitle {{
     color: {c["muted"]};
     font-size: 8.5pt;

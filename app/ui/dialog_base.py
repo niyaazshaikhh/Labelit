@@ -15,8 +15,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
     QColorDialog,
@@ -159,7 +159,7 @@ def field_label(icon_name: str, text: str, tooltip: str = "") -> QWidget:
 def make_header_strip(
     title: str,
     subtitle: str = "",
-    icon_name: str = "info",
+    icon_name: str | QIcon = "info",
     *,
     accent: str | None = None,
     on_close: Callable[[], None] | None = None,
@@ -175,12 +175,16 @@ def make_header_strip(
     hl.setSpacing(10)
 
     ic_wrap = QLabel()
-    ic_wrap.setFixedSize(30, 30)
     ic_wrap.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    ic_wrap.setStyleSheet(
-        f"background-color: {c['dlg_icon_bg']}; border: 1px solid {acc}; border-radius: 6px;"
-    )
-    ic_wrap.setPixmap(lucide_pixmap(icon_name, color=acc, size=15))
+    if isinstance(icon_name, QIcon):
+        side = round(48 * current_ui_scale())
+        ic_wrap.setPixmap(icon_name.pixmap(QSize(side, side), ic_wrap.devicePixelRatioF()))
+    else:
+        ic_wrap.setFixedSize(30, 30)
+        ic_wrap.setStyleSheet(
+            f"background-color: {c['dlg_icon_bg']}; border: 1px solid {acc}; border-radius: 6px;"
+        )
+        ic_wrap.setPixmap(lucide_pixmap(icon_name, color=acc, size=15))
     hl.addWidget(ic_wrap)
 
     t_col = QVBoxLayout()
@@ -214,7 +218,7 @@ class StyledDialog(QDialog):
         self,
         title: str,
         subtitle: str = "",
-        icon_name: str = "info",
+        icon_name: str | QIcon = "info",
         *,
         accent: str | None = None,
         parent: QWidget | None = None,

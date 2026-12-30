@@ -2,6 +2,11 @@
 
 All notable changes to **Labelit** are documented here.
 
+## [Unreleased]
+
+### Changed
+- The About dialog, exported PDF report heading and README now use the custom Labelit Fold wordmark. The app loads the font locally without a system installation.
+
 ## [0.2.1] — 2026-12-31
 
 ### Changed

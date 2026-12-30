@@ -609,7 +609,9 @@ def build_report_html_and_resources(
     parts: list[str] = [
         "<html><body style='font-family:Segoe UI,Arial,sans-serif;font-size:9.5pt;color:#1F2328;'>",
         "<div style='border-bottom:2px solid #0078D4;padding-bottom:8px;margin-bottom:14px;'>",
-        f"<h1 style='margin:0 0 4px 0;font-size:17pt;color:#0F172A;'>Labelit Report — {_esc(ws_name)}</h1>",
+        "<h1 style='margin:0 0 4px 0;font-size:17pt;color:#0F172A;'>"
+        "<span style=\"font-family:'Labelit Fold','Segoe UI',sans-serif;font-weight:700;\">Labelit</span>"
+        f" Report — {_esc(ws_name)}</h1>",
         f"<div style='font-size:8.5pt;color:#57606A;'>"
         f"<b>Bundle:</b> {_esc(bundle_name)} &nbsp;|&nbsp; "
         f"<b>Generated:</b> {_esc(stamp)} &nbsp;|&nbsp; "
@@ -864,6 +866,9 @@ def render_report_pdf(
     from PySide6.QtCore import QMarginsF, QUrl
     from PySide6.QtGui import QPageLayout, QPageSize, QPdfWriter, QTextDocument
 
+    from app.branding import load_wordmark_font
+
+    load_wordmark_font()
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     writer = QPdfWriter(str(pdf_path))
     writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
