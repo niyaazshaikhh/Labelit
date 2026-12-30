@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -41,13 +43,128 @@ _LIST_TABS = (
 )
 
 
+_FIELD_TYPE_ICONS: dict[str, str] = {
+    "short_text": "type",
+    "long_text": "file-text",
+    "dropdown": "list",
+    "multi_select": "layers",
+    "checkbox": "square-check",
+    "number": "hash",
+    "date": "clock",
+    "tags": "hash",
+}
+
+# Non-destructive domain templates: rename built-in labels & add missing domain custom fields
+_DOMAIN_PRESETS: tuple[tuple[str, dict[str, Any]], ...] = (
+    (
+        "Design & Print",
+        {
+            "builtins": {
+                "client_brand": ("Client / Brand", "e.g. Demo Studio", "Customer or brand name"),
+                "product": ("Product", "e.g. Notebook", "Product or publication"),
+                "design_type": ("Design Type", "e.g. Cover", "Type of artwork"),
+                "production_type": ("Production", "e.g. Offset", "Printing or cutting process"),
+                "approval_status": ("Approval", "e.g. Draft", "Client sign-off state"),
+                "style_tags_raw": ("Style Tags", "e.g. minimal, foil", "Filter keywords"),
+            },
+            "custom": [],
+        },
+    ),
+    (
+        "Software / UI",
+        {
+            "builtins": {
+                "client_brand": ("Project / App", "e.g. Labelit", "Application or repo"),
+                "product": ("Component", "e.g. Sidebar", "Module, screen, or feature"),
+                "design_type": ("Platform", "e.g. Desktop", "Target platform"),
+                "production_type": ("Priority", "e.g. High", "Urgency or release tier"),
+                "approval_status": ("Review", "e.g. Approved", "PR / QA sign-off"),
+                "style_tags_raw": ("Tags", "e.g. bug, ui, perf", "Topic tags"),
+            },
+            "custom": [
+                ("Repository URL", "short_text", "https://github.com/…", True, []),
+                ("Version", "short_text", "e.g. 1.2.0", True, []),
+            ],
+        },
+    ),
+    (
+        "Photography & Video",
+        {
+            "builtins": {
+                "client_brand": ("Client", "e.g. Studio North", "Client or publication"),
+                "product": ("Subject", "e.g. Product shoot", "Shoot or scene subject"),
+                "design_type": ("Camera / Format", "e.g. RAW 4K", "Capture format"),
+                "production_type": ("Edit Stage", "e.g. Color Grade", "Post-production step"),
+                "approval_status": ("Approval", "e.g. Select", "Client pick status"),
+                "style_tags_raw": ("Tags", "e.g. moody, studio", "Look & mood keywords"),
+            },
+            "custom": [
+                ("Shoot Date", "date", "", True, []),
+                ("Location", "short_text", "e.g. Rooftop", True, []),
+            ],
+        },
+    ),
+    (
+        "Architecture / CAD",
+        {
+            "builtins": {
+                "client_brand": ("Client", "e.g. Metro Build", "Owner or developer"),
+                "product": ("Building / Area", "e.g. Lobby", "Zone or structure"),
+                "design_type": ("Drawing Type", "e.g. Floor Plan", "Sheet category"),
+                "production_type": ("Phase", "e.g. Schematic", "Project phase"),
+                "approval_status": ("Approval", "e.g. Issued", "Engineer sign-off"),
+                "style_tags_raw": ("Tags", "e.g. steel, concrete", "Material tags"),
+            },
+            "custom": [
+                ("Scale", "short_text", "e.g. 1:100", True, []),
+                ("Revision", "short_text", "e.g. Rev B", True, []),
+            ],
+        },
+    ),
+    (
+        "Marketing & Content",
+        {
+            "builtins": {
+                "client_brand": ("Brand", "e.g. Acme Co", "Brand or account"),
+                "product": ("Campaign", "e.g. Summer Launch", "Campaign name"),
+                "design_type": ("Channel", "e.g. Instagram", "Distribution channel"),
+                "production_type": ("Format", "e.g. Carousel", "Content format"),
+                "approval_status": ("Approval", "e.g. Ready", "Publishing sign-off"),
+                "style_tags_raw": ("Tags", "e.g. promo, reel", "Content tags"),
+            },
+            "custom": [
+                ("Publish Date", "date", "", True, []),
+                ("Target Audience", "short_text", "e.g. Founders", True, []),
+            ],
+        },
+    ),
+    (
+        "Research & Docs",
+        {
+            "builtins": {
+                "client_brand": ("Author / Source", "e.g. WHO Report", "Source or author"),
+                "product": ("Topic", "e.g. Materials", "Subject area"),
+                "design_type": ("Doc Type", "e.g. Paper", "Document kind"),
+                "production_type": ("Stage", "e.g. Reading", "Research stage"),
+                "approval_status": ("Verified", "e.g. Checked", "Fact-check status"),
+                "style_tags_raw": ("Tags", "e.g. survey, 2026", "Index keywords"),
+            },
+            "custom": [
+                ("Reference URL", "short_text", "https://…", True, []),
+                ("Year", "number", "", True, []),
+            ],
+        },
+    ),
+)
+
+
 class LabelEditorDialog(StyledDialog):
     """Customize the right-hand Labels panel fields and shared choice lists."""
 
     def __init__(self, store: DataStore, parent: QWidget | None = None):
         super().__init__(
-            "Edit Label Panel",
-            "Customize fields, dropdown options, element types, and job steps (keeps saved data)",
+            "Customize Fields",
+            "Adapt fields for any domain — keeps all saved data",
             "sliders-horizontal",
             parent=parent,
             scrollable_body=True,
@@ -90,6 +207,28 @@ class LabelEditorDialog(StyledDialog):
         lay = QVBoxLayout(tab)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(6)
+
+        # 1-click Domain Preset bar (beginner-friendly setup for any industry)
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 2)
+        preset_row.setSpacing(6)
+        p_ico = QLabel()
+        p_ico.setPixmap(lucide_pixmap("layers", color="#4FC1FF", size=13))
+        preset_row.addWidget(p_ico)
+        p_lbl = QLabel("Template:")
+        p_lbl.setObjectName("mutedLabel")
+        preset_row.addWidget(p_lbl)
+        self.preset_combo = QComboBox()
+        for pname, _cfg in _DOMAIN_PRESETS:
+            self.preset_combo.addItem(pname)
+        self.preset_combo.setToolTip("Apply ready-made labels & custom fields for your domain (keeps all saved data)")
+        preset_row.addWidget(self.preset_combo, 1)
+        self.preset_apply_btn = QPushButton("Apply")
+        self.preset_apply_btn.setIcon(lucide_icon("check", size=13))
+        self.preset_apply_btn.setToolTip("Rename built-in fields & add missing template fields (never deletes data)")
+        self.preset_apply_btn.clicked.connect(self._apply_domain_preset)
+        preset_row.addWidget(self.preset_apply_btn)
+        lay.addLayout(preset_row)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
@@ -134,9 +273,10 @@ class LabelEditorDialog(StyledDialog):
         rl.setContentsMargins(8, 2, 0, 0)
         rl.setSpacing(8)
 
+        # Keep f_key_lbl for metadata lookup without cluttering the beginner form
         self.f_key_lbl = QLabel("")
         self.f_key_lbl.setObjectName("mutedLabel")
-        rl.addRow("Field ID:", self.f_key_lbl)
+        self.f_key_lbl.setVisible(False)
 
         lbl_row = QHBoxLayout()
         lbl_row.setContentsMargins(0, 0, 0, 0)
@@ -163,7 +303,7 @@ class LabelEditorDialog(StyledDialog):
 
         self.f_type_combo = QComboBox()
         for key, lbl in self.store.FIELD_TYPES:
-            self.f_type_combo.addItem(lbl, key)
+            self.f_type_combo.addItem(lucide_icon(_FIELD_TYPE_ICONS.get(key, "tag"), size=13), lbl, key)
         self.f_type_combo.currentIndexChanged.connect(self._toggle_options_box)
         self.f_type_combo.currentIndexChanged.connect(lambda _i: self._update_icon_preview())
         self.f_type_combo.currentIndexChanged.connect(self._mark_field_dirty)
@@ -199,7 +339,8 @@ class LabelEditorDialog(StyledDialog):
         save_row = QHBoxLayout()
         save_row.setContentsMargins(0, 0, 0, 0)
         save_row.setSpacing(8)
-        self.field_save_btn = QPushButton("Save Field Changes")
+        self.field_save_btn = QPushButton("Save Field")
+        self.field_save_btn.setIcon(lucide_icon("check", size=14))
         self.field_save_btn.setObjectName("primaryBtn")
         self.field_save_btn.clicked.connect(self._save_current_field)
         save_row.addWidget(self.field_save_btn)
@@ -557,6 +698,7 @@ class LabelEditorDialog(StyledDialog):
         self._loading = True
         try:
             self.f_key_lbl.setText(f"{key}  ({'built-in' if f['is_builtin'] else 'custom'})")
+            self.f_label_edit.setToolTip(f"Field ID: {key} ({'built-in' if f['is_builtin'] else 'custom'})")
             self.f_label_edit.setText(f["label"])
             tidx = max(0, self.f_type_combo.findData(f["field_type"]))
             self.f_type_combo.setCurrentIndex(tidx)
@@ -580,6 +722,47 @@ class LabelEditorDialog(StyledDialog):
         show = ftype in ("dropdown", "multi_select")
         self.f_opts_lbl.setVisible(show)
         self.f_opts_edit.setVisible(show)
+
+    def apply_domain_preset(self, preset_name: str, *, confirm: bool = True) -> int:
+        """Apply a non-destructive domain preset (renames built-ins + adds missing custom fields)."""
+        preset_cfg = next((cfg for name, cfg in _DOMAIN_PRESETS if name == preset_name), None)
+        if preset_cfg is None:
+            return 0
+        if confirm and not ask_confirm(
+            self,
+            f"Apply '{preset_name}' Template",
+            f"Update field labels for '{preset_name}' and add any missing domain fields?\n\n"
+            "All existing saved values stay safe and untouched.",
+            confirm_text="Apply",
+            icon_name="layers",
+        ):
+            return 0
+        changed = 0
+        for fk, (lbl, ph, ht) in (preset_cfg.get("builtins") or {}).items():
+            if self.store.get_label_field(fk) is not None:
+                self.store.update_label_field(fk, label=lbl, placeholder=ph, help_text=ht, visible=True)
+                changed += 1
+        existing_labels = {str(f["label"]).strip().lower() for f in self.store.list_label_fields(visible_only=False)}
+        for clbl, ctype, cph, in_more, copts in preset_cfg.get("custom") or []:
+            if clbl.strip().lower() in existing_labels:
+                continue
+            self.store.add_custom_label_field(
+                clbl,
+                ctype,
+                options=copts or None,
+                is_advanced=in_more,
+                placeholder=cph,
+            )
+            existing_labels.add(clbl.strip().lower())
+            changed += 1
+        self._set_field_dirty(False)
+        self._reload_fields(select_key=self._selected_field_key)
+        return changed
+
+    def _apply_domain_preset(self) -> None:
+        if not self._confirm_discard_or_save("applying a template"):
+            return
+        self.apply_domain_preset(self.preset_combo.currentText(), confirm=True)
 
     def _add_field(self) -> None:
         label, ok = ask_text(

@@ -250,6 +250,23 @@ def test_auto_field_icon_updates_live_and_covers_all_domains(tmp_path: Path) -> 
         dlg.f_label_edit.setText("Color Swatch")
         assert "palette" in dlg.f_icon_preview.toolTip().lower()
         assert not dlg.fields_list.item(0).icon().isNull()
+
+        # Non-destructive Domain Preset applies labels + custom fields without deleting saved data
+        assert dlg.preset_combo.count() >= 6
+        demo_file = tmp_path / "demo.txt"
+        demo_file.write_text("x", encoding="utf-8")
+        rec = store.get_or_register_file(demo_file)
+        store.save_file_labels(rec["id"], client_brand="Acme Labs")
+        changed = dlg.apply_domain_preset("Software / UI", confirm=False)
+        assert changed >= 6
+        assert store.get_label_field("client_brand")["label"] == "Project / App"
+        assert store.get_file_record(rec["id"])["client_brand"] == "Acme Labs"
+        labels = [f["label"] for f in store.list_label_fields(visible_only=False)]
+        assert "Repository URL" in labels and "Version" in labels
+        # Re-applying is idempotent (no duplicate custom fields)
+        dlg.apply_domain_preset("Software / UI", confirm=False)
+        labels2 = [f["label"] for f in store.list_label_fields(visible_only=False)]
+        assert labels2.count("Repository URL") == 1
     finally:
         dlg._allow_close = True
         dlg.close()
