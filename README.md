@@ -1,6 +1,27 @@
-# Labelit
+<div align="center">
+  <img src="app/assets/app_icon.svg" alt="Labelit logo" width="84" height="84" />
+  <h1>Labelit</h1>
+  <p><strong>Offline-first Windows desktop workspace for labeling, annotating, mapping workflows, and exporting LLM-ready bundles.</strong></p>
 
-**Labelit** is a fast, fully offline Windows desktop workspace (PySide6 / Qt6 + SQLite) for browsing, organizing, labeling, annotating, mapping workflows, and exporting structured LLM-ready bundles across design, code, UI/UX, media, and research files.
+  <p>
+    <a href="https://github.com/niyaazshaikhh/Labelit/releases/latest"><img src="https://img.shields.io/github/v/release/niyaazshaikhh/Labelit?label=release&color=0078D4" alt="Latest Release" /></a>
+    <a href="https://github.com/niyaazshaikhh/Labelit/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/niyaazshaikhh/Labelit/ci.yml?branch=main&label=CI" alt="CI Status" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4" alt="Platform Windows" />
+    <img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python 3.11+" />
+    <img src="https://img.shields.io/badge/UI-PySide6%20%2F%20Qt6-41CD52" alt="PySide6 / Qt6" />
+    <img src="https://img.shields.io/badge/mode-100%25%20offline-2EA043" alt="Offline First" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+  </p>
+
+  <p>
+    <a href="https://github.com/niyaazshaikhh/Labelit/releases/latest">Download EXE</a> ·
+    <a href="#installation-clone--start">Quick Start</a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="docs/USER_GUIDE.md">User Guide</a> ·
+    <a href="docs/PRACTITIONER_GUIDE.md">Practitioner Guide</a> ·
+    <a href="CONTRIBUTING.md">Contributing</a>
+  </p>
+</div>
 
 > **Non-destructive by design:** Original user files are **never** modified, moved, renamed, or overwritten. All labels, screenshots, editor overlays, caches, and backups stay strictly inside your local app-data folder (`%LOCALAPPDATA%\Labelit\`).
 
@@ -184,7 +205,28 @@ $env:QT_QPA_PLATFORM = "offscreen"
 - **Users:** [Complete Usage & Troubleshooting Guidebook (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)
 - **Practitioners:** [Domain Workflows & AI-Ready Data Guide (`docs/PRACTITIONER_GUIDE.md`)](docs/PRACTITIONER_GUIDE.md)
 - **Developers:** [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md) · [Contributor & AI Agent Guide (`AGENTS.md`)](AGENTS.md) · [Architecture Map (`ARCHITECTURE.md`)](ARCHITECTURE.md)
-- **Reference:** [Build Plan & Safeguards](docs/PLAN.md) · [`labels.jsonl` Schema](docs/LABELS_SCHEMA.md) · [License](LICENSE)
+- **Project:** [Changelog](CHANGELOG.md) · [Security & Privacy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [License](LICENSE)
+- **Specs:** [Build Plan & Safeguards](docs/PLAN.md) · [`labels.jsonl` Schema](docs/LABELS_SCHEMA.md)
+
+## Repository Layout
+
+```text
+Labelit/
+├── app/
+│   ├── assets/          # App icons & 85 bundled offline Lucide SVGs
+│   ├── db/              # DataStore facade + 7 domain repository mixins + schema.sql
+│   ├── domains/         # 6 built-in portable JSON Domain Packs
+│   ├── services/        # Adapters, presets, backups, thumbnails, SMB helpers, export v2
+│   └── ui/              # MainWindow, panes, editors, Workflow Canvas, ActionRegistry
+├── docs/                # User Guide, Practitioner Guide, schemas & demo screenshots
+├── scripts/             # Single-command verification gate (verify_all.ps1)
+├── tests/               # Automated unit, sync, guardrail & regression tests
+├── .github/             # CI workflow, issue forms & PR template
+├── install.ps1          # One-command Windows installer
+├── run.ps1 / run.bat    # Source launchers
+├── Labelit.spec         # PyInstaller build spec
+└── build_exe.ps1        # Standalone .exe & portable ZIP builder
+```
 
 ---
 
