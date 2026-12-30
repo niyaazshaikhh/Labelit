@@ -165,13 +165,12 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ---
 
-## Documentation
+## Documentation (Users · Practitioners · Developers)
 
-- **[Complete Usage & Troubleshooting Guidebook (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)**
-- [Contributor & AI Agent Guide](AGENTS.md)
-- [Architecture Map](ARCHITECTURE.md)
-- [Build Plan & Safeguards](docs/PLAN.md)
-- [`labels.jsonl` Schema](docs/LABELS_SCHEMA.md)
+- **Users:** [Complete Usage & Troubleshooting Guidebook (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)
+- **Practitioners:** [Domain Workflows & AI-Ready Data Guide (`docs/PRACTITIONER_GUIDE.md`)](docs/PRACTITIONER_GUIDE.md)
+- **Developers:** [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md) · [Contributor & AI Agent Guide (`AGENTS.md`)](AGENTS.md) · [Architecture Map (`ARCHITECTURE.md`)](ARCHITECTURE.md)
+- **Reference:** [Build Plan & Safeguards](docs/PLAN.md) · [`labels.jsonl` Schema](docs/LABELS_SCHEMA.md) · [License](LICENSE)
 
 ---
 
