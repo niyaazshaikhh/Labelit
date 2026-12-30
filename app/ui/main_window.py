@@ -1090,6 +1090,8 @@ class MainWindow(QMainWindow):
         self.links_pane.status_message.connect(self._show_temp_message)
 
         self.groups_list.group_selected.connect(self._open_group_board)
+        self.groups_list.open_in_workspace_requested.connect(self.open_job_in_workspace)
+        self.groups_list.open_workflow_requested.connect(self.open_workflow_for_job)
         self.groups_list.groups_changed.connect(self._refresh_groups_everywhere)
 
         self.job_board.open_file_requested.connect(self._jump_to_reference)
@@ -2946,6 +2948,11 @@ class MainWindow(QMainWindow):
         if self.explorer.grid.hasFocus() or self.explorer.table.hasFocus():
             if self.explorer.undo_last_action():
                 return
+        if self.center_stack.currentIndex() == 1 and (
+            focus is self.job_board or (focus is not None and self.job_board.isAncestorOf(focus))
+        ):
+            if self.job_board.undo_last_removal():
+                return
         if self.workspace.tray_has_focus():
             if self.workspace.undo_last_removal():
                 return
@@ -3486,6 +3493,9 @@ class MainWindow(QMainWindow):
             return
         if self.is_workflow_active() and self._workflow_canvas is not None:
             self._workflow_canvas.flush_save()
+            return
+        if self.center_stack.currentIndex() == 1:
+            self.job_board.flush_save()
             return
         self._save_prompt_bundle(None)
 

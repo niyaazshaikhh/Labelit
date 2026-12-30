@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPoint, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QImage, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -34,12 +36,17 @@ from app.ui.icons import lucide_icon, lucide_pixmap
 from app.ui.theme import theme_colors
 from app.ui.visuals import status_shape_icon
 from app.ui.widgets import FlowLayout
+from app.ui.workspace_pane import LABELIT_PATHS_MIME, extract_drop_paths
+
+_log = logging.getLogger(__name__)
 
 
 class GroupsListPane(QWidget):
     """Left-pane tab listing Jobs and Named Groups."""
 
     group_selected = Signal(str)  # group_id
+    open_in_workspace_requested = Signal(str)  # group_id
+    open_workflow_requested = Signal(str)  # group_id
     groups_changed = Signal()
 
     def __init__(self, store: DataStore, parent: QWidget | None = None):
@@ -73,9 +80,18 @@ class GroupsListPane(QWidget):
         btn_row.addWidget(self.new_grp_btn)
         layout.addLayout(btn_row)
 
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter jobs / groups…")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self.refresh)
+        layout.addWidget(self.filter_edit)
+
         self.list_widget = QListWidget()
+        self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._on_context_menu)
         self.list_widget.itemClicked.connect(self._on_clicked)
         self.list_widget.itemDoubleClicked.connect(self._on_clicked)
+        self.list_widget.installEventFilter(self)
         layout.addWidget(self.list_widget, 1)
 
     def apply_theme(self, eff: str) -> None:
@@ -95,6 +111,7 @@ class GroupsListPane(QWidget):
 
     def refresh(self) -> None:
         current_id = self.selected_group_id()
+        needle = self.filter_edit.text().strip().lower() if hasattr(self, "filter_edit") else ""
         self.list_widget.clear()
         g_rows = self.store.list_groups()
         if not g_rows:
@@ -102,6 +119,13 @@ class GroupsListPane(QWidget):
             tip.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_widget.addItem(tip)
             return
+        if needle:
+            g_rows = [g for g in g_rows if needle in str(g.get("name") or "").lower()]
+            if not g_rows:
+                tip = QListWidgetItem("No matching jobs")
+                tip.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.list_widget.addItem(tip)
+                return
         c = self._colors
         for g in g_rows:
             is_job = g["kind"] == "job"
@@ -118,6 +142,117 @@ class GroupsListPane(QWidget):
             self.list_widget.addItem(item)
             if g["id"] == current_id:
                 self.list_widget.setCurrentItem(item)
+
+    def rename_selected(self) -> bool:
+        gid = self.selected_group_id()
+        if not gid:
+            return False
+        g = self.store.get_group(gid)
+        if g is None:
+            return False
+        from app.ui.dialog_base import ask_text, show_warning
+
+        new_name, ok = ask_text(
+            self,
+            "Rename Job / Group",
+            "New name",
+            text=g["name"],
+            icon_name="briefcase" if g["kind"] == "job" else "layers",
+            confirm_text="Rename",
+        )
+        cleaned = (new_name or "").strip() if ok else ""
+        if not ok or not cleaned or cleaned == g["name"]:
+            return False
+        try:
+            self.store.update_group(
+                gid,
+                name=cleaned,
+                client_brand=g.get("client_brand") or "",
+                status=g.get("status") or "in_progress",
+                note=g.get("note") or "",
+            )
+        except Exception as exc:
+            show_warning(self, "Could Not Rename", str(exc))
+            return False
+        self.refresh()
+        self.groups_changed.emit()
+        self.group_selected.emit(gid)
+        return True
+
+    def delete_selected(self) -> bool:
+        gid = self.selected_group_id()
+        if not gid:
+            return False
+        g = self.store.get_group(gid)
+        if g is None:
+            return False
+        from app.ui.dialog_base import ask_confirm
+
+        if not ask_confirm(
+            self,
+            "Delete Job / Group",
+            f"Delete '{g['name']}'?\n\nOriginal files and their individual labels are NOT deleted.",
+            confirm_text="Delete",
+            danger=True,
+        ):
+            return False
+        self.store.delete_group(gid)
+        self.refresh()
+        self.groups_changed.emit()
+        return True
+
+    def build_context_menu(self, gid: str | None = None) -> QMenu:
+        gid = gid or self.selected_group_id()
+        menu = QMenu(self)
+        has_gid = bool(gid)
+        c = self._colors
+        a_ws = menu.addAction(lucide_icon("external-link", color=c["text"], size=13), "Open in Workspace")
+        a_ws.setEnabled(has_gid)
+        a_ws.triggered.connect(lambda _c=False, g=gid: self.open_in_workspace_requested.emit(g) if g else None)
+        a_wf = menu.addAction(lucide_icon("workflow", color=c["text"], size=13), "Open Workflow")
+        a_wf.setEnabled(has_gid)
+        a_wf.triggered.connect(lambda _c=False, g=gid: self.open_workflow_requested.emit(g) if g else None)
+        menu.addSeparator()
+        a_ren = menu.addAction(lucide_icon("pencil", color=c["text"], size=13), "Rename\tF2")
+        a_ren.setEnabled(has_gid)
+        a_ren.triggered.connect(self.rename_selected)
+        a_del = menu.addAction(lucide_icon("trash", color=c["text"], size=13), "Delete\tDel")
+        a_del.setEnabled(has_gid)
+        a_del.triggered.connect(self.delete_selected)
+        return menu
+
+    def _on_context_menu(self, pos: QPoint) -> None:
+        item = self.list_widget.itemAt(pos)
+        if item is not None:
+            self.list_widget.setCurrentItem(item)
+        gid = self.selected_group_id()
+        if not gid:
+            return
+        self.build_context_menu(gid).exec(self.list_widget.viewport().mapToGlobal(pos))
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        if obj is self.list_widget and event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            key = event.key()
+            mods = event.modifiers()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                gid = self.selected_group_id()
+                if gid:
+                    self.group_selected.emit(gid)
+                    return True
+            if key == Qt.Key.Key_F2:
+                self.rename_selected()
+                return True
+            if key == Qt.Key.Key_Delete:
+                self.delete_selected()
+                return True
+            if key == Qt.Key.Key_Menu or (key == Qt.Key.Key_F10 and bool(mods & Qt.KeyboardModifier.ShiftModifier)):
+                item = self.list_widget.currentItem()
+                gid = self.selected_group_id()
+                if item is not None and gid:
+                    rect = self.list_widget.visualItemRect(item)
+                    self.build_context_menu(gid).exec(self.list_widget.viewport().mapToGlobal(rect.bottomLeft()))
+                    return True
+        return super().eventFilter(obj, event)
 
     def selected_group_id(self) -> str | None:
         item = self.list_widget.currentItem()
@@ -244,6 +379,10 @@ class JobBoardPane(QWidget):
         self._group_id: str | None = None
         self._loading = False
         self._dirty = False
+        self._save_state = "idle"
+        self._save_error_msg = ""
+        self._drop_active = False
+        self._undo_stack: list[dict] = []
         self._eff_theme = "dark"
         self._colors = theme_colors("dark")
         self._load_gen = 0
@@ -346,8 +485,13 @@ class JobBoardPane(QWidget):
         self.status_combo.addItem(status_shape_icon("in_progress", size=13), "In Progress", "in_progress")
         self.status_combo.addItem(status_shape_icon("done", size=13), "Done", "done")
         self.status_combo.currentIndexChanged.connect(self._mark_dirty)
-        self.save_label = QLabel("")
-        self.save_label.setObjectName("statusSaved")
+        self.save_btn = QPushButton("")
+        self.save_btn.setObjectName("jbSaveStatusBtn")
+        self.save_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.save_btn.setFixedHeight(22)
+        self.save_btn.setEnabled(False)
+        self.save_btn.clicked.connect(self._on_save_btn_clicked)
+        self.save_label = self.save_btn
 
         meta_grid.addWidget(QLabel("Name:"), 0, 0)
         meta_grid.addWidget(self.name_edit, 0, 1, 1, 3)
@@ -355,7 +499,7 @@ class JobBoardPane(QWidget):
         meta_grid.addWidget(self.brand_edit, 1, 1)
         meta_grid.addWidget(QLabel("Status:"), 1, 2)
         meta_grid.addWidget(self.status_combo, 1, 3)
-        meta_grid.addWidget(self.save_label, 1, 4)
+        meta_grid.addWidget(self.save_btn, 1, 4)
         meta_grid.setColumnStretch(1, 1)
         outer.addLayout(meta_grid)
 
@@ -367,15 +511,51 @@ class JobBoardPane(QWidget):
         self.note_edit.textChanged.connect(self._mark_dirty)
         outer.addWidget(self.note_edit)
 
-        # Responsive FlowLayout thumbnails gallery
-        outer.addWidget(QLabel("Files in this job / group:"))
+        # Inline Undo banner for file removal
+        self.undo_banner = QFrame()
+        self.undo_banner.setObjectName("jbUndoBanner")
+        ub_lay = QHBoxLayout(self.undo_banner)
+        ub_lay.setContentsMargins(8, 4, 6, 4)
+        ub_lay.setSpacing(6)
+        self.undo_msg_lbl = QLabel("")
+        self.undo_btn = QPushButton("Undo")
+        self.undo_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.undo_btn.setFixedHeight(22)
+        self.undo_btn.setToolTip("Restore removed file and its step role (Ctrl+Z)")
+        self.undo_btn.clicked.connect(self.undo_last_removal)
+        self.undo_close_btn = QPushButton()
+        self.undo_close_btn.setObjectName("iconBtn")
+        self.undo_close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.undo_close_btn.setFixedSize(20, 20)
+        self.undo_close_btn.setToolTip("Dismiss")
+        self.undo_close_btn.clicked.connect(lambda: self.undo_banner.setVisible(False))
+        ub_lay.addWidget(self.undo_msg_lbl, 1)
+        ub_lay.addWidget(self.undo_btn)
+        ub_lay.addWidget(self.undo_close_btn)
+        self.undo_banner.setVisible(False)
+        outer.addWidget(self.undo_banner)
+
+        # Responsive FlowLayout thumbnails gallery + drag-drop cue
+        gal_hdr = QHBoxLayout()
+        gal_hdr.addWidget(QLabel("Files in this job / group:"))
+        gal_hdr.addStretch()
+        self.drop_hint_lbl = QLabel("Drop files to add to job — originals untouched")
+        self.drop_hint_lbl.setVisible(False)
+        gal_hdr.addWidget(self.drop_hint_lbl)
+        outer.addLayout(gal_hdr)
+
         self.scroll = QScrollArea()
+        self.scroll.setObjectName("jbGalleryScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.cards_container = QWidget()
         self.cards_flow = FlowLayout(self.cards_container, margin=6, h_spacing=10, v_spacing=10)
         self.scroll.setWidget(self.cards_container)
         outer.addWidget(self.scroll, 1)
+
+        for target in (self, self.scroll, self.scroll.viewport(), self.cards_container):
+            target.setAcceptDrops(True)
+            target.installEventFilter(self)
 
         self._set_enabled(False)
 
@@ -392,6 +572,15 @@ class JobBoardPane(QWidget):
             f"background: {c['chip_bg']}; color: {c['chip_fg']}; border: 1px solid {c['chip_border']}; "
             f"border-radius: 9px; padding: 1px 8px; font-size: 7.5pt; font-weight: 600;"
         )
+        self.undo_close_btn.setIcon(lucide_icon("x", color=c["text"], size=12))
+        self.undo_banner.setStyleSheet(
+            f"QFrame#jbUndoBanner {{ background: {c['chip_bg']}; border: 1px solid {c['chip_border']}; border-radius: 5px; }}"
+        )
+        self.drop_hint_lbl.setStyleSheet(
+            f"color: {c['link_fg']}; font-size: 7.8pt; font-weight: 600;"
+        )
+        self._apply_drop_visuals(self._drop_active)
+        self._apply_save_btn_style()
         for btn in self.cards_container.findChildren(QPushButton):
             ico = btn.property("jbIcon")
             if ico:
@@ -477,7 +666,9 @@ class JobBoardPane(QWidget):
             idx = max(0, self.status_combo.findData(g.get("status") or "in_progress"))
             self.status_combo.setCurrentIndex(idx)
             self.note_edit.setPlainText(g.get("note") or "")
-            self.save_label.setText("")
+            self._save_state = "idle"
+            self._save_error_msg = ""
+            self._apply_save_btn_style()
             self._set_enabled(True)
         finally:
             self._loading = False
@@ -778,12 +969,97 @@ class JobBoardPane(QWidget):
         self._update_progress_pill()
         self.status_message.emit(f"Updated step to '{step_role or 'Unassigned'}'")
 
+    def _apply_drop_visuals(self, active: bool) -> None:
+        self._drop_active = active
+        c = self._colors
+        self.drop_hint_lbl.setVisible(active)
+        if active:
+            self.scroll.setStyleSheet(
+                f"QScrollArea#jbGalleryScroll {{ border: 2px dashed {c['link_fg']}; border-radius: 6px; }}"
+            )
+        else:
+            self.scroll.setStyleSheet("")
+
+    def _can_accept_drop_mime(self, mime) -> bool:
+        if not self._group_id or mime is None:
+            return False
+        return mime.hasFormat(LABELIT_PATHS_MIME) or mime.hasUrls()
+
+    def handle_dropped_paths(self, paths: list[Path]) -> int:
+        if not self._group_id or not paths:
+            return 0
+        file_paths = [p for p in paths if p.exists() and p.is_file()]
+        if not file_paths:
+            return 0
+        added = int(self.store.add_files_to_group(self._group_id, file_paths))
+        skipped = max(0, len(file_paths) - added)
+        self.refresh()
+        self.groups_changed.emit()
+        if skipped > 0:
+            self.status_message.emit(f"Added {added} file(s) to job/group · {skipped} already in job")
+        else:
+            self.status_message.emit(f"Added {added} file(s) to job/group")
+        return added
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        et = event.type()
+        if et == QEvent.Type.DragEnter:
+            if self._can_accept_drop_mime(event.mimeData()):
+                self._apply_drop_visuals(True)
+                event.acceptProposedAction()
+                return True
+            event.ignore()
+            return True
+        if et == QEvent.Type.DragMove:
+            if self._can_accept_drop_mime(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+            event.ignore()
+            return True
+        if et == QEvent.Type.DragLeave:
+            self._apply_drop_visuals(False)
+            return False
+        if et == QEvent.Type.Drop:
+            self._apply_drop_visuals(False)
+            if not self._can_accept_drop_mime(event.mimeData()):
+                event.ignore()
+                return True
+            paths = extract_drop_paths(event.mimeData())
+            self.handle_dropped_paths(paths)
+            event.acceptProposedAction()
+            return True
+        return super().eventFilter(obj, event)
+
     def _remove_file(self, file_id: str) -> None:
         if not self._group_id:
             return
+        st = self._card_states.get(file_id) or {}
+        step_role = str(st.get("step_role") or "")
+        name = Path(str(st.get("path") or "")).name or file_id
         self.store.remove_from_group(self._group_id, "file", file_id)
+        self._undo_stack.append(
+            {"group_id": self._group_id, "file_id": file_id, "name": name, "step_role": step_role}
+        )
+        self.undo_msg_lbl.setText(f"Removed '{name}' from job")
+        self.undo_banner.setVisible(True)
         self.refresh()
         self.groups_changed.emit()
+
+    def undo_last_removal(self) -> bool:
+        if not self._undo_stack:
+            return False
+        entry = self._undo_stack.pop()
+        self.store.add_file_id_to_group(entry["group_id"], entry["file_id"], step_role=entry["step_role"])
+        if not self._undo_stack:
+            self.undo_banner.setVisible(False)
+        else:
+            nxt = self._undo_stack[-1]
+            self.undo_msg_lbl.setText(f"Removed '{nxt['name']}' from job")
+        if self._group_id == entry["group_id"]:
+            self.refresh()
+        self.groups_changed.emit()
+        self.status_message.emit(f"Restored '{entry['name']}'")
+        return True
 
     def _open_in_workspace(self) -> None:
         if self._group_id:
@@ -841,20 +1117,73 @@ class JobBoardPane(QWidget):
         self.refresh()
         self.groups_changed.emit()
 
+    def _apply_save_btn_style(self) -> None:
+        c = self._colors
+        st = self._save_state
+        if st == "error":
+            self.save_btn.setText(self._save_error_msg if self._save_error_msg == "Job name cannot be empty" else "Save failed — Retry")
+            self.save_btn.setEnabled(True)
+            self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.save_btn.setToolTip(f"{self._save_error_msg or 'Save failed'}\nClick to retry.")
+            self.save_btn.setStyleSheet(
+                f"QPushButton#jbSaveStatusBtn {{ background: {c['dlg_danger_bg']}; color: {c['dlg_danger']}; "
+                f"border: 1px solid {c['dlg_danger_border']}; border-radius: 6px; padding: 0 8px; "
+                f"font-size: 7.5pt; font-weight: 600; }}"
+            )
+            if self._save_error_msg == "Job name cannot be empty":
+                self.name_edit.setStyleSheet(f"QLineEdit {{ border: 1px solid {c['dlg_danger']}; }}")
+            else:
+                self.name_edit.setStyleSheet("")
+        elif st == "saving":
+            self.save_btn.setText("Saving…")
+            self.save_btn.setEnabled(False)
+            self.save_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            self.save_btn.setToolTip("Saving changes…")
+            self.save_btn.setStyleSheet(
+                f"QPushButton#jbSaveStatusBtn {{ background: transparent; color: {c['unsaved_fg']}; "
+                f"border: none; padding: 0 4px; font-size: 7.5pt; font-weight: 600; }}"
+            )
+            self.name_edit.setStyleSheet("")
+        elif st == "saved":
+            self.save_btn.setText("✓ Saved")
+            self.save_btn.setEnabled(False)
+            self.save_btn.setCursor(Qt.CursorShape.ArrowCursor)
+            self.save_btn.setToolTip("All changes saved")
+            self.save_btn.setStyleSheet(
+                f"QPushButton#jbSaveStatusBtn {{ background: transparent; color: {c['saved_fg']}; "
+                f"border: none; padding: 0 4px; font-size: 7.5pt; font-weight: 600; }}"
+            )
+            self.name_edit.setStyleSheet("")
+        else:
+            self.save_btn.setText("")
+            self.save_btn.setEnabled(False)
+            self.save_btn.setStyleSheet("QPushButton#jbSaveStatusBtn { background: transparent; border: none; }")
+            self.name_edit.setStyleSheet("")
+
+    def _on_save_btn_clicked(self) -> None:
+        if self._save_state == "error":
+            self.flush_save()
+
     def _mark_dirty(self) -> None:
         if self._loading or not self._group_id:
             return
         self._dirty = True
-        self.save_label.setText("Saving…")
+        self._save_state = "saving"
+        self._save_error_msg = ""
+        self._apply_save_btn_style()
         self._autosave.start()
 
-    def flush_save(self) -> None:
+    def flush_save(self) -> bool:
         self._autosave.stop()
         if not self._dirty or not self._group_id:
-            return
+            return True
         name = self.name_edit.text().strip()
         if not name:
-            return
+            self._save_state = "error"
+            self._save_error_msg = "Job name cannot be empty"
+            self._apply_save_btn_style()
+            self.status_message.emit("Job name cannot be empty")
+            return False
         try:
             self.store.update_group(
                 self._group_id,
@@ -864,8 +1193,16 @@ class JobBoardPane(QWidget):
                 note=self.note_edit.toPlainText(),
             )
             self._dirty = False
-            self.save_label.setText(f"Saved {datetime.now().strftime('%H:%M:%S')}")
+            self._save_state = "saved"
+            self._save_error_msg = ""
+            self._apply_save_btn_style()
             self.groups_changed.emit()
+            return True
         except Exception as exc:
-            self.save_label.setText("Save failed")
+            _log.exception("Failed to save job/group %s", self._group_id)
+            self._dirty = True
+            self._save_state = "error"
+            self._save_error_msg = str(exc)
+            self._apply_save_btn_style()
             self.status_message.emit(f"Could not save job: {exc}")
+            return False
