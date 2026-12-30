@@ -18,6 +18,27 @@ from PySide6.QtGui import (
 )
 
 
+_OVERLAY_CACHE: dict[str, QImage] = {}
+_OVERLAY_CACHE_MAX = 48
+
+
+def _load_overlay_image(path_str: str) -> QImage:
+    if not path_str:
+        return QImage()
+    cached = _OVERLAY_CACHE.get(path_str)
+    if cached is not None and not cached.isNull():
+        return cached
+    p = Path(path_str)
+    if not p.is_file():
+        return QImage()
+    img = QImage(str(p))
+    if not img.isNull():
+        if len(_OVERLAY_CACHE) >= _OVERLAY_CACHE_MAX:
+            _OVERLAY_CACHE.pop(next(iter(_OVERLAY_CACHE)))
+        _OVERLAY_CACHE[path_str] = img
+    return img
+
+
 def _qt_pen_style(line_style: str | None) -> Qt.PenStyle:
     ls = (line_style or "solid").lower()
     if ls == "dashed":
@@ -270,6 +291,39 @@ def draw_single_mark(painter: QPainter, mark: dict[str, Any], *, selected: bool 
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(r)
 
+    elif kind == "image":
+        r = QRectF(
+            float(geom.get("x", 0)),
+            float(geom.get("y", 0)),
+            max(4.0, float(geom.get("w", 120))),
+            max(4.0, float(geom.get("h", 90))),
+        ).normalized()
+        img_path = str(geom.get("image_path") or "").strip()
+        ov_img = _load_overlay_image(img_path)
+        rot = float(style.get("rotation", 0) or 0) % 360.0
+        flip_h = bool(style.get("flip_h", False))
+        flip_v = bool(style.get("flip_v", False))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setOpacity(max(0.0, min(1.0, opacity / 100.0)))
+        cx, cy = r.center().x(), r.center().y()
+        painter.translate(cx, cy)
+        if rot:
+            painter.rotate(rot)
+        if flip_h or flip_v:
+            painter.scale(-1.0 if flip_h else 1.0, -1.0 if flip_v else 1.0)
+        local_rect = QRectF(-r.width() / 2.0, -r.height() / 2.0, r.width(), r.height())
+        if not ov_img.isNull():
+            painter.drawImage(local_rect, ov_img)
+        else:
+            painter.setPen(QPen(QColor("#E06C75"), 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(QColor(40, 24, 24, 180))
+            painter.drawRect(local_rect)
+            painter.setPen(QColor("#F3F3F3"))
+            painter.setFont(QFont("Segoe UI", 9))
+            painter.drawText(local_rect, Qt.AlignmentFlag.AlignCenter, "Missing image")
+        painter.restore()
+
     # Small corner number badge for non-pointer/non-callout marks that carry a number_index
     num = mark.get("number_index")
     if num and kind not in ("pointer", "callout"):
@@ -302,7 +356,7 @@ def mark_bounds(mark: dict[str, Any]) -> QRectF:
     kind = mark.get("kind", "rect")
     geom = mark.get("geometry") or {}
     style = mark.get("style") or {}
-    if kind in ("rect", "ellipse", "blur"):
+    if kind in ("rect", "ellipse", "blur", "image"):
         return QRectF(float(geom.get("x", 0)), float(geom.get("y", 0)), float(geom.get("w", 0)), float(geom.get("h", 0))).normalized()
     if kind in ("line", "arrow", "measure"):
         x1, y1 = float(geom.get("x1", 0)), float(geom.get("y1", 0))

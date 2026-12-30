@@ -233,3 +233,69 @@ def test_honest_save_lifecycle_retry_and_skip_redundant_persist_on_close(tmp_pat
     finally:
         win.close()
         app.processEvents()
+
+
+def test_editor_import_paste_resize_transform_and_panel_open_by_default(tmp_path: Path) -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QColor, QImage
+
+    from app.services.image_render import render_annotated_qimage
+    from app.ui.screenshot_editor import _resize_mark
+
+    app, win, store, shot = _make_window(tmp_path)
+    try:
+        # Simulate saved collapsed right panel before opening editor
+        win.config.editor_side_visible = False
+        win.shot_editor.set_side_panel_visible(False)
+        win._open_image_editor("screenshot", shot["item_id"])
+        app.processEvents()
+        ed = win.shot_editor
+
+        # Right property panel ALWAYS opens by default!
+        assert ed.side_panel.isVisible() is True
+        assert win.config.editor_side_visible is True
+
+        # Paste an image directly from OS clipboard
+        ov_img = QImage(200, 100, QImage.Format.Format_ARGB32)
+        ov_img.fill(QColor("#F59E0B"))
+        cb = QApplication.clipboard()
+        cb.setImage(ov_img)
+        app.processEvents()
+        assert ed.can_paste_anything() is True
+
+        ed.paste_mark()
+        app.processEvents()
+        assert len(ed._marks) == 1
+        mark = ed._marks[0]
+        assert mark["kind"] == "image"
+        assert ed.rotate_img_btn.isHidden() is False
+        assert ed.flip_h_btn.isHidden() is False
+        assert ed.flip_v_btn.isHidden() is False
+
+        # Aspect-ratio resize (default preserves 2:1 natural_ratio)
+        g = mark["geometry"]
+        x0, y0 = float(g["x"]), float(g["y"])
+        _resize_mark(mark, QPointF(x0 + 300.0, y0 + 260.0), keep_ratio=False)
+        assert abs(float(g["w"]) - 300.0) < 1.0
+        assert abs(float(g["h"]) - 150.0) < 1.0
+
+        # Shift free-stretch overrides ratio
+        _resize_mark(mark, QPointF(x0 + 220.0, y0 + 180.0), keep_ratio=True)
+        assert abs(float(g["w"]) - 220.0) < 1.0
+        assert abs(float(g["h"]) - 180.0) < 1.0
+
+        # Rotate & flip update mark style cleanly
+        ed.rotate_selected_image()
+        ed.flip_selected_image(horizontal=True)
+        ed.flip_selected_image(horizontal=False)
+        assert mark["style"]["rotation"] == 90
+        assert mark["style"]["flip_h"] is True
+        assert mark["style"]["flip_v"] is True
+
+        # Render annotated export includes overlay image without error
+        rendered = render_annotated_qimage(ed._source_path, ed._marks, ed._crop)
+        assert not rendered.isNull()
+        cb.clear()
+    finally:
+        win.close()
+        app.processEvents()

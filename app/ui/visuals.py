@@ -181,4 +181,6 @@ def mark_kind_icon_and_color(kind: str) -> tuple[str, str]:
         return "ruler", "#CCA700"
     if k == "blur":
         return "droplets", "#8B8B8B"
+    if k == "image":
+        return "file-image", "#4FC1FF"
     return "square", "#CCCCCC"

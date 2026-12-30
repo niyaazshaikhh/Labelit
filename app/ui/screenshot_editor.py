@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QItemSelectionModel, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QEvent, QItemSelectionModel, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -33,7 +33,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -147,6 +149,7 @@ TOOL_HINT_MAP = {
 
 _OPACITY_OPTIONS = (100, 80, 60, 40, 20)
 _FONT_SIZE_OPTIONS = (10, 12, 14, 16, 20, 24, 32, 42)
+_OVERLAY_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tif", ".tiff"}
 
 
 def _constrain_rect_shift(x1: float, y1: float, x2: float, y2: float) -> tuple[float, float, float, float]:
@@ -172,7 +175,7 @@ def _constrain_line_shift(x1: float, y1: float, x2: float, y2: float) -> tuple[f
 def _translate_mark(mark: dict[str, Any], dx: float, dy: float) -> None:
     g = mark["geometry"]
     kind = mark.get("kind")
-    if kind in ("rect", "ellipse", "blur", "pointer", "text"):
+    if kind in ("rect", "ellipse", "blur", "pointer", "text", "image"):
         g["x"] = float(g.get("x", 0)) + dx
         g["y"] = float(g.get("y", 0)) + dy
     elif kind == "callout":
@@ -210,6 +213,17 @@ def _resize_mark(mark: dict[str, Any], img_pt: QPointF, *, keep_ratio: bool = Fa
         else:
             g["x2"] = img_pt.x()
             g["y2"] = img_pt.y()
+    elif kind == "image":
+        x1 = float(g.get("x", 0))
+        y1 = float(g.get("y", 0))
+        nw = max(16.0, img_pt.x() - x1)
+        nh = max(16.0, img_pt.y() - y1)
+        if not keep_ratio:
+            ratio = float(g.get("natural_ratio") or 0.0)
+            if ratio > 0.01:
+                nh = max(16.0, nw / ratio)
+        g["w"] = round(nw, 1)
+        g["h"] = round(nh, 1)
     elif kind == "callout":
         g["tx"] = img_pt.x()
         g["ty"] = img_pt.y()
@@ -226,6 +240,7 @@ class _EditorCanvas(QWidget):
         super().__init__(parent)
         self.editor = editor
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(220, 180)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -372,7 +387,7 @@ class _EditorCanvas(QWidget):
         if (mark.get("style") or {}).get("locked"):
             return False
         kind = mark.get("kind")
-        if kind in ("rect", "ellipse", "blur"):
+        if kind in ("rect", "ellipse", "blur", "image"):
             handle = mark_bounds(mark).bottomRight()
         elif kind in ("line", "arrow", "measure"):
             g = mark.get("geometry") or {}
@@ -468,7 +483,7 @@ class _EditorCanvas(QWidget):
         if cur and not (cur.get("style") or {}).get("locked") and not (cur.get("style") or {}).get("hidden"):
             kind = cur.get("kind")
             handle = None
-            if kind in ("rect", "ellipse", "blur"):
+            if kind in ("rect", "ellipse", "blur", "image"):
                 handle = mark_bounds(cur).bottomRight()
             elif kind in ("line", "arrow", "measure"):
                 g = cur.get("geometry") or {}
@@ -525,6 +540,44 @@ class _EditorCanvas(QWidget):
             p.setPen(QColor(c["ed_preview_pill_fg"]))
             p.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self._live_dim_text)
         p.end()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and (mime.hasImage() or mime.hasUrls()):
+            if mime.hasImage() or any(
+                Path(u.toLocalFile()).suffix.lower() in _OVERLAY_IMAGE_EXTS
+                for u in mime.urls()
+                if u.isLocalFile()
+            ):
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is None or self._image.isNull():
+            event.ignore()
+            return
+        ipt = self.to_img(event.position())
+        added = 0
+        if mime.hasUrls():
+            for u in mime.urls():
+                if not u.isLocalFile():
+                    continue
+                p = Path(u.toLocalFile())
+                if p.is_file() and p.suffix.lower() in _OVERLAY_IMAGE_EXTS:
+                    if self.editor.import_image_file(p, center_img_pt=ipt):
+                        ipt = QPointF(ipt.x() + 24, ipt.y() + 24)
+                        added += 1
+        elif mime.hasImage():
+            qimg = mime.imageData()
+            if isinstance(qimg, QImage) and not qimg.isNull():
+                if self.editor.import_image_from_qimage(qimg, center_img_pt=ipt):
+                    added += 1
+        if added:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def _on_context_menu(self, pos) -> None:
         if self._active_tool == "zoom":
@@ -1106,10 +1159,14 @@ class ScreenshotEditorPane(QWidget):
         store: DataStore,
         *,
         recent_colors: list[str] | None = None,
+        media_dir: Path | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.store = store
+        self.media_dir: Path | None = Path(media_dir) if media_dir is not None else (
+            Path(store.db_path).parent.parent / "media" if getattr(store, "db_path", None) else None
+        )
         self._recent_colors = recent_colors if recent_colors is not None else []
         self._owner_kind = "screenshot"
         self._owner_id = ""
@@ -1313,6 +1370,26 @@ class ScreenshotEditorPane(QWidget):
         top_bar.addWidget(self.text_bg_lbl)
         top_bar.addWidget(self.text_bg_btn)
 
+        # Image overlay transform actions (visible only when an image layer is selected)
+        self.rotate_img_btn = QPushButton()
+        self.rotate_img_btn.setObjectName("iconBtn")
+        self.rotate_img_btn.setFixedSize(26, 26)
+        self.rotate_img_btn.setToolTip("Rotate selected image 90°")
+        self.rotate_img_btn.clicked.connect(self.rotate_selected_image)
+        self.flip_h_btn = QPushButton("⇆")
+        self.flip_h_btn.setObjectName("iconBtn")
+        self.flip_h_btn.setFixedSize(26, 26)
+        self.flip_h_btn.setToolTip("Flip selected image horizontally")
+        self.flip_h_btn.clicked.connect(lambda: self.flip_selected_image(horizontal=True))
+        self.flip_v_btn = QPushButton("⇅")
+        self.flip_v_btn.setObjectName("iconBtn")
+        self.flip_v_btn.setFixedSize(26, 26)
+        self.flip_v_btn.setToolTip("Flip selected image vertically")
+        self.flip_v_btn.clicked.connect(lambda: self.flip_selected_image(horizontal=False))
+        top_bar.addWidget(self.rotate_img_btn)
+        top_bar.addWidget(self.flip_h_btn)
+        top_bar.addWidget(self.flip_v_btn)
+
         # Clear Crop button (explicit text so it never looks like Close or Delete)
         self.clear_crop_btn = QPushButton("Clear Crop")
         self.clear_crop_btn.setToolTip("Remove the non-destructive crop box (keeps the full original image)")
@@ -1320,6 +1397,25 @@ class ScreenshotEditorPane(QWidget):
         top_bar.addWidget(self.clear_crop_btn)
 
         top_bar.addStretch()
+
+        # Import & paste extra images into the canvas
+        self.import_img_btn = QPushButton()
+        self.import_img_btn.setObjectName("iconBtn")
+        self.import_img_btn.setIcon(lucide_icon("image-plus", size=14))
+        self.import_img_btn.setFixedSize(26, 26)
+        self.import_img_btn.setToolTip("Import image onto canvas… (or drag & drop)")
+        self.import_img_btn.clicked.connect(self.import_image_dialog)
+        self._quick_action_btns.append(("image-plus", self.import_img_btn))
+        top_bar.addWidget(self.import_img_btn)
+
+        self.paste_img_btn = QPushButton()
+        self.paste_img_btn.setObjectName("iconBtn")
+        self.paste_img_btn.setIcon(lucide_icon("clipboard-paste", size=14))
+        self.paste_img_btn.setFixedSize(26, 26)
+        self.paste_img_btn.setToolTip("Paste image or mark (Ctrl+V)")
+        self.paste_img_btn.clicked.connect(self.paste_mark)
+        self._quick_action_btns.append(("clipboard-paste", self.paste_img_btn))
+        top_bar.addWidget(self.paste_img_btn)
 
         # Quick edit icons
         for ico, tip, fn in (
@@ -1691,6 +1787,9 @@ class ScreenshotEditorPane(QWidget):
         self.btn_lock_mark.setIcon(lucide_icon("unlock" if sel_st.get("locked") else "lock", color=c["ed_text"], size=13))
         self.btn_hide_mark.setIcon(lucide_icon("eye-off" if sel_st.get("hidden") else "eye", color=c["ed_text"], size=13))
         self.bold_btn.setStyleSheet(f"font-weight: 800; color: {c['ed_text']};")
+        self.rotate_img_btn.setIcon(lucide_icon("rotate-ccw", color=c["ed_text"], size=14))
+        self.flip_h_btn.setStyleSheet(f"font-weight: 700; color: {c['ed_text']};")
+        self.flip_v_btn.setStyleSheet(f"font-weight: 700; color: {c['ed_text']};")
         for ico, btn in self._zoom_btns:
             btn.setIcon(lucide_icon(ico, color=c["ed_text"], size=14))
         for key, btn in self._tool_buttons.items():
@@ -1711,13 +1810,14 @@ class ScreenshotEditorPane(QWidget):
         mark = self.find_mark(self.canvas._selected_id)
         eff_kind = mark.get("kind") if mark else self.canvas._active_tool
 
-        show_color = eff_kind not in ("pan", "zoom", "crop", "blur")
-        show_thick = eff_kind not in ("pan", "zoom", "crop", "blur", "text")
+        show_color = eff_kind not in ("pan", "zoom", "crop", "blur", "image")
+        show_thick = eff_kind not in ("pan", "zoom", "crop", "blur", "text", "image")
         show_fill = eff_kind in ("rect", "ellipse", "polygon")
-        show_opacity = eff_kind in ("rect", "ellipse", "polygon", "highlighter", "line", "arrow", "freehand", "text", "callout")
+        show_opacity = eff_kind in ("rect", "ellipse", "polygon", "highlighter", "line", "arrow", "freehand", "text", "callout", "image")
         show_line = eff_kind in ("rect", "ellipse", "polygon", "line", "arrow", "measure", "callout")
         show_arrow = eff_kind in ("line", "arrow")
         show_text = eff_kind in ("text", "callout")
+        show_image_ops = eff_kind == "image"
         show_crop = self.canvas._active_tool == "crop" or self._crop is not None
 
         for w, vis in (
@@ -1735,6 +1835,9 @@ class ScreenshotEditorPane(QWidget):
             (self.bold_btn, show_text),
             (self.text_bg_lbl, show_text),
             (self.text_bg_btn, show_text),
+            (self.rotate_img_btn, show_image_ops),
+            (self.flip_h_btn, show_image_ops),
+            (self.flip_v_btn, show_image_ops),
             (self.clear_crop_btn, show_crop),
         ):
             w.setVisible(vis)
@@ -2459,7 +2562,169 @@ class ScreenshotEditorPane(QWidget):
         self._clipboard_marks = [copy.deepcopy(m) for m in targets]
         self._clipboard_mark = copy.deepcopy(targets[0])
 
+    def _overlay_dir(self) -> Path:
+        base = self.media_dir or (Path.home() / ".labelit_overlays")
+        out = base / "editor_overlays"
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+    def _save_overlay_qimage(self, qimg: QImage) -> Path | None:
+        if qimg.isNull():
+            return None
+        dest = self._overlay_dir() / f"{uuid.uuid4()}.png"
+        if not qimg.save(str(dest), "PNG"):
+            return None
+        return dest
+
+    def _add_overlay_mark(
+        self,
+        saved_path: Path,
+        nat_w: int,
+        nat_h: int,
+        label: str,
+        *,
+        center_img_pt: QPointF | None = None,
+    ) -> bool:
+        if nat_w <= 0 or nat_h <= 0:
+            return False
+        base = self.canvas._image
+        bw = max(200.0, float(base.width())) if not base.isNull() else 800.0
+        bh = max(200.0, float(base.height())) if not base.isNull() else 600.0
+        scale = min(1.0, (bw * 0.45) / nat_w, (bh * 0.45) / nat_h)
+        w = max(48.0, round(nat_w * scale, 1))
+        h = max(48.0, round(nat_h * scale, 1))
+        cx = center_img_pt.x() if center_img_pt is not None else bw / 2.0
+        cy = center_img_pt.y() if center_img_pt is not None else bh / 2.0
+        x = max(0.0, round(cx - w / 2.0, 1))
+        y = max(0.0, round(cy - h / 2.0, 1))
+
+        self.push_undo()
+        mark = self.new_mark_dict(
+            "image",
+            {
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "image_path": str(saved_path),
+                "natural_ratio": round(float(nat_w) / float(nat_h), 5),
+            },
+            color="#0078D4",
+            width=2,
+            text_content=label,
+        )
+        mark["style"]["opacity"] = 100
+        mark["style"]["rotation"] = 0
+        mark["style"]["flip_h"] = False
+        mark["style"]["flip_v"] = False
+        self._marks.append(mark)
+        self.canvas._selected_ids = {mark["id"]}
+        self.canvas._selected_id = mark["id"]
+        self.set_tool("select")
+        self._persist()
+        self._on_mark_selected(mark["id"])
+        self._refresh_options_bar()
+        self.canvas.update()
+        return True
+
+    def import_image_from_qimage(
+        self,
+        qimg: QImage,
+        name: str = "Pasted Image",
+        *,
+        center_img_pt: QPointF | None = None,
+    ) -> bool:
+        dest = self._save_overlay_qimage(qimg)
+        if dest is None:
+            return False
+        return self._add_overlay_mark(dest, qimg.width(), qimg.height(), name, center_img_pt=center_img_pt)
+
+    def import_image_file(self, path: Path, *, center_img_pt: QPointF | None = None) -> bool:
+        if not path.is_file():
+            return False
+        qimg = QImage(str(path))
+        if qimg.isNull():
+            return False
+        dest = self._save_overlay_qimage(qimg)
+        if dest is None:
+            return False
+        return self._add_overlay_mark(dest, qimg.width(), qimg.height(), path.name, center_img_pt=center_img_pt)
+
+    def import_image_dialog(self) -> None:
+        start = str(self._source_path.parent) if self._source_path and self._source_path.parent.is_dir() else str(Path.home())
+        exts = " ".join(f"*{e}" for e in sorted(_OVERLAY_IMAGE_EXTS))
+        files, _ = QFileDialog.getOpenFileNames(self, "Import Image onto Canvas", start, f"Images ({exts})")
+        offset = 0.0
+        for f in files:
+            p = Path(f)
+            base = self.canvas._image
+            pt = QPointF(base.width() / 2.0 + offset, base.height() / 2.0 + offset) if not base.isNull() else None
+            if self.import_image_file(p, center_img_pt=pt):
+                offset += 24.0
+
+    def rotate_selected_image(self) -> None:
+        mark = self.find_mark(self.canvas._selected_id)
+        if not mark or mark.get("kind") != "image" or (mark.get("style") or {}).get("locked"):
+            return
+        self.push_undo()
+        st = mark.setdefault("style", {})
+        st["rotation"] = (int(st.get("rotation", 0) or 0) + 90) % 360
+        self._persist()
+        self.canvas.update()
+
+    def flip_selected_image(self, *, horizontal: bool = True) -> None:
+        mark = self.find_mark(self.canvas._selected_id)
+        if not mark or mark.get("kind") != "image" or (mark.get("style") or {}).get("locked"):
+            return
+        self.push_undo()
+        st = mark.setdefault("style", {})
+        key = "flip_h" if horizontal else "flip_v"
+        st[key] = not bool(st.get(key, False))
+        self._persist()
+        self.canvas.update()
+
+    def can_paste_anything(self) -> bool:
+        if self._clipboard_mark is not None or bool(self._clipboard_marks):
+            return True
+        cb = QApplication.clipboard()
+        mime = cb.mimeData() if cb is not None else None
+        if mime is None:
+            return False
+        if mime.hasImage():
+            return True
+        if mime.hasUrls():
+            return any(
+                Path(u.toLocalFile()).suffix.lower() in _OVERLAY_IMAGE_EXTS
+                for u in mime.urls()
+                if u.isLocalFile()
+            )
+        return False
+
     def paste_mark(self) -> None:
+        # Check OS clipboard for pasted images or image file URLs first
+        cb = QApplication.clipboard()
+        mime = cb.mimeData() if cb is not None else None
+        if mime is not None and not self.canvas._image.isNull():
+            if mime.hasUrls():
+                img_paths = [
+                    Path(u.toLocalFile())
+                    for u in mime.urls()
+                    if u.isLocalFile() and Path(u.toLocalFile()).suffix.lower() in _OVERLAY_IMAGE_EXTS
+                ]
+                if img_paths:
+                    offset = 0.0
+                    base = self.canvas._image
+                    for p in img_paths:
+                        pt = QPointF(base.width() / 2.0 + offset, base.height() / 2.0 + offset)
+                        if self.import_image_file(p, center_img_pt=pt):
+                            offset += 24.0
+                    return
+            if mime.hasImage():
+                qimg = mime.imageData()
+                if isinstance(qimg, QImage) and not qimg.isNull():
+                    self.import_image_from_qimage(qimg)
+                    return
+
         src = self._clipboard_marks if self._clipboard_marks else ([self._clipboard_mark] if self._clipboard_mark else [])
         if not src:
             return

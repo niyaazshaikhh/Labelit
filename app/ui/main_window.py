@@ -707,7 +707,11 @@ class MainWindow(QMainWindow):
             corel_preview=self.corel_preview,
             preview_height=config.preview_height,
         )
-        self.shot_editor = ScreenshotEditorPane(self.store, recent_colors=config.recent_colors)
+        self.shot_editor = ScreenshotEditorPane(
+            self.store,
+            recent_colors=config.recent_colors,
+            media_dir=data_paths["media_dir"],
+        )
 
         # LEFT COLUMN: Windows File Explorer-style navigation pane
         self.nav_pane = ExplorerNavPane(
@@ -1531,7 +1535,7 @@ class MainWindow(QMainWindow):
         if in_text_rw:
             return bool(mime is not None and mime.hasText())
         if editing_img:
-            return self.shot_editor._clipboard_mark is not None
+            return self.shot_editor.can_paste_anything()
         if wf_active:
             has_wf_clip = bool(getattr(self._workflow_canvas, "_canvas_clipboard", None))
             return has_wf_clip or bool(mime is not None and mime.hasUrls())
@@ -3235,6 +3239,8 @@ class MainWindow(QMainWindow):
                 show_warning(self, "Image Missing", f"Could not find:\n{img_path}")
                 return
             self.shot_editor.open_item("screenshot", item_id, img_path, srec.get("title") or "Screenshot")
+            self.config.editor_side_visible = True
+            self.shot_editor.set_side_panel_visible(True)
             self._enter_fullscreen_editor()
             return
         # File item: allow editing any raster image file non-destructively
@@ -3251,6 +3257,8 @@ class MainWindow(QMainWindow):
             show_warning(self, "Image Missing", f"Could not find:\n{fpath}")
             return
         self.shot_editor.open_item("file", item_id, fpath, rec["name"])
+        self.config.editor_side_visible = True
+        self.shot_editor.set_side_panel_visible(True)
         self._enter_fullscreen_editor()
 
     def _on_alt_workspace_shortcut(self, index: int) -> None:
