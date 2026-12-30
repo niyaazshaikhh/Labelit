@@ -2891,6 +2891,11 @@ class MainWindow(QMainWindow):
         ):
             return
         if (
+            hasattr(self, "inspector")
+            and self.inspector.close_combo_or_completer_popups()
+        ):
+            return
+        if (
             hasattr(self, "workspace_inspector")
             and self.workspace_inspector.note_edit._popup.isVisible()
         ):

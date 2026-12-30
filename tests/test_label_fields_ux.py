@@ -152,11 +152,20 @@ def test_remember_new_values_tag_chips_and_edit_label_panel_live(tmp_path: Path)
         assert wi.tags_edit.placeholderText() == "e.g. minimal, foil"
         assert "product" in wi.ico_product.toolTip().lower()
 
-        # Type a brand-new value in Product & Design Type -> remembered automatically on save
-        wi.product_combo.setCurrentText("Magazine")
-        wi.design_type_combo.setCurrentText("Illustration")
-        wi.prod_type_combo.setCurrentText("UV Print")
-        wi.approval_combo.setCurrentText("On Hold")
+        # Mid-typing / debounced flush must NOT pollute dropdown options; explicit commit (Enter) MUST remember them
+        wi.product_combo.setCurrentText("Ho")
+        wi.flush_save()
+        app.processEvents()
+        assert "Ho" not in store.get_label_field("product")["options"]
+
+        for combo, val in (
+            (wi.product_combo, "Magazine"),
+            (wi.design_type_combo, "Illustration"),
+            (wi.prod_type_combo, "UV Print"),
+            (wi.approval_combo, "On Hold"),
+        ):
+            combo.setCurrentText(val)
+            combo.lineEdit().returnPressed.emit()
         wi.flush_save()
         app.processEvents()
 

@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,8 +44,15 @@ from app.ui.preview_overlay import InteractivePreviewLabel, LargePreviewOverlay
 from app.ui.tag_chips import TagChipsEditor
 from app.ui.theme import theme_colors
 from app.ui.widgets import CollapsibleSection
+from app.ui.workspace_inspector import (
+    _ManageTagsDialog,
+    _attach_clear_action,
+    _ensure_combo_option,
+    _make_editable_combo,
+)
 
 _log = logging.getLogger(__name__)
+_MORE_DETAILS_TITLE = "More details (product, type, tags)"
 
 PRODUCT_SUGGESTIONS = ["", "Notebook", "Catalog", "Calendar", "Journal"]
 DESIGN_TYPE_SUGGESTIONS = ["", "Cover", "Banner", "Poster", "Logo"]
@@ -263,11 +270,44 @@ class InspectorPane(QWidget):
                 f"font-weight: 600; padding: 3px 2px; }}"
                 f"QToolButton:hover {{ background: {c['hover_bg']}; border-radius: 4px; }}"
             )
+        if hasattr(self, "status_clear_btn"):
+            self.status_clear_btn.setIcon(lucide_icon("x", color=c["muted"], size=12))
+            self.status_clear_btn.setStyleSheet(
+                "QToolButton { background: transparent; border: none; border-radius: 3px; "
+                "min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px; padding: 0px; }"
+                f"QToolButton:hover {{ background: {c['hover_bg']}; }}"
+            )
+        if hasattr(self, "client_clear_action"):
+            self.client_clear_action.setIcon(lucide_icon("x", color=c["muted"], size=12))
+        for combo in (
+            getattr(self, "product_combo", None),
+            getattr(self, "design_type_combo", None),
+            getattr(self, "prod_type_combo", None),
+            getattr(self, "approval_combo", None),
+        ):
+            if combo is not None and combo.lineEdit() is not None:
+                for act in combo.lineEdit().actions():
+                    if act.toolTip() == "Clear value":
+                        act.setIcon(lucide_icon("x", color=c["muted"], size=12))
+        if hasattr(self, "manage_tags_btn"):
+            self.manage_tags_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {c['link_fg']}; "
+                "font-size: 7.2pt; font-weight: 600; padding: 0px 2px; min-height: 16px; }"
+                f"QPushButton:hover {{ color: {c['text_strong']}; text-decoration: underline; }}"
+            )
+        if hasattr(self, "note_char_count"):
+            self.note_char_count.setStyleSheet(
+                f"font-size: 7.2pt; color: {c['muted']}; padding-right: 2px;"
+            )
         if hasattr(self, "tags_edit"):
             self.tags_edit._rebuild_chips()
         for ftype, cw in self._custom_widgets.values():
             if ftype == "tags" and isinstance(cw, TagChipsEditor):
                 cw._rebuild_chips()
+            elif ftype == "dropdown" and isinstance(cw, QComboBox) and cw.lineEdit() is not None:
+                for act in cw.lineEdit().actions():
+                    if act.toolTip() == "Clear value":
+                        act.setIcon(lucide_icon("x", color=c["muted"], size=12))
             elif ftype == "multi_select":
                 for tb in cw.findChildren(QToolButton):
                     tb.setIcon(lucide_icon("plus", color=c["text"], size=13))
@@ -377,14 +417,29 @@ class InspectorPane(QWidget):
         common_form = QFormLayout()
         common_form.setSpacing(4)
 
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(4)
         self.status_combo = QComboBox()
         self.status_combo.setToolTip("Track your progress on this file")
-        self.status_combo.currentIndexChanged.connect(self._mark_dirty)
+        self.status_combo.currentIndexChanged.connect(self._on_status_combo_changed)
+        status_row.addWidget(self.status_combo, 1)
+        self.status_clear_btn = QToolButton()
+        self.status_clear_btn.setObjectName("statusClearBtn")
+        self.status_clear_btn.setIcon(lucide_icon("x", color="#9E9E9E", size=12))
+        self.status_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_clear_btn.setFixedSize(22, 22)
+        self.status_clear_btn.setToolTip("Reset status to Unlabeled")
+        self.status_clear_btn.setAccessibleName("Reset status to Unlabeled")
+        self.status_clear_btn.setVisible(False)
+        self.status_clear_btn.clicked.connect(self.reset_status)
+        status_row.addWidget(self.status_clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self._status_lbl = QLabel("Status:")
-        common_form.addRow(self._status_lbl, self.status_combo)
+        common_form.addRow(self._status_lbl, status_row)
 
         self.client_edit = QLineEdit()
         self.client_edit.setPlaceholderText("e.g. Client / brand name")
+        self.client_clear_action = _attach_clear_action(self.client_edit, self.client_edit.clear)
         self.client_edit.textChanged.connect(self._mark_dirty)
         self._client_lbl = QLabel("Client / Brand:")
         common_form.addRow(self._client_lbl, self.client_edit)
@@ -397,13 +452,23 @@ class InspectorPane(QWidget):
         self._custom_main_form.setSpacing(4)
         form_wrap.addLayout(self._custom_main_form)
 
+        note_hdr_row = QHBoxLayout()
+        note_hdr_row.setContentsMargins(0, 2, 0, 0)
+        note_hdr_row.setSpacing(4)
         self._note_hdr = QLabel("Note (type @ to link):")
-        self._note_hdr.setStyleSheet("font-weight: 600; margin-top: 2px;")
-        form_wrap.addWidget(self._note_hdr)
+        self._note_hdr.setStyleSheet("font-weight: 600;")
+        note_hdr_row.addWidget(self._note_hdr)
+        note_hdr_row.addStretch(1)
+        self.note_char_count = QLabel("")
+        self.note_char_count.setObjectName("mutedLabel")
+        self.note_char_count.setStyleSheet("font-size: 7.2pt; padding-right: 2px;")
+        self.note_char_count.setVisible(False)
+        note_hdr_row.addWidget(self.note_char_count)
+        form_wrap.addLayout(note_hdr_row)
 
         self.note_edit = RichNoteEditor(self.store, self.thumbnails)
         self.note_edit.setMinimumHeight(105)
-        self.note_edit.note_changed.connect(self._mark_dirty)
+        self.note_edit.note_changed.connect(self._on_note_changed)
         self.note_edit.reference_clicked.connect(self.reference_clicked.emit)
         self.note_edit.copy_note_requested.connect(
             lambda _fid: self.status_message.emit("Copied referenced note to clipboard")
@@ -418,33 +483,52 @@ class InspectorPane(QWidget):
         form_wrap.addWidget(self.refs_container)
 
         # Collapsible advanced details (keeps common screen calm for beginners)
-        self.more_details = CollapsibleSection("More details (product, type, tags)", expanded=False)
+        self.more_details = CollapsibleSection(_MORE_DETAILS_TITLE, expanded=False)
+        self.more_details.toggled.connect(lambda _exp: self.update_more_details_summary())
         adv_form = QFormLayout()
         adv_form.setSpacing(6)
         self._adv_form = adv_form
 
-        self.product_combo = self._editable_combo(PRODUCT_SUGGESTIONS)
+        self.product_combo = self._editable_combo(PRODUCT_SUGGESTIONS, "e.g. Notebook", field_key="product")
         self._product_lbl = QLabel("Product:")
         adv_form.addRow(self._product_lbl, self.product_combo)
 
-        self.design_type_combo = self._editable_combo(DESIGN_TYPE_SUGGESTIONS)
+        self.design_type_combo = self._editable_combo(DESIGN_TYPE_SUGGESTIONS, "e.g. Cover", field_key="design_type")
         self._design_type_lbl = QLabel("Design Type:")
         adv_form.addRow(self._design_type_lbl, self.design_type_combo)
 
-        self.prod_type_combo = self._editable_combo(PRODUCTION_SUGGESTIONS)
+        self.prod_type_combo = self._editable_combo(PRODUCTION_SUGGESTIONS, "e.g. Offset", field_key="production_type")
         self._prod_type_lbl = QLabel("Production:")
         adv_form.addRow(self._prod_type_lbl, self.prod_type_combo)
 
-        self.approval_combo = self._editable_combo(APPROVAL_SUGGESTIONS)
+        self.approval_combo = self._editable_combo(APPROVAL_SUGGESTIONS, "e.g. Draft", field_key="approval_status")
         self._approval_lbl = QLabel("Approval:")
         adv_form.addRow(self._approval_lbl, self.approval_combo)
 
-        # Clickable reusable tags chips + input + suggestions
+        # Clickable reusable tags chips + input + suggestions + Manage Tags…
+        self._tags_wrap = QWidget()
+        tags_wrap_lay = QVBoxLayout(self._tags_wrap)
+        tags_wrap_lay.setContentsMargins(0, 0, 0, 0)
+        tags_wrap_lay.setSpacing(2)
+        manage_row = QHBoxLayout()
+        manage_row.setContentsMargins(0, 0, 0, 0)
+        manage_row.addStretch(1)
+        self.manage_tags_btn = QPushButton("Manage Tags…")
+        self.manage_tags_btn.setObjectName("manageTagsBtn")
+        self.manage_tags_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manage_tags_btn.setToolTip("Review tag usage counts and hide or delete junk suggestions")
+        self.manage_tags_btn.clicked.connect(self.open_manage_tags_dialog)
+        manage_row.addWidget(self.manage_tags_btn)
+        tags_wrap_lay.addLayout(manage_row)
+
         self.tags_edit = TagChipsEditor("e.g. minimal, foil")
-        self.tags_edit.tags_changed.connect(self._mark_dirty)
+        self.tags_edit.tags_changed.connect(self._on_tags_changed)
         self.tags_edit.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
+        self.tags_edit.manage_tags_requested.connect(self.open_manage_tags_dialog)
+        tags_wrap_lay.addWidget(self.tags_edit)
+
         self._tags_lbl = QLabel("Style Tags:")
-        adv_form.addRow(self._tags_lbl, self.tags_edit)
+        adv_form.addRow(self._tags_lbl, self._tags_wrap)
 
         self.more_details.content_layout.addLayout(adv_form)
 
@@ -509,6 +593,9 @@ class InspectorPane(QWidget):
         outer.addWidget(self.footer)
 
         self.refresh_tag_suggestions()
+        self.update_more_details_summary()
+        self._install_input_filters()
+        self._apply_tab_order()
 
     def _build_screenshot_page(self) -> QWidget:
         page = QScrollArea()
@@ -728,15 +815,310 @@ class InspectorPane(QWidget):
         self.bulk_updated.emit(updated)
         self.status_message.emit(f"Applied changes to {len(updated)} file(s)")
 
-    def _editable_combo(self, items: list[str], placeholder: str = "") -> QComboBox:
-        combo = QComboBox()
-        combo.setEditable(True)
-        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    def _editable_combo(
+        self,
+        items: list[str],
+        placeholder: str = "",
+        *,
+        field_key: str = "",
+    ) -> QComboBox:
+        combo = _make_editable_combo(placeholder)
         combo.addItems(items)
-        if combo.lineEdit() is not None and placeholder:
-            combo.lineEdit().setPlaceholderText(placeholder)
-        combo.currentTextChanged.connect(self._mark_dirty)
+        if field_key:
+            self._wire_editable_combo(field_key, combo)
+        else:
+            combo.currentTextChanged.connect(self._on_field_changed)
         return combo
+
+    def _wire_editable_combo(self, field_key: str, combo: QComboBox) -> None:
+        combo.currentTextChanged.connect(self._on_field_changed)
+        combo.activated.connect(lambda _idx, fk=field_key, c=combo: self._commit_combo_option(fk, c))
+        le = combo.lineEdit()
+        if le is not None:
+            le.returnPressed.connect(lambda fk=field_key, c=combo: self._commit_combo_option(fk, c))
+            le.editingFinished.connect(lambda fk=field_key, c=combo: self._on_combo_editing_finished(fk, c))
+        comp = combo.completer()
+        if comp is not None:
+            comp.activated[str].connect(
+                lambda text, fk=field_key, c=combo: self._commit_combo_option(fk, c, override_val=text)
+            )
+
+    def _on_combo_editing_finished(self, field_key: str, combo: QComboBox) -> None:
+        comp = combo.completer()
+        if comp is not None and comp.popup() is not None and comp.popup().isVisible():
+            return
+        self._commit_combo_option(field_key, combo)
+
+    def _commit_combo_option(
+        self,
+        field_key: str,
+        combo: QComboBox,
+        *,
+        override_val: str | None = None,
+    ) -> None:
+        """Remember dropdown option ONLY on explicit commit (Enter, pick, or blur) — never mid-typing!"""
+        if self._loading or not field_key:
+            return
+        val = (override_val if override_val is not None else combo.currentText()).strip()
+        if val and self.store.remember_field_option(field_key, val):
+            _ensure_combo_option(combo, val)
+
+    def _on_status_combo_changed(self) -> None:
+        if hasattr(self, "status_clear_btn"):
+            self.status_clear_btn.setVisible(
+                str(self.status_combo.currentData() or "unlabeled") != "unlabeled"
+            )
+        self._mark_dirty()
+
+    def reset_status(self) -> None:
+        idx = self.status_combo.findData("unlabeled")
+        if idx >= 0:
+            self.status_combo.setCurrentIndex(idx)
+
+    def _on_field_changed(self, _val=None) -> None:
+        self.update_more_details_summary()
+        self._mark_dirty()
+
+    def _on_tags_changed(self, _text: str = "") -> None:
+        self.update_more_details_summary()
+        self._mark_dirty()
+
+    def _on_note_changed(self) -> None:
+        self._update_note_char_count()
+        self._mark_dirty()
+
+    def _update_note_char_count(self) -> None:
+        if not hasattr(self, "note_char_count"):
+            return
+        n = len(self.note_edit.toPlainText())
+        if n > 0:
+            self.note_char_count.setText(f"{n}")
+            self.note_char_count.setToolTip(f"{n} character{'s' if n != 1 else ''}")
+            self.note_char_count.setVisible(True)
+        else:
+            self.note_char_count.setText("")
+            self.note_char_count.setVisible(False)
+
+    def update_more_details_summary(self) -> None:
+        if not hasattr(self, "more_details"):
+            return
+        if self.more_details.is_expanded():
+            self.more_details.toggle_btn.setText(_MORE_DETAILS_TITLE)
+            self.more_details.toggle_btn.setToolTip("Collapse extra metadata fields")
+            return
+        parts: list[str] = []
+        for val in (
+            self.product_combo.currentText().strip(),
+            self.design_type_combo.currentText().strip(),
+            self.prod_type_combo.currentText().strip(),
+            self.approval_combo.currentText().strip(),
+        ):
+            if val:
+                parts.append(val)
+        tags_raw = self.tags_edit.text().strip()
+        if tags_raw:
+            tlist = [t.strip() for t in tags_raw.split(",") if t.strip()]
+            if tlist:
+                parts.append(f"{len(tlist)} tag{'s' if len(tlist) != 1 else ''}")
+        cf = self._read_custom_fields()
+        for fk, (ftype, cw) in self._custom_widgets.items():
+            val = cf.get(fk)
+            if ftype == "checkbox" and isinstance(cw, QCheckBox):
+                if cw.isChecked():
+                    parts.append(cw.text())
+            elif ftype in ("number", "date"):
+                continue
+            elif isinstance(val, list) and val:
+                parts.append(f"{len(val)} items")
+            elif isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        if parts:
+            shown = " · ".join(parts[:3])
+            extra = f" (+{len(parts) - 3})" if len(parts) > 3 else ""
+            self.more_details.toggle_btn.setText(f"More details · {shown}{extra}")
+            self.more_details.toggle_btn.setToolTip(
+                "Populated fields: " + " · ".join(parts) + "\nClick to expand."
+            )
+        else:
+            self.more_details.toggle_btn.setText(_MORE_DETAILS_TITLE)
+            self.more_details.toggle_btn.setToolTip(
+                "Expand Product, Design Type, Production, Approval, and Style Tags"
+            )
+
+    def open_manage_tags_dialog(self) -> bool:
+        dlg = _ManageTagsDialog(self.store, self)
+        changed = dlg.exec()
+        if changed:
+            if self._current_file_id:
+                rec = self.store.get_file_record(self._current_file_id)
+                if rec is not None:
+                    self.tags_edit.setText(rec.get("style_tags_raw") or "")
+            self.refresh_tag_suggestions()
+            self.update_more_details_summary()
+            self.status_message.emit("Updated tag suggestions.")
+        return changed
+
+    def _all_combo_widgets(self) -> list[QComboBox]:
+        combos: list[QComboBox] = [
+            self.status_combo,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+        ]
+        for ftype, cw in self._custom_widgets.values():
+            if ftype == "dropdown" and isinstance(cw, QComboBox):
+                combos.append(cw)
+        return combos
+
+    def _all_tag_completers(self) -> list[QCompleter]:
+        out: list[QCompleter] = []
+        if hasattr(self, "tags_edit") and getattr(self.tags_edit, "_completer", None) is not None:
+            out.append(self.tags_edit._completer)
+        for ftype, cw in self._custom_widgets.values():
+            if ftype == "tags" and isinstance(cw, TagChipsEditor) and getattr(cw, "_completer", None) is not None:
+                out.append(cw._completer)
+        return out
+
+    def has_open_combo_or_completer_popup(self) -> bool:
+        for combo in self._all_combo_widgets():
+            v = combo.view()
+            if v is not None and v.isVisible():
+                return True
+            comp = combo.completer()
+            if comp is not None and comp.popup() is not None and comp.popup().isVisible():
+                return True
+        for tcomp in self._all_tag_completers():
+            if tcomp.popup() is not None and tcomp.popup().isVisible():
+                return True
+        return False
+
+    def close_combo_or_completer_popups(self) -> bool:
+        closed = False
+        for combo in self._all_combo_widgets():
+            v = combo.view()
+            if v is not None and v.isVisible():
+                combo.hidePopup()
+                closed = True
+            comp = combo.completer()
+            if comp is not None and comp.popup() is not None and comp.popup().isVisible():
+                comp.popup().hide()
+                closed = True
+        for tcomp in self._all_tag_completers():
+            if tcomp.popup() is not None and tcomp.popup().isVisible():
+                tcomp.popup().hide()
+                closed = True
+        return closed
+
+    def _input_filter_targets(self) -> list[QWidget]:
+        targets: list[QWidget] = [
+            self.status_combo,
+            self.client_edit,
+            self.note_edit,
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+            self.tags_edit.input_edit,
+        ]
+        for combo in (
+            self.product_combo,
+            self.design_type_combo,
+            self.prod_type_combo,
+            self.approval_combo,
+        ):
+            le = combo.lineEdit()
+            if le is not None:
+                targets.append(le)
+        for ftype, cw in self._custom_widgets.values():
+            targets.append(cw)
+            if isinstance(cw, QComboBox) and cw.lineEdit() is not None:
+                targets.append(cw.lineEdit())
+            elif ftype == "tags" and isinstance(cw, TagChipsEditor):
+                targets.append(cw.input_edit)
+            elif ftype == "multi_select" and hasattr(cw, "_line_edit"):
+                targets.append(cw._line_edit)  # type: ignore[attr-defined]
+        return targets
+
+    def _install_input_filters(self) -> None:
+        for w in self._input_filter_targets():
+            w.removeEventFilter(self)
+            w.installEventFilter(self)
+
+    def _apply_tab_order(self) -> None:
+        chain: list[QWidget] = [
+            self.open_corel_btn,
+            self.open_default_btn,
+            self.back_ref_btn,
+            self.status_combo,
+            self.status_clear_btn,
+            self.client_edit,
+        ]
+        for _fk, (_ftype, widget) in self._custom_widgets.items():
+            if self._custom_main_form.indexOf(widget) >= 0:
+                if isinstance(widget, TagChipsEditor):
+                    chain.append(widget.input_edit)
+                else:
+                    chain.append(widget)
+        chain.extend(
+            [
+                self.note_edit,
+                self.more_details.toggle_btn,
+                self.product_combo,
+                self.design_type_combo,
+                self.prod_type_combo,
+                self.approval_combo,
+                self.manage_tags_btn,
+                self.tags_edit.input_edit,
+            ]
+        )
+        for _fk, (_ftype, widget) in self._custom_widgets.items():
+            if self._custom_adv_form.indexOf(widget) >= 0:
+                if isinstance(widget, TagChipsEditor):
+                    chain.append(widget.input_edit)
+                else:
+                    chain.append(widget)
+        if hasattr(self, "save_prompt_btn"):
+            chain.append(self.save_prompt_btn)
+        for a, b in zip(chain, chain[1:]):
+            QWidget.setTabOrder(a, b)
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype == QEvent.Type.ShortcutOverride:
+            key = event.key()
+            mods = event.modifiers()
+            has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            if has_ctrl and not has_alt and not has_shift and key == Qt.Key.Key_S:
+                event.accept()
+                return True
+            if key == Qt.Key.Key_Escape and self.has_open_combo_or_completer_popup():
+                event.accept()
+                return True
+        elif etype == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            if has_ctrl and not has_alt and not has_shift and key == Qt.Key.Key_S:
+                if (
+                    self._dirty
+                    or self._shot_dirty
+                    or self._file_save_state == "error"
+                    or self._shot_save_state == "error"
+                ):
+                    self.flush_save()
+                else:
+                    stamp = datetime.now().strftime("%H:%M:%S")
+                    self.save_state_changed.emit("saved", f"Saved {stamp}")
+                    self.status_message.emit("All changes saved.")
+                return True
+            if key == Qt.Key.Key_Escape and self.close_combo_or_completer_popups():
+                return True
+        return super().eventFilter(obj, event)
 
     def _clear_form_layout(self, form: QFormLayout) -> None:
         while form.rowCount() > 0:
@@ -751,11 +1133,10 @@ class InspectorPane(QWidget):
             w.textChanged.connect(self._mark_dirty)
             return w
         if ftype == "dropdown":
-            w = QComboBox()
-            w.setEditable(True)
+            w = _make_editable_combo(str(fdef.get("placeholder") or ""))
             w.addItem("")
             w.addItems(opts)
-            w.currentTextChanged.connect(self._mark_dirty)
+            self._wire_editable_combo(str(fdef.get("field_key") or ""), w)
             return w
         if ftype == "multi_select":
             holder = QWidget()
@@ -810,9 +1191,10 @@ class InspectorPane(QWidget):
             return w
         if ftype == "tags":
             w = TagChipsEditor(str(fdef.get("placeholder") or "e.g. tag 1, tag 2"))
-            w.set_suggestions(self.store.list_all_tags())
-            w.tags_changed.connect(self._mark_dirty)
+            w.set_suggestions(self.store.list_tag_stats(include_hidden=False))
+            w.tags_changed.connect(self._on_tags_changed)
             w.suggestion_deleted.connect(self.tag_suggestion_delete_requested.emit)
+            w.manage_tags_requested.connect(self.open_manage_tags_dialog)
             return w
         w = QLineEdit()
         w.textChanged.connect(self._mark_dirty)
@@ -893,6 +1275,8 @@ class InspectorPane(QWidget):
                     lw.setVisible(vis)
                 if fw is not None:
                     fw.setVisible(vis)
+                    if fw is self.tags_edit and hasattr(self, "_tags_wrap"):
+                        self._tags_wrap.setVisible(vis)
                     if isinstance(fw, QComboBox):
                         if fdef.get("options") is not None:
                             prev = fw.currentText()
@@ -946,6 +1330,8 @@ class InspectorPane(QWidget):
                 inp.setEnabled(bool(self._current_file_id))
 
         self.refresh_tag_suggestions()
+        self._install_input_filters()
+        self._apply_tab_order()
 
         if reload_current and self._current_file_id:
             rec = self.store.get_file_record(self._current_file_id)
@@ -955,15 +1341,18 @@ class InspectorPane(QWidget):
                     self._load_custom_fields(rec.get("custom_fields") or {})
                 finally:
                     self._loading = False
+        self.update_more_details_summary()
 
     def _set_enabled_fields(self, enabled: bool) -> None:
         for w in (
             self.status_combo,
+            self.status_clear_btn,
             self.client_edit,
             self.product_combo,
             self.design_type_combo,
             self.prod_type_combo,
             self.approval_combo,
+            self.manage_tags_btn,
             self.tags_edit,
             self.note_edit,
             self.open_corel_btn,
@@ -974,11 +1363,11 @@ class InspectorPane(QWidget):
             cw.setEnabled(enabled)
 
     def refresh_tag_suggestions(self) -> None:
-        tags = self.store.list_all_tags()
-        self.tags_edit.set_suggestions(tags)
+        stats = self.store.list_tag_stats(include_hidden=False)
+        self.tags_edit.set_suggestions(stats)
         for ftype, cw in self._custom_widgets.values():
             if ftype == "tags" and isinstance(cw, TagChipsEditor):
-                cw.set_suggestions(tags)
+                cw.set_suggestions(stats)
 
     def _rebuild_tag_chips(self, _raw: str) -> None:
         # Chips live directly inside self.tags_edit (TagChipsEditor); kept for compatibility
@@ -1043,8 +1432,10 @@ class InspectorPane(QWidget):
             self._preview_status_text = ""
             self._set_file_save_state("idle", "", emit_signal=False)
             self.note_edit.set_current_file_id(None)
+            self._update_note_char_count()
             self._rebuild_tag_chips("")
             self._rebuild_ref_chips("")
+            self.update_more_details_summary()
             self._set_enabled_fields(False)
             self.file_id_changed.emit("")
             return
@@ -1191,6 +1582,8 @@ class InspectorPane(QWidget):
         status_idx = max(0, self.status_combo.findData(rec.get("status") or "unlabeled"))
         self.status_combo.setCurrentIndex(status_idx)
         self._loaded_status = str(rec.get("status") or "unlabeled")
+        if hasattr(self, "status_clear_btn"):
+            self.status_clear_btn.setVisible(self._loaded_status != "unlabeled")
         self.client_edit.setText(rec.get("client_brand") or "")
         self.product_combo.setCurrentText(rec.get("product") or "")
         self.design_type_combo.setCurrentText(rec.get("design_type") or "")
@@ -1203,8 +1596,10 @@ class InspectorPane(QWidget):
         self.note_edit.set_current_file_id(rec["id"])
         note_raw = rec.get("note") or ""
         self.note_edit.set_canonical_note(note_raw)
+        self._update_note_char_count()
         self._rebuild_ref_chips(note_raw)
         self._load_custom_fields(rec.get("custom_fields") or {})
+        self.update_more_details_summary()
 
         self._set_file_save_state("idle", "Ready (autosave on)", emit_signal=False)
         self._set_enabled_fields(True)
@@ -1247,7 +1642,13 @@ class InspectorPane(QWidget):
             self.tags_edit.setText(snap["style_tags_raw"])
             self._rebuild_tag_chips(snap["style_tags_raw"])
             self.note_edit.set_canonical_note(snap["note"])
+            self._update_note_char_count()
             self._load_custom_fields(copy.deepcopy(snap.get("custom_fields") or {}))
+            if hasattr(self, "status_clear_btn"):
+                self.status_clear_btn.setVisible(
+                    str(self.status_combo.currentData() or "unlabeled") != "unlabeled"
+                )
+            self.update_more_details_summary()
             self._last_snapshot = copy.deepcopy(snap)
             self._dirty = True
         finally:
@@ -1312,22 +1713,6 @@ class InspectorPane(QWidget):
             return False
         if status_changed:
             self._loaded_status = status
-        # Remember newly typed dropdown values across sessions & Edit Label Panel
-        for fk, val, combo in (
-            ("product", prod_val, self.product_combo),
-            ("design_type", dt_val, self.design_type_combo),
-            ("production_type", pt_val, self.prod_type_combo),
-            ("approval_status", ap_val, self.approval_combo),
-        ):
-            if val and self.store.remember_field_option(fk, val):
-                if all(combo.itemText(i).strip().lower() != val.lower() for i in range(combo.count())):
-                    combo.addItem(val)
-        for fk, (ftype, cw) in self._custom_widgets.items():
-            if ftype == "dropdown" and isinstance(cw, QComboBox):
-                cval = str(cf_vals.get(fk) or "").strip()
-                if cval and self.store.remember_field_option(fk, cval):
-                    if all(cw.itemText(i).strip().lower() != cval.lower() for i in range(cw.count())):
-                        cw.addItem(cval)
         new_snap = self._capture_snapshot()
         if self._last_snapshot is not None and self._last_snapshot != new_snap:
             self._undo_stack.append(copy.deepcopy(self._last_snapshot))
