@@ -2,8 +2,8 @@
 
 <p align="center">
   <strong><a href="https://github.com/niyaazshaikhh/Labelit/releases/download/labelit-v0.2.1/Labelit-v0.2.1-windows-x64.zip">Download for Windows x64 ↓</a></strong>
-  &nbsp; · &nbsp; <a href="#first-review">Try a sample</a>
   &nbsp; · &nbsp; <a href="#how-it-works">How it works</a>
+  &nbsp; · &nbsp; <a href="#first-review">Try a sample</a>
   &nbsp; · &nbsp; <a href="docs/USER_GUIDE.md">User guide</a>
 </p>
 
@@ -13,6 +13,12 @@
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/screenshots/01-home-dark.png" />
   <img src="docs/visuals/tour.gif" width="100%" alt="Labelit’s dark and light workspaces, visual workflow canvas, non-destructive image editor and Command Palette." />
 </picture>
+
+## How it works
+
+![Choose a landscape, point to the sun with an arrow, then export a review that says “Move the sun a little higher.”](docs/visuals/how-it-works.png)
+
+Labelit saves the arrow and note with your review. **Your original image stays unchanged.**
 
 ## First review
 
@@ -60,9 +66,11 @@ Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>P</kbd> to search commands by na
 </details>
 
 <details>
-<summary><strong>Run from source</strong> · Python 3.11+ and Git</summary>
+<summary><strong>For developers</strong> · Setup, architecture and contributing</summary>
 
-In PowerShell, run the following commands. The installer downloads dependencies into a local virtual environment.
+[Architecture diagram](ARCHITECTURE.md) · [Export schema](docs/LABELS_SCHEMA.md) · [Contribute](CONTRIBUTING.md)
+
+To run from source, install Python 3.11 or newer and Git. Open PowerShell and run the following commands.
 
 ```powershell
 git clone https://github.com/niyaazshaikhh/Labelit.git
@@ -75,13 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 </details>
 
-## How it works
-
-Labelit stores notes and marks separately from your originals. You can reopen a review without changing the source images.
-
-[![Labelit v0.2.1 reads originals in place. The desktop connects views through AppEventBus and DirtyViewScheduler, stores data in local SQLite and media folders, and uses services to export a bundle.](docs/visuals/architecture.png)](ARCHITECTURE.md)
-
-[Architecture map](ARCHITECTURE.md) · [Workflow examples](docs/PRACTITIONER_GUIDE.md) · [Export schema](docs/LABELS_SCHEMA.md) · [Contribute](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [License](LICENSE)
+[Workflow examples](docs/PRACTITIONER_GUIDE.md) · [What’s new](CHANGELOG.md) · [Security](SECURITY.md) · [License](LICENSE)
 
 ## Star history
 

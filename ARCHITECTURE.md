@@ -8,6 +8,8 @@ For contributor rules, run/test commands, and task routing, see [`AGENTS.md`](AG
 
 ## 1. High-Level Architecture
 
+![Labelit v0.2.1 reads originals in place. The desktop connects views through AppEventBus and DirtyViewScheduler, stores data in local SQLite and media folders, and uses services to export a bundle.](docs/visuals/architecture.png)
+
 ```mermaid
 flowchart LR
     Main["app/main.py<br/>Entry &amp; crash marker"] --> MW["MainWindow<br/>(app/ui/main_window.py)"]
