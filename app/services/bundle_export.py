@@ -39,6 +39,17 @@ def _resolve_refs_for_export(
     def _repl(m: re.Match[str]) -> str:
         tid = m.group(1)
         fallback = m.group(2) or tid[:8]
+        if tid.startswith("wf:"):
+            wf_sum = plan.get("workflow_summary") or {}
+            if wf_sum.get("has_content"):
+                key = ("workflow", tid)
+                if key not in seen:
+                    seen.add(key)
+                    mentions.append(
+                        {"target_type": "workflow", "target_id": tid, "name": "Workflow", "path": "workflow.json"}
+                    )
+                return "`Workflow` (`workflow.json`)"
+            return "@Workflow"
         if tid in ref_files:
             info = ref_files[tid]
             name = info["name"]
@@ -80,6 +91,23 @@ def _extract_custom_fields(rec: dict[str, Any], all_label_fields: list[dict[str,
         if val is None or val == "" or val == []:
             continue
         out[fk] = val
+    return out
+
+
+def _prune_empty_jsonl(obj: dict[str, Any], *, keep: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Drop empty strings/lists/dicts/nulls so LLMs don't burn tokens on blank fields."""
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in keep:
+            out[k] = v
+        elif v is None or v == "" or v == [] or v == {}:
+            continue
+        elif isinstance(v, dict):
+            nested = _prune_empty_jsonl(v)
+            if nested:
+                out[k] = nested
+        else:
+            out[k] = v
     return out
 
 
@@ -169,25 +197,28 @@ def build_labels_jsonl(
         copied_file_rel=copied_file_rel,
     )
     records.append(
-        {
-            "record_type": "workspace",
-            "id": ws_id,
-            "name": ws_name,
-            "is_temp": bool(ws_meta.get("is_temp")),
-            "status": (ws_meta.get("status") or "unlabeled"),
-            "labels": {
-                "client_brand": (ws_meta.get("client_brand") or ""),
-                "product": (ws_meta.get("product") or ""),
-                "design_type": (ws_meta.get("design_type") or ""),
-                "production_type": (ws_meta.get("production_type") or ""),
-                "approval_status": (ws_meta.get("approval_status") or ""),
-                "tags": _tags_list(ws_meta.get("style_tags_raw")),
-                "custom_fields": _extract_custom_fields(ws_meta, all_fields),
+        _prune_empty_jsonl(
+            {
+                "record_type": "workspace",
+                "id": ws_id,
+                "name": ws_name,
+                "is_temp": bool(ws_meta.get("is_temp")),
+                "status": (ws_meta.get("status") or "unlabeled"),
+                "labels": {
+                    "client_brand": (ws_meta.get("client_brand") or ""),
+                    "product": (ws_meta.get("product") or ""),
+                    "design_type": (ws_meta.get("design_type") or ""),
+                    "production_type": (ws_meta.get("production_type") or ""),
+                    "approval_status": (ws_meta.get("approval_status") or ""),
+                    "tags": _tags_list(ws_meta.get("style_tags_raw")),
+                    "custom_fields": _extract_custom_fields(ws_meta, all_fields),
+                },
+                "note_raw": ws_note_raw,
+                "note_resolved": ws_note_res,
+                "note_mentions": ws_mentions,
             },
-            "note_raw": ws_note_raw,
-            "note_resolved": ws_note_res,
-            "note_mentions": ws_mentions,
-        }
+            keep=("record_type", "id", "name", "status"),
+        )
     )
     for m in ws_mentions:
         _add_link(
@@ -305,6 +336,10 @@ def build_labels_jsonl(
         else:
             entry["rel_path"] = rec.get("rel_path") or ""
             entry["abs_path_at_export"] = rec.get("resolved_path") or ""
+        entry = _prune_empty_jsonl(
+            entry,
+            keep=("record_type", "id", "name", "ext", "size_bytes", "missing", "status", "rel_path", "abs_path_at_export", "resource_path"),
+        )
         records.append(entry)
 
         for m in f_mentions:

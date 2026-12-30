@@ -138,19 +138,23 @@ def test_workflow_card_hidden_when_empty_and_first_when_populated(tmp_path: Path
         assert res_refs.workflow_json_path.is_file()
         wf_data = json.loads(res_refs.workflow_json_path.read_text(encoding="utf-8"))
         assert wf_data["schema"] == "labelit.workflow/v1"
-        assert wf_data["total_nodes"] == 2
-        assert wf_data["total_edges"] == 1
         wf_entry = wf_data["workflows"][0]
+        assert len(wf_entry["nodes"]) == 2
+        assert len(wf_entry["edges"]) == 1
+        assert "position" not in wf_entry["nodes"][0]
+        assert "groups" not in wf_entry
         assert wf_entry["edges"][0]["from_label"] == "artwork.png"
         assert wf_entry["edges"][0]["to_label"] == "Approve Foil"
         assert wf_entry["edges"][0]["label"] == "sends to"
 
         md_refs = res_refs.prompt_path.read_text(encoding="utf-8")
-        assert "## Workflow" in md_refs
-        assert "workflow.json" in md_refs
+        assert "## Workflow (`workflow.json`)" in md_refs
         assert "Approve Foil" in md_refs
         assert "artwork.png --[sends to]--> Approve Foil" in md_refs
         assert "`Workflow` (`workflow.json`)" in md_refs
+        # No redundant echo of artwork.png under "Referenced items:" or "Relative path:"
+        assert "Referenced items:" not in md_refs
+        assert "Relative path:" not in md_refs
 
         # 5) Export with Resources -> portable relative path only (zero absolute source path leak!)
         out_res = tmp_path / "out_res"
