@@ -18,7 +18,7 @@
 
 [![Collect files read-only, organize them with domain packs and @links, mark images or specific pages, lines and timestamps, map the review workflow, then export a structured bundle.](docs/visuals/how-it-works.png)](docs/visuals/how-it-works.svg)
 
-Link a packaging design to `@hero-banner.png` so a reviewer can see which colors to match. Labelit saves your notes and marks separately. **Your originals stay untouched.**
+In this review, the notebook cover needs to match `@hero-banner.png`. The reviewer can follow the link to see the exact reference. **Your originals stay untouched.**
 
 ## First review
 
@@ -50,6 +50,10 @@ Choose **Resources** so the reviewer can compare both files without access to yo
 
 <details>
 <summary><strong>Explore the screens</strong> · Workspace, editor, workflow and keyboard commands</summary>
+
+The example uses the Packaging workspace. [Domain packs](docs/USER_GUIDE.md#4-domain-packs-customizing-for-any-field) also cover UI/UX, software QA, photo and video, research and documents, and general projects.
+
+[Supported files](docs/USER_GUIDE.md#5-supported-file-types-adapters) include `.png`, `.svg`, `.cdr`, `.pdf`, `.py`, `.md`, `.csv` and `.mp4`. You can mark a PDF page, a range of code lines or a video timestamp.
 
 Select any image for the full view.
 
