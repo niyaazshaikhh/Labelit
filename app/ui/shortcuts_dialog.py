@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.ui.dialog_base import StyledDialog, make_action_button
+from app.ui.dialog_base import StyledDialog, ask_confirm, make_action_button
 from app.ui.shortcuts import (
     DEFAULT_SHORTCUTS,
     SHORTCUT_BY_ID,
@@ -24,6 +24,7 @@ from app.ui.shortcuts import (
     find_shortcut_conflicts,
     normalize_key_seq,
 )
+from app.ui.theme import theme_colors
 
 
 class KeyboardShortcutsDialog(StyledDialog):
@@ -39,13 +40,21 @@ class KeyboardShortcutsDialog(StyledDialog):
         self._overrides: dict[str, str] = dict(overrides or {})
         self._seq_edits: dict[str, QKeySequenceEdit] = {}
         self._visible_defs: list[ShortcutDef] = list(DEFAULT_SHORTCUTS)
+        self._conflicts: list[str] = []
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search actions, scope (app / editor / workflow), or keys…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._populate)
+        self.search_edit.installEventFilter(self)
         top.addWidget(self.search_edit, 1)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("dlgMuted")
+        self.count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.count_label)
         self.body_layout.addLayout(top)
 
         self.table = QTableWidget(0, 4)
@@ -53,6 +62,8 @@ class KeyboardShortcutsDialog(StyledDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.currentCellChanged.connect(lambda *_args: self._update_row_button_states())
+        self.table.itemSelectionChanged.connect(self._update_row_button_states)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -80,25 +91,77 @@ class KeyboardShortcutsDialog(StyledDialog):
 
         cancel_btn = make_action_button("Cancel", "x")
         cancel_btn.clicked.connect(self.reject)
-        self.save_btn = make_action_button("Save Shortcuts", "check", primary=True, default=True)
-        self.save_btn.clicked.connect(self.accept)
+        self.save_btn = make_action_button("Save Shortcuts", "check", primary=True, default=False)
+        self.save_btn.setAutoDefault(False)
+        self.save_btn.setDefault(False)
+        self.save_btn.clicked.connect(self._on_save_clicked)
         self.footer_layout.addWidget(cancel_btn)
         self.footer_layout.addWidget(self.save_btn)
         self.set_preferred_size(760, 560)
 
         self._populate("")
 
+    def _palette_colors(self) -> dict[str, str]:
+        is_light = self.palette().window().color().lightness() >= 128
+        return theme_colors("light" if is_light else "dark")
+
+    def _focus_first_row(self) -> None:
+        if not self._visible_defs or self.table.rowCount() <= 0:
+            return
+        self.table.setCurrentCell(0, 0)
+        self.table.setFocus()
+        self._update_row_button_states()
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        if obj is self.search_edit:
+            etype = event.type()
+            key = event.key() if hasattr(event, "key") else None
+            if etype == QEvent.Type.ShortcutOverride and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                event.accept()
+                return True
+            if etype == QEvent.Type.KeyPress and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Down):
+                self._focus_first_row()
+                return True
+        return super().eventFilter(obj, event)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "table"):
+            self._refresh_conflict_status()
+
+    def _update_row_button_states(self) -> None:
+        has_real = self._selected_action_id() is not None
+        self.clear_btn.setEnabled(has_real)
+        self.reset_one_btn.setEnabled(has_real)
+
     def _populate(self, query: str) -> None:
         q = (query or "").strip().lower()
+        tokens = q.split()
         self._visible_defs = []
         for sdef in DEFAULT_SHORTCUTS:
             eff = effective_shortcut(sdef.action_id, self._overrides)
             hay = f"{sdef.scope} {sdef.label} {eff} {sdef.default_key} {sdef.note}".lower()
-            if q and not all(tok in hay for tok in q.split()):
+            if tokens and not all(tok in hay for tok in tokens):
                 continue
             self._visible_defs.append(sdef)
 
         self._seq_edits.clear()
+        self.table.clearSpans()
+        if not self._visible_defs:
+            self.table.setRowCount(1)
+            empty = QTableWidgetItem("No matching shortcuts")
+            empty.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setFlags(Qt.ItemFlag.NoItemFlags)
+            empty.setData(Qt.ItemDataRole.UserRole, None)
+            self.table.setItem(0, 0, empty)
+            self.table.setSpan(0, 0, 1, 4)
+            self.table.setRowHeight(0, 42)
+            self.table.setCurrentCell(-1, -1)
+            self.count_label.setText("0 matching")
+            self._refresh_conflict_status()
+            self._update_row_button_states()
+            return
+
         self.table.setRowCount(len(self._visible_defs))
         for row, sdef in enumerate(self._visible_defs):
             scope_txt = {"editor": "Editor", "workflow": "Workflow"}.get(sdef.scope, "App")
@@ -127,7 +190,10 @@ class KeyboardShortcutsDialog(StyledDialog):
             self.table.setItem(row, 3, it_status)
             self.table.setRowHeight(row, 30)
 
+        n = len(self._visible_defs)
+        self.count_label.setText(f"{n} shortcut{'s' if n != 1 else ''}")
         self._refresh_conflict_status()
+        self._update_row_button_states()
 
     def _on_seq_changed(self, action_id: str, editor: QKeySequenceEdit) -> None:
         raw = editor.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
@@ -140,7 +206,21 @@ class KeyboardShortcutsDialog(StyledDialog):
         self._refresh_conflict_status()
 
     def _refresh_conflict_status(self) -> None:
-        any_conflicts: list[str] = []
+        c = self._palette_colors()
+        danger_col = QColor(c["dlg_danger"])
+        custom_col = QColor(c["link_fg"])
+        muted_col = QColor(c["muted"])
+
+        # Compute full-set conflicts even when a search filter hides conflicting rows
+        all_conflicts: list[str] = []
+        for sdef in DEFAULT_SHORTCUTS:
+            eff = effective_shortcut(sdef.action_id, self._overrides)
+            confs = find_shortcut_conflicts(sdef.action_id, eff, self._overrides)
+            if confs:
+                names = ", ".join(cf.label for cf in confs)
+                all_conflicts.append(f"{sdef.label} ({eff}) ↔ {names}")
+        self._conflicts = all_conflicts
+
         for row, sdef in enumerate(self._visible_defs):
             eff = effective_shortcut(sdef.action_id, self._overrides)
             confs = find_shortcut_conflicts(sdef.action_id, eff, self._overrides)
@@ -148,33 +228,52 @@ class KeyboardShortcutsDialog(StyledDialog):
             if it_status is None:
                 continue
             if confs:
-                names = ", ".join(c.label for c in confs)
+                names = ", ".join(cf.label for cf in confs)
                 it_status.setText(f"⚠ Conflict with {names}")
-                it_status.setForeground(QColor("#E06C75"))
-                any_conflicts.append(f"{sdef.label} ({eff}) ↔ {names}")
+                it_status.setForeground(danger_col)
+            elif sdef.action_id in self._overrides:
+                it_status.setText(f"Custom (default: {sdef.default_key})")
+                it_status.setForeground(custom_col)
             else:
-                if sdef.action_id in self._overrides:
-                    it_status.setText(f"Custom (default: {sdef.default_key})")
-                    it_status.setForeground(QColor("#61AFEF"))
-                else:
-                    it_status.setText(sdef.note or f"Default: {sdef.default_key}")
-                    it_status.setForeground(QColor("#8B8B8B"))
+                it_status.setText(sdef.note or f"Default: {sdef.default_key}")
+                it_status.setForeground(muted_col)
 
-        if any_conflicts:
+        if all_conflicts:
             self.conflict_banner.setText(
-                f"⚠ {len(any_conflicts)} conflict(s) detected: " + "; ".join(any_conflicts[:3])
-                + ("…" if len(any_conflicts) > 3 else "")
+                f"⚠ {len(all_conflicts)} conflict(s) detected: " + "; ".join(all_conflicts[:3])
+                + ("…" if len(all_conflicts) > 3 else "")
             )
             self.conflict_banner.setVisible(True)
         else:
             self.conflict_banner.setVisible(False)
+
+    def _on_save_clicked(self) -> None:
+        self._refresh_conflict_status()
+        if self._conflicts:
+            preview = "\n".join(f"• {msg}" for msg in self._conflicts[:6])
+            if len(self._conflicts) > 6:
+                preview += f"\n• … (+{len(self._conflicts) - 6} more)"
+            if not ask_confirm(
+                self,
+                "Shortcut Conflicts Detected",
+                f"{len(self._conflicts)} shortcut conflict(s) found:\n\n{preview}\n\n"
+                "Save these shortcuts anyway?",
+                confirm_text="Save Anyway",
+                cancel_text="Go Back",
+                danger=True,
+            ):
+                return
+        self.accept()
 
     def _selected_action_id(self) -> str | None:
         row = self.table.currentRow()
         if row < 0:
             return None
         it = self.table.item(row, 0)
-        return str(it.data(Qt.ItemDataRole.UserRole)) if it is not None else None
+        if it is None:
+            return None
+        data = it.data(Qt.ItemDataRole.UserRole)
+        return str(data) if data else None
 
     def _clear_selected(self) -> None:
         aid = self._selected_action_id()
