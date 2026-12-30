@@ -783,20 +783,58 @@ class MainWindow(QMainWindow):
         hmw_lay.addWidget(self.mid_splitter, 1)
         hmw_lay.addWidget(self.ws_restore_strip)
 
-        def _make_back_btn() -> QPushButton:
-            b = QPushButton("Back to Files (Esc)")
-            b.setIcon(lucide_icon("arrow-left", size=14))
-            b.setToolTip("Return to the main screen (Esc)")
-            b.clicked.connect(self.return_to_files)
-            return b
+        self._tool_nav_buttons: list[tuple[int, QPushButton]] = []
+
+        def _make_tool_nav_bar(active_idx: int) -> QHBoxLayout:
+            bar_lay = QHBoxLayout()
+            bar_lay.setContentsMargins(0, 0, 0, 2)
+            bar_lay.setSpacing(4)
+            b_back = QPushButton("Files")
+            b_back.setObjectName("iconBtn")
+            b_back.setIcon(lucide_icon("arrow-left", size=14))
+            b_back.setFixedHeight(26)
+            b_back.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_back.setToolTip("Back to Files (Esc)")
+            b_back.clicked.connect(self.return_to_files)
+            bar_lay.addWidget(b_back)
+
+            sep = QFrame()
+            sep.setFixedSize(1, 16)
+            sep.setStyleSheet("background-color: #3C3C3C; border: none;")
+            bar_lay.addWidget(sep)
+
+            b_wf = QPushButton("Workflow")
+            b_wf.setObjectName("iconBtn")
+            b_wf.setIcon(lucide_icon("workflow", size=14))
+            b_wf.setFixedHeight(26)
+            b_wf.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_wf.setToolTip("Open visual Workflow Canvas")
+            b_wf.clicked.connect(self._open_workflow_canvas)
+            bar_lay.addWidget(b_wf)
+
+            for idx, label, icon_name, tip, handler in (
+                (1, "Jobs", "briefcase", "Group files into projects or jobs", lambda: self._switch_center_view(1)),
+                (2, "Search", "search", "Search across all labeled files (Ctrl+F)", self._open_search),
+                (3, "Links", "link", "View links and @mentions", lambda: (self.links_pane.refresh(), self._switch_center_view(3))),
+            ):
+                btn = QPushButton(label)
+                btn.setObjectName("iconBtn")
+                btn.setCheckable(True)
+                btn.setChecked(idx == active_idx)
+                btn.setIcon(lucide_icon(icon_name, size=14))
+                btn.setFixedHeight(26)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setToolTip(tip)
+                btn.clicked.connect(handler)
+                bar_lay.addWidget(btn)
+                self._tool_nav_buttons.append((idx, btn))
+            bar_lay.addStretch(1)
+            return bar_lay
 
         jobs_view = QWidget()
         jv_lay = QVBoxLayout(jobs_view)
         jv_lay.setContentsMargins(6, 6, 6, 6)
-        jv_top = QHBoxLayout()
-        jv_top.addWidget(_make_back_btn())
-        jv_top.addStretch()
-        jv_lay.addLayout(jv_top)
+        jv_lay.addLayout(_make_tool_nav_bar(1))
         jv_split = QSplitter(Qt.Orientation.Horizontal)
         jv_split.setChildrenCollapsible(False)
         jv_split.addWidget(self.groups_list)
@@ -807,20 +845,15 @@ class MainWindow(QMainWindow):
         search_view = QWidget()
         sv_lay = QVBoxLayout(search_view)
         sv_lay.setContentsMargins(6, 6, 6, 6)
-        sv_top = QHBoxLayout()
-        sv_top.addWidget(_make_back_btn())
-        sv_top.addStretch()
-        sv_lay.addLayout(sv_top)
+        sv_lay.addLayout(_make_tool_nav_bar(2))
         sv_lay.addWidget(self.search_pane, 1)
 
         links_view = QWidget()
         lv_lay = QVBoxLayout(links_view)
         lv_lay.setContentsMargins(6, 6, 6, 6)
-        lv_top = QHBoxLayout()
-        lv_top.addWidget(_make_back_btn())
-        lv_top.addStretch()
-        lv_lay.addLayout(lv_top)
+        lv_lay.addLayout(_make_tool_nav_bar(3))
         lv_lay.addWidget(self.links_pane, 1)
+        self._style_tool_nav_buttons()
 
         self.center_stack = QStackedWidget()
         self.center_stack.addWidget(home_mid_wrap)       # 0: Files + Workspace
@@ -1335,25 +1368,34 @@ class MainWindow(QMainWindow):
 
         # ---------------- TOOLS ----------------
         self.menu_tools = mb.addMenu("&Tools")
+        self.menu_tools.setToolTipsVisible(True)
         self.act_tools_workflow = self.menu_tools.addAction("Workflow Canvas")
+        self.act_tools_workflow.setToolTip("Map steps, files, and connections visually")
         self.act_tools_workflow.triggered.connect(self._open_workflow_canvas)
-        self.act_jobs = self.menu_tools.addAction("Jobs & Groups")
+        self.act_jobs = self.menu_tools.addAction("Jobs && Groups")
+        self.act_jobs.setToolTip("Organize related files into projects or jobs")
         self.act_jobs.triggered.connect(lambda: self._switch_center_view(1))
-        self.act_links = self.menu_tools.addAction("Links & Mentions")
+        self.act_links = self.menu_tools.addAction("Links && Mentions")
+        self.act_links.setToolTip("See every connection and @mention across files")
         self.act_links.triggered.connect(lambda: (self.links_pane.refresh(), self._switch_center_view(3)))
         self.act_tools_search = self.menu_tools.addAction("Search All Files")
+        self.act_tools_search.setToolTip("Search by name, labels, tags, or notes")
         self.act_tools_search.triggered.connect(self._open_search)
         self.menu_tools.addSeparator()
-        self.act_elem_types = self.menu_tools.addAction("Element Types…")
+        self.act_elem_types = self.menu_tools.addAction("Annotation Tags…")
+        self.act_elem_types.setToolTip("Customize label categories used on image marks")
         self.act_elem_types.triggered.connect(self._open_element_types)
         self.act_quick_open = self.menu_tools.addAction("Quick Open…")
+        self.act_quick_open.setToolTip("Jump straight to any file or workspace (Ctrl+P)")
         self.act_quick_open.setShortcut(QKeySequence("Ctrl+P"))
         self.act_quick_open.triggered.connect(self._open_quick_open)
         self.act_commands = self.menu_tools.addAction("Command Palette…")
+        self.act_commands.setToolTip("Run any action by typing its name (Ctrl+Shift+P)")
         self.act_commands.setShortcut(QKeySequence("Ctrl+Shift+P"))
         self.act_commands.triggered.connect(self._open_command_palette)
         self.menu_tools.addSeparator()
-        self.act_settings = self.menu_tools.addAction("Settings & Backups…")
+        self.act_settings = self.menu_tools.addAction("Settings && Backups…")
+        self.act_settings.setToolTip("Change theme, folders, and manage local backups (Ctrl+,)")
         self.act_settings.setShortcut(QKeySequence("Ctrl+,"))
         self.act_settings.triggered.connect(self._open_settings_backups)
 
@@ -1902,6 +1944,7 @@ class MainWindow(QMainWindow):
                 self.explorer.apply_theme(eff)
             if hasattr(self, "workspace"):
                 self.workspace.apply_theme(eff)
+            self._style_tool_nav_buttons()
             if hasattr(self, "explorer_header"):
                 self.explorer_header.apply_icons(colors["muted"], colors["text"])
             if hasattr(self, "search_pane"):
@@ -2318,6 +2361,25 @@ class MainWindow(QMainWindow):
         ws_live = self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=False)
         ws_name = ws_live or self._safe_title_part(self.workspace.active_workspace_name(), strip_path=False) or "Workspace"
         self.setWindowTitle(f"Labelit - {ws_name}")
+
+    def _style_tool_nav_buttons(self) -> None:
+        if not hasattr(self, "_tool_nav_buttons"):
+            return
+        from app.ui.theme import resolve_theme, theme_colors
+
+        c = theme_colors(resolve_theme(self.config.theme))
+        for _idx, btn in self._tool_nav_buttons:
+            if btn.isChecked():
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {c['insp_chip_bg']}; color: {c['insp_chip_fg']}; "
+                    f"border: 1px solid {c['insp_chip_border']}; border-radius: 4px; "
+                    f"padding: 0 8px; font-weight: 600; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ padding: 0 8px; color: {c['muted']}; }}"
+                    f"QPushButton:hover {{ color: {c['text']}; }}"
+                )
 
     def _switch_center_view(self, index: int) -> None:
         """Safely transition between middle views; always restores panels when leaving Editor/Workflow."""
