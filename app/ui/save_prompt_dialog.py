@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -25,14 +26,28 @@ from app.services.prompt_export import (
     execute_workspace_prompt_plan,
     format_bytes,
 )
+from app.services.win_nav import (
+    get_network_drive_roots,
+    is_network_or_unc_path,
+    validate_windows_folder_name,
+)
 from app.ui.dialog_base import (
     StyledDialog,
     StyledProgressDialog,
     field_label,
     make_action_button,
     make_section,
-    show_warning,
 )
+from app.ui.theme import theme_colors
+
+_UNWINDING_WORKERS: list[_PromptExportWorker] = []
+
+
+def _release_unwinding_worker(worker: _PromptExportWorker) -> None:
+    try:
+        _UNWINDING_WORKERS.remove(worker)
+    except ValueError:
+        pass
 
 
 def _looks_inside_git_outside_output(folder: Path) -> bool:
@@ -135,6 +150,7 @@ class SavePromptDialog(StyledDialog):
             hdr_icon = "save"
         super().__init__(title_txt, subtitle_txt, hdr_icon, parent=parent)
         self.setModal(True)
+        self._net_roots: set[str] = {os.path.normcase(r) for r in get_network_drive_roots()}
 
         # Section 1: Output
         sec_out, out_l = make_section("folder-output", "Output")
@@ -145,6 +161,12 @@ class SavePromptDialog(StyledDialog):
         self.name_edit.setPlaceholderText("Prompt folder name")
         form.addRow(field_label("tag", "Name", "Folder name created inside your save location"), self.name_edit)
 
+        self.name_error_lbl = QLabel("")
+        self.name_error_lbl.setObjectName("dlgDanger")
+        self.name_error_lbl.setWordWrap(True)
+        self.name_error_lbl.setVisible(False)
+        form.addRow("", self.name_error_lbl)
+
         loc_row = QHBoxLayout()
         loc_row.setSpacing(6)
         self.dir_edit = QLineEdit(initial_dir)
@@ -154,6 +176,12 @@ class SavePromptDialog(StyledDialog):
         loc_row.addWidget(self.dir_edit, 1)
         loc_row.addWidget(self.browse_btn)
         form.addRow(field_label("folder", "Location", "Remembered between exports"), loc_row)
+
+        self.dir_error_lbl = QLabel("")
+        self.dir_error_lbl.setObjectName("dlgDanger")
+        self.dir_error_lbl.setWordWrap(True)
+        self.dir_error_lbl.setVisible(False)
+        form.addRow("", self.dir_error_lbl)
         out_l.addLayout(form)
 
         self.git_warn_label = QLabel("")
@@ -204,7 +232,7 @@ class SavePromptDialog(StyledDialog):
         self.body_layout.addWidget(self.summary_label)
 
         # Footer
-        self.set_footer_hint("Safe export · Never overwrites", "circle-check", "#73C991")
+        self.set_footer_hint("Safe export · Never overwrites", "circle-check", self._palette_colors()["saved_fg"])
         self.footer_layout.addStretch(1)
         self.cancel_btn = make_action_button("Cancel", "x")
         self.cancel_btn.clicked.connect(self.reject)
@@ -216,13 +244,39 @@ class SavePromptDialog(StyledDialog):
 
         self.radio_refs.toggled.connect(self._update_summary)
         self.radio_res.toggled.connect(self._update_summary)
-        self.dir_edit.textChanged.connect(self._update_git_warning)
+        self.name_edit.textChanged.connect(lambda _t: self._set_field_error(self.name_edit, self.name_error_lbl, ""))
+        self.dir_edit.textChanged.connect(self._on_dir_text_changed)
         self._update_summary()
+        self._update_git_warning()
+
+    def _palette_colors(self) -> dict[str, str]:
+        is_light = self.palette().window().color().lightness() >= 128
+        return theme_colors("light" if is_light else "dark")
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "summary_label"):
+            self._update_summary()
+
+    def _set_field_error(self, edit: QLineEdit, lbl: QLabel, msg: str) -> None:
+        c = self._palette_colors()
+        if msg:
+            lbl.setText(msg)
+            lbl.setStyleSheet(f"color: {c['dlg_danger']}; font-size: 8pt; font-weight: 600;")
+            lbl.setVisible(True)
+            edit.setStyleSheet(f"border: 1px solid {c['dlg_danger']};")
+        else:
+            lbl.setText("")
+            lbl.setVisible(False)
+            edit.setStyleSheet("")
+
+    def _on_dir_text_changed(self, _text: str) -> None:
+        self._set_field_error(self.dir_edit, self.dir_error_lbl, "")
         self._update_git_warning()
 
     def _browse_dir(self) -> None:
         start = self.dir_edit.text().strip() or str(Path.home())
-        if not Path(start).is_dir():
+        if is_network_or_unc_path(start, self._net_roots) or not Path(start).is_dir():
             start = str(Path.home())
         chosen = QFileDialog.getExistingDirectory(self, "Choose Save Location", start)
         if chosen:
@@ -230,9 +284,18 @@ class SavePromptDialog(StyledDialog):
 
     def _update_git_warning(self) -> None:
         raw = self.dir_edit.text().strip()
-        if raw and _looks_inside_git_outside_output(Path(raw)):
+        if not raw or is_network_or_unc_path(raw, self._net_roots):
+            self.git_warn_label.setVisible(False)
+            return
+        folder = Path(raw)
+        if _looks_inside_git_outside_output(folder):
             self.git_warn_label.setText(
                 "Note: this folder is inside a Git repo outside output/. Never commit saved prompt output to Git."
+            )
+            self.git_warn_label.setVisible(True)
+        elif not folder.exists() and not folder.parent.exists():
+            self.git_warn_label.setText(
+                "Note: this location and its parent folder do not exist yet — they will be created on export."
             )
             self.git_warn_label.setVisible(True)
         else:
@@ -240,8 +303,21 @@ class SavePromptDialog(StyledDialog):
 
     def _update_summary(self) -> None:
         plan = self._plan
+        c = self._palette_colors()
         existing_files = [r for r in plan["resource_map"].values() if r["exists"]]
-        missing_files = plan["missing_files"]
+        raw_missing_files = list(plan.get("missing_files") or [])
+        offline_files: list[dict[str, Any]] = list(plan.get("offline_files") or [])
+        seen_offline = {str(m.get("id") or m.get("name") or "") for m in offline_files}
+        missing_files: list[dict[str, Any]] = []
+        for m in raw_missing_files:
+            m_path = str(m.get("path") or m.get("abs_path") or m.get("resolved_path") or "")
+            if m.get("kind") == "offline" or is_network_or_unc_path(m_path, self._net_roots):
+                key = str(m.get("id") or m.get("name") or "")
+                if key not in seen_offline:
+                    seen_offline.add(key)
+                    offline_files.append(m)
+            else:
+                missing_files.append(m)
         existing_shots = [s for s in plan["shot_items"] if s["exists"]]
         missing_shots = plan["missing_screenshots"]
         dups = plan["duplicate_names"]
@@ -265,21 +341,57 @@ class SavePromptDialog(StyledDialog):
                 f"· {len(existing_shots)} screenshot(s) ({format_bytes(plan['total_screenshot_bytes'])})"
             )
 
+        if offline_files:
+            names = ", ".join(m["name"] for m in offline_files[:4])
+            if len(offline_files) > 4:
+                names += f", +{len(offline_files) - 4} more"
+            lines.append(
+                f"<span style='color:{c['dlg_warn_fg']};'>Offline SMB file(s) ({len(offline_files)}): {names}</span>"
+            )
         if missing_files:
             names = ", ".join(m["name"] for m in missing_files[:4])
             if len(missing_files) > 4:
                 names += f", +{len(missing_files) - 4} more"
-            lines.append(f"<span style='color:#E06C75;'>Missing file(s) ({len(missing_files)}): {names}</span>")
+            lines.append(
+                f"<span style='color:{c['dlg_danger']};'>Missing file(s) ({len(missing_files)}): {names}</span>"
+            )
         if missing_shots:
             lines.append(
-                f"<span style='color:#E06C75;'>Missing screenshot(s): {len(missing_shots)}</span>"
+                f"<span style='color:{c['dlg_danger']};'>Missing screenshot(s): {len(missing_shots)}</span>"
             )
         self.summary_label.setText("<br>".join(lines))
 
     def _on_save_clicked(self) -> None:
+        self._set_field_error(self.name_edit, self.name_error_lbl, "")
+        self._set_field_error(self.dir_edit, self.dir_error_lbl, "")
+        ok = True
+
+        raw_name = self.name_edit.text()
+        if raw_name.strip():
+            valid_name, name_err = validate_windows_folder_name(raw_name)
+            if not valid_name:
+                self._set_field_error(self.name_edit, self.name_error_lbl, name_err)
+                self.name_edit.setFocus()
+                ok = False
+        else:
+            fallback = str(self._plan.get("ws_name") or "")
+            if fallback.strip():
+                valid_fb, fb_err = validate_windows_folder_name(fallback)
+                if not valid_fb:
+                    self._set_field_error(self.name_edit, self.name_error_lbl, fb_err)
+                    self.name_edit.setFocus()
+                    ok = False
+
         raw_dir = self.dir_edit.text().strip()
         if not raw_dir:
-            show_warning(self, "Save Location Required", "Choose a folder to save the export into.")
+            self._set_field_error(
+                self.dir_edit, self.dir_error_lbl, "Choose a folder to save the export into."
+            )
+            if ok:
+                self.dir_edit.setFocus()
+            ok = False
+
+        if not ok:
             return
         self.accept()
 
@@ -381,15 +493,25 @@ def run_prompt_export_with_progress(
         outcome["payload"] = msg
         prog.accept()
 
+    def _on_cancel_click() -> None:
+        outcome["status"] = "cancelled"
+        worker.cancel()
+
     worker.progress.connect(_on_progress)
     worker.completed.connect(_on_done)
     worker.cancelled.connect(_on_cancel)
     worker.failed.connect(_on_error)
-    prog.canceled.connect(worker.cancel)
+    prog.canceled.connect(_on_cancel_click)
 
     worker.start()
     prog.exec()
-    worker.wait()
+    if not worker.wait(5000):
+        worker.cancel()
+        if not outcome["status"]:
+            outcome["status"] = "cancelled"
+        worker.setParent(None)
+        _UNWINDING_WORKERS.append(worker)
+        worker.finished.connect(lambda w=worker: _release_unwinding_worker(w))
 
     # If PDF rendering was deferred to the GUI thread (Resources mode), render & verify now
     if outcome["status"] == "ok" and isinstance(outcome["payload"], PromptExportResult):
