@@ -1086,17 +1086,13 @@ class MainWindow(QMainWindow):
         self.workspace.quick_preview_requested.connect(self._open_workspace_quick_preview)
         self.workspace.reveal_in_browser_requested.connect(self._reveal_file_in_browser)
         self.workspace.workspace_changed.connect(self._on_workspace_changed)
-        self.workspace.workspace_changed.connect(self.explorer.update_file_statuses)
         self.workspace.active_workspace_changed.connect(self._on_active_workspace_changed)
-        self.workspace.active_workspace_changed.connect(lambda _wid: self.explorer.update_file_statuses())
         self.workspace.sidebar_state_changed.connect(self._on_ws_sidebar_state_changed)
         self.workspace.workflow_requested.connect(self._open_workflow_canvas)
         self.workspace.status_message.connect(self._show_temp_message)
 
         self.shot_editor.closed.connect(self.return_to_files)
-        self.shot_editor.state_saved.connect(
-            lambda _k, _id: None if self.is_editor_active() else self.workspace.refresh()
-        )
+        self.shot_editor.state_saved.connect(self._on_editor_state_saved)
         self.shot_editor.side_panel_state_changed.connect(self._on_editor_side_state_changed)
         self.shot_editor.status_hint.connect(self._on_editor_status_hint)
         self.shot_editor.item_title_edit.textChanged.connect(lambda _t: self._sync_window_title())
@@ -3187,6 +3183,7 @@ class MainWindow(QMainWindow):
                 self.workspace.set_workflow_active(False)
                 self.workspace.refresh_workflow_card()
             self._update_counts(len(self.explorer.selected_file_paths()))
+            self.explorer.update_file_statuses()
             self._sync_window_title()
             return
         was_editor = self.center_stack.currentIndex() == 4
@@ -3200,13 +3197,17 @@ class MainWindow(QMainWindow):
             self.center_stack.setCurrentIndex(0)
             self._restore_pre_editor_state()
             self.workspace.refresh()
+            self.explorer.update_file_statuses()
             self._update_counts(len(self.explorer.selected_file_paths()))
+            self._sync_window_title()
             if owner_kind == "screenshot" and owner_id:
                 self.inspector.show_workspace_screenshot(owner_id)
+                self.bus.labels_changed.emit("")
             elif owner_kind == "file" and owner_id:
                 rec = self.store.get_file_record(owner_id)
                 if rec:
                     self.inspector.show_selection([Path(rec["resolved_path"])])
+                    self.bus.labels_changed.emit(owner_id)
             return
         self.act_refresh.setEnabled(True)
         self.center_stack.setCurrentIndex(0)
@@ -3251,12 +3252,7 @@ class MainWindow(QMainWindow):
             wc.status_hint.connect(self._on_workflow_status_hint)
             wc.minimap_toggled.connect(self._on_workflow_minimap_toggled)
             wc.file_data_changed.connect(lambda fid: self.bus.labels_changed.emit(fid))
-            wc.workflow_changed.connect(lambda _wid: self._sync_window_title())
-            wc.workflow_changed.connect(
-                lambda _wid: self.workspace.refresh_workflow_card()
-                if hasattr(self, "workspace") and not self.workspace.isHidden()
-                else None
-            )
+            wc.workflow_changed.connect(self._on_workflow_canvas_changed)
             wc.open_job_requested.connect(self._open_job_from_workflow)
             self._workflow_canvas = wc
             self.center_stack.addWidget(wc)  # index 5
@@ -3482,9 +3478,24 @@ class MainWindow(QMainWindow):
         self.config.explorer_folders_first = bool(folders_first)
         self.config.save(self.data_paths["root"])
 
+    def _on_editor_state_saved(self, owner_kind: str, owner_id: str) -> None:
+        if not self.is_editor_active():
+            self.workspace.refresh()
+        self.bus.labels_changed.emit(owner_id if owner_kind == "file" else "")
+        self._sync_window_title()
+
+    def _on_workflow_canvas_changed(self, _workflow_id: str) -> None:
+        if hasattr(self, "workspace_inspector"):
+            self.workspace_inspector.update_workflow_badge()
+        if hasattr(self, "workspace"):
+            self.workspace.refresh_workflow_card()
+        self._sync_status_workflow_badge()
+        self._sync_window_title()
+
     def _on_explorer_view_mode_changed(self, mode: str) -> None:
         self.config.view_mode = mode
         self.config.save(self.data_paths["root"])
+        self._sync_chrome_power_controls()
 
     def _build_quick_preview_meta(self, path: Path, pm: QPixmap, idx: int, total: int) -> str:
         from app.services.filesystem import format_size
@@ -4088,8 +4099,7 @@ class MainWindow(QMainWindow):
     def _on_explorer_ws_add(self, paths: list[Path]) -> None:
         if paths:
             self.workspace.add_files(paths)
-            self.explorer.update_file_statuses()
-            self._update_counts(self.explorer.selected_item_count())
+            self.bus.workspaces_changed.emit()
 
     def _on_explorer_ws_remove(self, paths: list[Path]) -> None:
         ws_id = self.workspace.active_workspace_id()
@@ -4109,8 +4119,7 @@ class MainWindow(QMainWindow):
                     removed += 1
         if removed:
             self.workspace.refresh()
-            self.explorer.update_file_statuses()
-            self._update_counts(self.explorer.selected_item_count())
+            self.bus.workspaces_changed.emit()
             self._show_temp_message(f"Removed {removed} reference{'s' if removed != 1 else ''} from {self.workspace.active_workspace_name()}")
 
     def _on_workspace_changed(self) -> None:
@@ -4169,7 +4178,10 @@ class MainWindow(QMainWindow):
             self.nav_pane.sync_to_path(folder)
         if not self._in_history_nav:
             self._push_history({"kind": "folder", "path": folder})
+        if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.refresh_sources()
         self._update_counts(0)
+        self._sync_window_title()
 
     def _on_file_activated(self, path_str: str) -> None:
         p = Path(path_str)
@@ -4219,7 +4231,12 @@ class MainWindow(QMainWindow):
 
     def _bus_on_workspaces_changed(self) -> None:
         self.explorer.update_file_statuses()
+        if hasattr(self, "workspace"):
+            self.workspace.refresh_workflow_card()
+        if hasattr(self, "workspace_inspector"):
+            self.workspace_inspector.update_workflow_badge()
         if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.refresh_sources()
             self._workflow_canvas.sync_all_nodes()
         self.search_pane.refresh_if_visible()
         self._sync_window_title()
@@ -4227,6 +4244,9 @@ class MainWindow(QMainWindow):
 
     def _bus_on_active_workspace_changed(self, _workspace_id: str) -> None:
         self.explorer.update_file_statuses()
+        if hasattr(self, "workspace_inspector"):
+            self.workspace_inspector.update_workflow_badge()
+        self._update_counts(len(self.explorer.selected_file_paths()))
         self._sync_window_title()
 
     def _bus_on_jobs_changed(self) -> None:
@@ -4256,6 +4276,7 @@ class MainWindow(QMainWindow):
         if not self.is_editor_active():
             self.workspace.refresh()
         if self._workflow_canvas is not None and self.is_workflow_active():
+            self._workflow_canvas.refresh_sources()
             self._workflow_canvas.sync_all_nodes()
         self._update_counts(len(self.explorer.selected_file_paths()))
 
@@ -4803,6 +4824,23 @@ class MainWindow(QMainWindow):
         self.config.inspector_more_expanded = bool(expanded)
         self.config.save(self.data_paths["root"])
 
+    def _sync_status_workflow_badge(self) -> None:
+        if not hasattr(self, "status_wf_btn"):
+            return
+        try:
+            ws_id = self.workspace.active_workspace_id()
+            wf_sum = self.store.get_workspace_workflow_summary(ws_id, include_details=False)
+            n_cnt = int(wf_sum.get("node_count") or 0)
+            has_wf = bool(wf_sum.get("has_content"))
+            self.status_wf_btn.setVisible(has_wf)
+            if has_wf:
+                self.status_wf_btn.setText(str(n_cnt) if n_cnt else "")
+                self.status_wf_btn.setToolTip(
+                    f"Workflow canvas ({n_cnt} item{'s' if n_cnt != 1 else ''}) — click to open"
+                )
+        except Exception:
+            self.status_wf_btn.setVisible(False)
+
     def _update_counts(self, selected: int) -> None:
         from app.services.filesystem import format_size
         from app.services.win_nav import is_network_or_unc_path
@@ -4832,19 +4870,7 @@ class MainWindow(QMainWindow):
         self.count_label.setText(
             f"{total}  ·  {selected} sel{size_txt}" + (f"  ·  {ws_name}: {ws_count}" if ws_name else "")
         )
-        if hasattr(self, "status_wf_btn"):
-            try:
-                wf_sum = self.store.get_workspace_workflow_summary(ws_id, include_details=False)
-                n_cnt = int(wf_sum.get("node_count") or 0)
-                has_wf = bool(wf_sum.get("has_content"))
-                self.status_wf_btn.setVisible(has_wf)
-                if has_wf:
-                    self.status_wf_btn.setText(str(n_cnt) if n_cnt else "")
-                    self.status_wf_btn.setToolTip(
-                        f"Workflow canvas ({n_cnt} item{'s' if n_cnt != 1 else ''}) — click to open"
-                    )
-            except Exception:
-                self.status_wf_btn.setVisible(False)
+        self._sync_status_workflow_badge()
         self._sync_chrome_power_controls()
 
     def _on_statusbar_raw_message_changed(self, msg: str) -> None:
