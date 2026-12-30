@@ -152,8 +152,8 @@ def test_empty_workspace_non_destructive_hint(tmp_path: Path) -> None:
         assert ws.drop_slot.isVisible() is True
         text_labels = [lbl.text() for lbl in ws.drop_slot.findChildren(type(ws.header_label))]
         combined = " ".join(text_labels).lower()
-        assert "collect references" in combined
-        assert "never moved or deleted" in combined
+        assert "drop files here" in combined
+        assert "never moved or deleted" in ws.drop_slot.toolTip().lower()
     finally:
         win.close()
         app.processEvents()

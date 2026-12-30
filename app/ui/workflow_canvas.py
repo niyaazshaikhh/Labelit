@@ -2298,7 +2298,7 @@ class WorkflowCanvasPane(QWidget):
         ep_lay.addWidget(note_cap)
 
         self.ep_note_edit = WorkflowMentionNoteEdit()
-        self.ep_note_edit.setPlaceholderText("Add handoff note… Type @ to jump-link any item")
+        self.ep_note_edit.setPlaceholderText("Note… (@ to link)")
         self.ep_note_edit.set_canvas_providers(
             self.search_items,
             self._lookup_canvas_item_title,
@@ -2380,7 +2380,7 @@ class WorkflowCanvasPane(QWidget):
         np_note_cap.setStyleSheet("font-size: 8pt; font-weight: 600; margin-top: 2px;")
         np_lay.addWidget(np_note_cap)
         self.np_note_edit = WorkflowMentionNoteEdit()
-        self.np_note_edit.setPlaceholderText("Write remarks… Type @ to jump-link any item")
+        self.np_note_edit.setPlaceholderText("Note… (@ to link)")
         self.np_note_edit.set_canvas_providers(
             self.search_items,
             self._lookup_canvas_item_title,
@@ -3975,7 +3975,7 @@ class WorkflowCanvasPane(QWidget):
                 if s_idx >= 0:
                     self.np_status_combo.setCurrentIndex(s_idx)
                 self._refresh_attached_files_list(item)
-            self.np_saved_lbl.setText("Saved automatically")
+            self.np_saved_lbl.setText("")
         finally:
             self._loading_node_panel = False
         self.details_stack.setCurrentWidget(self.node_panel)
@@ -4665,7 +4665,7 @@ class WorkflowCanvasPane(QWidget):
             self.ep_label_edit.setText(edge.label)
             self.ep_note_edit.load_note(edge.note)
             self._rebuild_panel_chips()
-            self.ep_saved_lbl.setText("Saved automatically")
+            self.ep_saved_lbl.setText("")
         finally:
             self._loading_edge_panel = False
         self.details_stack.setCurrentWidget(self.edge_panel)

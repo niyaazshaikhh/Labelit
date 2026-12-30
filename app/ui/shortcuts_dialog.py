@@ -45,7 +45,7 @@ class KeyboardShortcutsDialog(StyledDialog):
         top = QHBoxLayout()
         top.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search actions, scope (app / editor / workflow), or keys…")
+        self.search_edit.setPlaceholderText("Search shortcuts…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._populate)
         self.search_edit.installEventFilter(self)

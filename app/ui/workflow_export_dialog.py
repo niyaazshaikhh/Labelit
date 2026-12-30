@@ -68,7 +68,8 @@ class ExportWorkflowDialog(StyledDialog):
         self.body_layout.addWidget(self.rb_refs)
         self.body_layout.addWidget(self.rb_res)
 
-        safety_lbl = QLabel("Copy-only & safe: original files are never modified, and earlier exports are never overwritten.")
+        safety_lbl = QLabel("Copy-only · Never overwrites")
+        safety_lbl.setToolTip("Original files are never modified, and earlier exports are never overwritten.")
         safety_lbl.setObjectName("dlgSubtitle")
         safety_lbl.setWordWrap(True)
         self.body_layout.addWidget(safety_lbl)

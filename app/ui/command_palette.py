@@ -142,7 +142,7 @@ class CommandPaletteDialog(StyledDialog):
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Type a command (e.g. dark, job, backup, search)…")
+        self.search_edit.setPlaceholderText("Type a command…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._reload)
         self.search_edit.installEventFilter(self)

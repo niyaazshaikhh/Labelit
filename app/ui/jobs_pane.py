@@ -504,9 +504,9 @@ class JobBoardPane(QWidget):
         outer.addLayout(meta_grid)
 
         # Job-wide note
-        outer.addWidget(QLabel("Job / Group Note (covers the whole set):"))
+        outer.addWidget(QLabel("Note"))
         self.note_edit = QPlainTextEdit()
-        self.note_edit.setPlaceholderText("Note for the whole job (revisions, client decisions, production notes)...")
+        self.note_edit.setPlaceholderText("Job note…")
         self.note_edit.setMaximumHeight(76)
         self.note_edit.textChanged.connect(self._mark_dirty)
         outer.addWidget(self.note_edit)
@@ -537,9 +537,10 @@ class JobBoardPane(QWidget):
 
         # Responsive FlowLayout thumbnails gallery + drag-drop cue
         gal_hdr = QHBoxLayout()
-        gal_hdr.addWidget(QLabel("Files in this job / group:"))
+        gal_hdr.addWidget(QLabel("Files"))
         gal_hdr.addStretch()
-        self.drop_hint_lbl = QLabel("Drop files to add to job — originals untouched")
+        self.drop_hint_lbl = QLabel("Drop files here")
+        self.drop_hint_lbl.setToolTip("Originals stay untouched on disk")
         self.drop_hint_lbl.setVisible(False)
         gal_hdr.addWidget(self.drop_hint_lbl)
         outer.addLayout(gal_hdr)
@@ -676,7 +677,7 @@ class JobBoardPane(QWidget):
         items = self.store.get_group_items(self._group_id)
         if not items:
             self.progress_pill.setVisible(False)
-            empty = QLabel("No files yet — add selected files or browse.")
+            empty = QLabel("No files yet")
             empty.setObjectName("mutedLabel")
             self.cards_flow.addWidget(empty)
             return

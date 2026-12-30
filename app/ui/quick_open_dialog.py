@@ -43,7 +43,7 @@ class QuickOpenDialog(StyledDialog):
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Go to file or workspace… (type to filter)")
+        self.search_edit.setPlaceholderText("Go to file or workspace…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._reload)
         self.search_edit.installEventFilter(self)

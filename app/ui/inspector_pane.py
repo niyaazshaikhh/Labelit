@@ -886,7 +886,7 @@ class InspectorPane(QWidget):
         self.shot_saved_label.setText("Saved automatically")
         lay.addWidget(self.shot_saved_label)
 
-        draw_hint = QLabel("Double-click card to edit marks & crop.")
+        draw_hint = QLabel("Double-click to edit marks")
         draw_hint.setObjectName("mutedLabel")
         draw_hint.setStyleSheet("font-size: 8pt;")
         lay.addWidget(draw_hint)
@@ -961,7 +961,7 @@ class InspectorPane(QWidget):
 
         box = QGroupBox("Apply to All Selected")
         bl = QVBoxLayout(box)
-        hint = QLabel("Tick only the fields you want to overwrite:")
+        hint = QLabel("Overwrite checked:")
         hint.setObjectName("mutedLabel")
         bl.addWidget(hint)
 
@@ -1023,7 +1023,9 @@ class InspectorPane(QWidget):
         bl.addWidget(self.m_note_chk)
         bl.addWidget(self.m_note_edit)
 
-        self.apply_multi_btn = QPushButton("Apply to Selected Files")
+        self.apply_multi_btn = QPushButton("Apply")
+        self.apply_multi_btn.setIcon(lucide_icon("check", size=14))
+        self.apply_multi_btn.setToolTip("Apply checked fields to all selected files")
         self.apply_multi_btn.setObjectName("primaryBtn")
         self.apply_multi_btn.clicked.connect(self._apply_multi)
         bl.addWidget(self.apply_multi_btn)

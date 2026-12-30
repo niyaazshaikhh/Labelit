@@ -256,7 +256,7 @@ class RichNoteEditor(QTextEdit):
         self.setTabChangesFocus(True)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
-        self.setPlaceholderText("Notes autosave. Type @ to link an item in this workspace...")
+        self.setPlaceholderText("Add note… (@ to link)")
 
         self._popup = QListWidget(self)
         self._popup.setObjectName("mentionPopup")

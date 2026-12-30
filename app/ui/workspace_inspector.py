@@ -41,7 +41,7 @@ from app.ui.tag_chips import TagChipsEditor
 from app.ui.theme import theme_colors
 from app.ui.visuals import ICON_HAS_NOTE, ICON_TEMP, ICON_WORKSPACE, pill_stylesheet, status_shape_icon
 
-_MORE_FIELDS_TITLE = "More fields (Product, Type, Production, Approval, Tags)"
+_MORE_FIELDS_TITLE = "More fields"
 _WS_STATUS_TOOLTIP = "Workflow progress for this workspace (separate from individual file/card dots and client approval)."
 _APPROVAL_TOOLTIP = "Client / stakeholder sign-off for this design (separate from Workspace Status)."
 _EXPORT_REFS_TIP = (
@@ -124,7 +124,7 @@ class _ManageTagsDialog(QWidget):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(8)
 
-        info = QLabel("Hide removes suggestions without altering saved tags. Delete Everywhere strips applied tags.")
+        info = QLabel("Hide keeps saved tags · Delete strips everywhere.")
         info.setWordWrap(True)
         info.setObjectName("mutedLabel")
         info.setStyleSheet("font-size: 8pt;")
@@ -1319,7 +1319,7 @@ class WorkspaceInspectorPane(QWidget):
         if parts:
             shown = " · ".join(parts[:3])
             extra = f" (+{len(parts) - 3})" if len(parts) > 3 else ""
-            self.more_details.toggle_btn.setText(f"More fields · {shown}{extra}")
+            self.more_details.toggle_btn.setText(f"More · {shown}{extra}")
             self.more_details.toggle_btn.setToolTip(
                 "Populated fields: " + " · ".join(parts) + "\nClick to expand."
             )
@@ -1392,7 +1392,7 @@ class WorkspaceInspectorPane(QWidget):
                         cw.setText(", ".join(str(x) for x in val))
                     else:
                         cw.setText(str(val or ""))
-            self.save_state_label.setText("Saved automatically")
+            self.save_state_label.setText("")
             self.update_more_fields_summary()
         finally:
             self._loading = False

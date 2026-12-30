@@ -1891,7 +1891,7 @@ class WorkspacePane(QWidget):
         fb_ico.setPixmap(lucide_pixmap("search", color="#8B8B8B", size=12))
         fb_lay.addWidget(fb_ico)
         self.ws_filter_edit = QLineEdit()
-        self.ws_filter_edit.setPlaceholderText("Filter by name, path, or status…")
+        self.ws_filter_edit.setPlaceholderText("Filter…")
         self.ws_filter_edit.setStyleSheet(
             "QLineEdit { background: transparent; border: none; color: #CCCCCC; font-size: 8pt; padding: 0px; }"
         )
@@ -2824,11 +2824,11 @@ class WorkspacePane(QWidget):
         if self._filter_text and not items:
             d_lbl.setText(f"No matches for '{self._filter_text}'")
         else:
-            d_lbl.setText("Drop files here to collect references — originals are never moved or deleted")
+            d_lbl.setText("Drop files here")
         d_lbl.setWordWrap(True)
         d_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         d_lbl.setStyleSheet(f"color: {self._colors['ws_empty_hint_fg']}; font-size: 8.5pt; border: none; background: transparent;")
-        self.drop_slot.setToolTip("Drag files from Explorer or press Ctrl+V to add files or screenshots")
+        self.drop_slot.setToolTip("Drop files to collect references (originals are never moved or deleted) · Ctrl+V pastes screenshots")
         dl.addWidget(d_lbl)
         self.drop_slot.setAcceptDrops(True)
         self.drop_slot.installEventFilter(self)

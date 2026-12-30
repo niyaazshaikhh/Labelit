@@ -92,7 +92,7 @@ class SearchPane(QWidget):
 
         row1 = QHBoxLayout()
         self.query_edit = QLineEdit()
-        self.query_edit.setPlaceholderText("Search all labeled files (name, brand, tags, note, job)...")
+        self.query_edit.setPlaceholderText("Search labeled files…")
         self.query_edit.setClearButtonEnabled(True)
         self.query_edit.textChanged.connect(self._schedule_search)
         self.query_edit.returnPressed.connect(self.run_search)
@@ -159,7 +159,7 @@ class SearchPane(QWidget):
         empty_lay = QHBoxLayout(self.empty_state)
         empty_lay.setContentsMargins(0, 2, 0, 2)
         empty_lay.setSpacing(8)
-        self.empty_hint = QLabel("No labeled files yet. Label a file in the Files tab first.")
+        self.empty_hint = QLabel("No labeled files yet")
         self.empty_hint.setObjectName("mutedLabel")
         self.empty_hint.setWordWrap(True)
         self.clear_filters_btn = QPushButton("Clear Filters")

@@ -164,7 +164,9 @@ def test_more_fields_label_accuracy_and_collapsed_summary(tmp_path: Path) -> Non
         wi.more_details.set_expanded(False)
         app.processEvents()
         txt_empty = wi.more_details.toggle_btn.text()
-        assert "Product" in txt_empty and "Approval" in txt_empty and "Tags" in txt_empty
+        assert txt_empty == "More fields"
+        tip_empty = wi.more_details.toggle_btn.toolTip()
+        assert "Product" in tip_empty and "Approval" in tip_empty and "Tags" in tip_empty
         assert "step" not in txt_empty.lower()
 
         # Populate Production, Approval, and 2 tags -> collapsed summary shows them!
@@ -185,7 +187,7 @@ def test_more_fields_label_accuracy_and_collapsed_summary(tmp_path: Path) -> Non
         # Expanding restores full field-list header label
         wi.more_details.set_expanded(True)
         app.processEvents()
-        assert wi.more_details.toggle_btn.text().startswith("More fields (Product, Type,")
+        assert wi.more_details.toggle_btn.text() == "More fields"
     finally:
         win.close()
         app.processEvents()
