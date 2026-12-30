@@ -89,15 +89,15 @@ flowchart LR
 ### UI (`app/ui/`) — Core Shell & Monoliths
 | File | Lines | Key Class(es) & Responsibility |
 | --- | ---: | --- |
-| `app/ui/workflow_canvas.py` | 6,747 | **Monolith hotspot.** `WorkflowCanvasPane` — node graph, groups, edges, undo/redo, SMB health pools, relocation scan, async export |
-| `app/ui/main_window.py` | 5,025 | **Monolith hotspot.** `MainWindow` — menus, global shortcuts, `Esc`/`Ctrl+S`/`Ctrl+F` routing, layout persistence, bus wiring |
-| `app/ui/workspace_pane.py` | 4,306 | **Monolith hotspot.** `WorkspacePane` — collapsible multi-workspace rail, active tray, drag/drop reorder, workflow card, inline filter |
-| `app/ui/explorer_pane.py` | 3,877 | **Monolith hotspot.** `ExplorerPane` — thumbnail/list file grid, marquee select, drag source, subfolder mode |
-| `app/ui/nav_pane.py` | 3,611 | **Monolith hotspot.** `ExplorerNavPane` — drives, quick access, library tree, pinned/recent folders |
+| `app/ui/workflow_canvas.py` + `workflow_items.py` | 5,238 + 1,647 | `WorkflowCanvasPane` + graphics items, view, edge popup, async bridge |
+| `app/ui/main_window.py` + `main_window_chrome.py` | 4,684 + 645 | `MainWindow` + event filters, splitter, eliding labels, explorer header, export-check worker |
+| `app/ui/workspace_pane.py` + `workspace_widgets.py` | 3,192 + 1,204 | `WorkspacePane` + cards, rail tiles, inline rename, reorder list, check task |
+| `app/ui/explorer_pane.py` + `explorer_widgets.py` | 2,989 + 1,052 | `ExplorerPane` + delegates, smooth scroller, drag views, loader tasks |
+| `app/ui/nav_pane.py` + `nav_widgets.py` | 2,351 + 1,390 | `ExplorerNavPane` + tree widget, delegate, capabilities, async loaders |
 | `app/ui/screenshot_editor.py` | 3,035 | **Monolith hotspot.** `ScreenshotEditorPane` — shapes, arrows, text, blur, crop, overlay image import/paste/transform, marks panel |
 | `app/ui/inspector_pane.py` | 2,254 | `InspectorPane` — single/multi-select item labeling, non-blocking SMB size/preview tasks |
 | `app/ui/theme.py` | 1,679 | `theme_colors()`, Light/Dark QSS builder, SVG chevron/arrow styling |
-| `app/ui/workspace_inspector.py` | 1,544 | `WorkspaceInspectorPane` — workspace title, rich note, `@link`, status, metadata, tags, export buttons |
+| `app/ui/workspace_inspector.py` | 1,544 | `WorkspaceInspectorPane` — workspace title, rich note, `@link`, status, metadata, tags, Domain Pack menu, export buttons |
 
 ### UI (`app/ui/`) — Secondary Panes, Controls & Dialogs
 | File | Lines | Key Class(es) |
@@ -177,4 +177,5 @@ The 6 remaining UI files above 3,000 lines (`workflow_canvas.py`, `main_window.p
 - **Phase 5 — Domain Profile & Schema Engine:** Complete. Added 6 portable JSON Domain Packs under `app/domains/` (`graphic_packaging`, `ui_ux_product`, `software_qa`, `photo_video`, `research_docs`, `general`), loader/auto-icon/prompt-template registry (`app/services/domain_packs.py`), user-pack extension support (`%LOCALAPPDATA%\Labelit\domains\`), lossless per-workspace `workspaces.domain_id` migration, non-destructive `apply_domain_pack()`, and an icons-first `Domain Pack ▸` submenu in `WorkspaceInspectorPane` wired through `AppEventBus` (`tests/test_domain_packs_phase5.py`).
 - **Phase 6 — Universal File Preview & Adapter Plugin Registry:** Complete. Added `app/services/file_adapters.py` (`FileTypeAdapter`, `PreviewData`, `register_adapter`, `get_adapter`, `thumbnail_extensions`, `image_editor_extensions`, `supports_thumbnail`, `is_editable_image`, `adapter_icon_name`) with 8 built-in adapters (*Raster Image*, *SVG*, *CorelDRAW*, *Vector/CAD*, *PDF* with lazy `fitz`, *Code/Text*, *Spreadsheet*, *Audio/Video*) + *Generic* fallback; replaced scattered `RASTER_PREVIEW_EXTENSIONS` / `CDR_EXTENSIONS` / `SVG_EXTENSIONS` checks across `thumbnails.py`, `main_window.py`, and `workspace_pane.py` (`tests/test_file_adapters_phase6.py`).
 - **Phase 7 — Domain-Agnostic Labeling & Annotation Workbench:** Complete. Added `app/services/labeling_workbench.py` (`AnnotationSpan` for PDF pages, text/code line spans, and audio/video timestamps; `LabelPreset` `Ctrl+1..9` macro stamps with per-domain defaults & atomic JSON persistence), additive `file_annotations` SQLite table + `FilesMixin` CRUD, `ExplorerPane.select_next_file()`, and `MainWindow.apply_label_preset()` + `toggle_review_mode()` with strict focus/editor guards (`tests/test_workbench_phase7.py`).
-- **Later Phases (8–10):** Monolith splits, unified icon-first design audit, and end-to-end sync/regression automation.
+- **Phase 8 — Modularize the 5 UI Monoliths:** Complete (clean widget/helper extraction pass). Extracted **~5,938 lines** into 5 sibling modules with full re-export compatibility (`workflow_items.py` 1,647, `nav_widgets.py` 1,390, `workspace_widgets.py` 1,204, `explorer_widgets.py` 1,052, `main_window_chrome.py` 645).
+- **Later Phases (9–10):** Unified icon-first design system & zero-anomaly guardrails, and structured LLM-ready export pipeline v2 + single-command verification gate.
