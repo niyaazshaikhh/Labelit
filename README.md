@@ -11,12 +11,12 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/screenshots/01-home-dark.png" />
-  <img src="docs/visuals/tour.gif" width="100%" alt="Labelit tour. Collect files, link a note with @, annotate an image, map a review step and export the workspace." />
+  <img src="docs/visuals/tour.gif" width="100%" alt="Labelit’s dark and light workspaces, visual workflow canvas, non-destructive image editor and Command Palette." />
 </picture>
 
 ## First review
 
-1. Press <kbd>Ctrl</kbd> + <kbd>L</kbd> and open a folder. Drag two images into the **Workspaces** tray.
+1. Press <kbd>Ctrl</kbd> + <kbd>L</kbd> to focus the **folder path bar**. Type or paste a folder path and press <kbd>Enter</kbd>. Drag two images into the **Workspaces** tray.
 2. Double-click an image to mark it up. Type `@` in the workspace note to link the other file.
 3. Choose **References** for a brief that points to your files, or **Resources** to include copies.
 
@@ -79,7 +79,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 Labelit stores notes and marks separately from your originals. You can reopen a review without changing the source images.
 
-[![Files flow into a PySide6 workspace and out to a brief or file bundle. SQLite stores labels and links. Local media holds screenshots and overlays.](docs/visuals/architecture.png)](ARCHITECTURE.md)
+[![Labelit v0.2.1 reads originals in place. The desktop connects views through AppEventBus and DirtyViewScheduler, stores data in local SQLite and media folders, and uses services to export a bundle.](docs/visuals/architecture.png)](ARCHITECTURE.md)
 
 [Architecture map](ARCHITECTURE.md) · [Workflow examples](docs/PRACTITIONER_GUIDE.md) · [Export schema](docs/LABELS_SCHEMA.md) · [Contribute](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [License](LICENSE)
 

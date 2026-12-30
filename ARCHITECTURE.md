@@ -11,7 +11,7 @@ For contributor rules, run/test commands, and task routing, see [`AGENTS.md`](AG
 ```mermaid
 flowchart LR
     Main["app/main.py<br/>Entry &amp; crash marker"] --> MW["MainWindow<br/>(app/ui/main_window.py)"]
-    MW <--> Bus["AppEventBus<br/>(app/ui/event_bus.py)"]
+    MW <--> Bus["AppEventBus + DirtyViewScheduler<br/>(app/ui/event_bus.py)"]
 
     subgraph UI["app/ui/ — Views, Panes &amp; StyledDialogs"]
         direction TB
@@ -28,7 +28,7 @@ flowchart LR
         direction TB
         Win["win_nav.py / win_icons.py / filesystem.py<br/>(SMB-safe non-blocking helpers)"]
         Media["thumbnails.py / corel_preview.py<br/>cdr_format.py / image_render.py"]
-        Export["prompt_export.py / workflow_export.py<br/>bundle_export.py / backup.py"]
+        Export["prompt_export.py / workflow_export.py<br/>bundle_export.py / export_v2.py / backup.py"]
     end
 
     UI --> Services
@@ -37,7 +37,7 @@ flowchart LR
         direction TB
         Store["DataStore (store.py)<br/>WAL + synchronous=NORMAL + FK + FTS5"]
         Mentions["mentions.py<br/>[[ref:id|name]] tokens"]
-        Schema["schema.sql (24 tables)"]
+        Schema["schema.sql + migrations<br/>33 application tables"]
     end
 
     MW --> Store
@@ -61,7 +61,7 @@ flowchart LR
 | --- | --- |
 | `app/db/store.py` | Thin `DataStore` facade composing all 7 mixins; WAL, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 15000`, `cache_size = -16384`, `temp_store = MEMORY`; re-exports constants for backward compatibility |
 | `app/db/constants.py` | `SCHEMA_VERSION`, `DEFAULT_ELEMENT_TYPES`, `VALID_STATUSES`, `VALID_LINK_TYPES`, `LINK_TYPE_LABELS`, `JOB_STEP_ROLES`, `JOB_STEP_LABEL_MAP`, `utc_now_iso()` |
-| `app/db/schema.sql` | SQLite DDL defining 24 tables and performance indexes |
+| `app/db/schema.sql` | SQLite DDL defining 29 tables and performance indexes before startup migrations |
 | `app/db/schema_migrations.py` | `SchemaMixin` — idempotent table, column, FTS5, and index migrations (runs once at startup) |
 | `app/db/files_repo.py` | `FilesMixin` — file registration, lookup, statuses, labels, bulk apply, relink, element types, tags |
 | `app/db/groups_links_repo.py` | `GroupsLinksMixin` — groups/jobs CRUD, group items, typed links, note mentions |
@@ -132,17 +132,20 @@ flowchart LR
 
 ---
 
-## 3. SQLite Schema Inventory (24 Tables)
+## 3. SQLite schema inventory
+
+On a fresh v0.2.1 database, [schema.sql](app/db/schema.sql) defines 29 tables. [Startup migrations](app/db/schema_migrations.py) add `hidden_tag_suggestions`, `workspace_screenshots`, `image_marks` and `image_crops`. The **33 application tables** below exclude SQLite internals, the FTS5 virtual index and its shadow tables.
 
 | Domain | Tables |
 | --- | --- |
 | **App metadata** | `app_meta` |
 | **Schema & dynamic lists** | `element_types`, `label_field_defs`, `label_lists` |
 | **Core files & labels** | `files`, `file_labels`, `tags`, `file_tags`, `hidden_tag_suggestions` |
-| **Groups & cross-links** | `groups`, `group_items`, `note_mentions` |
+| **Groups & cross-links** | `groups`, `group_items`, `note_mentions`, `links` |
 | **Workspaces** | `workspaces`, `workspace_items`, `workspace_screenshots` |
 | **Workflows** | `workflows`, `workflow_templates`, `workflow_nodes`, `workflow_edges`, `workflow_groups` |
-| **Image annotations** | `image_marks`, `image_crops` |
+| **Screenshots & annotations** | `screenshots`, `annotations`, `file_annotations`, `image_marks`, `image_crops` |
+| **CorelDRAW indexing** | `cdr_indexes`, `cdr_pages`, `cdr_layers`, `cdr_objects`, `index_jobs` |
 | **Exports** | `exports`, `export_items` |
 
 *Full-text search:* `DataStore` builds an **FTS5** virtual index when available in the runtime SQLite build and falls back cleanly if unavailable.
