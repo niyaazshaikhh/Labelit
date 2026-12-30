@@ -1145,6 +1145,7 @@ class MainWindow(QMainWindow):
         self.act_add_files = self.menu_file.addAction("Add Files to Workspace…")
         self.act_add_files.triggered.connect(self._browse_add_files_to_workspace)
         self.act_open_corel = self.menu_file.addAction("Open in CorelDRAW")
+        self.act_open_corel.setVisible(False)
         self.act_open_corel.triggered.connect(self._menu_open_corel)
         self.act_open_default = self.menu_file.addAction("Open in Default App")
         self.act_open_default.triggered.connect(self._menu_open_default)
@@ -1163,7 +1164,10 @@ class MainWindow(QMainWindow):
         self.act_ws_add_selected.triggered.connect(self.workspace.add_current_selection)
         self.act_ws_paste_shot = self.menu_workspace.addAction("Paste Files or Screenshot")
         self.act_ws_paste_shot.triggered.connect(self.workspace.paste_from_clipboard)
-        self.act_ws_clear = self.menu_workspace.addAction("Clear Workspace…")
+        self.act_ws_open_workflow = self.menu_workspace.addAction("Open Workflow Canvas")
+        self.act_ws_open_workflow.triggered.connect(self._open_workflow_canvas)
+        self.menu_workspace.addSeparator()
+        self.act_ws_clear = self.menu_workspace.addAction("Clear References…")
         self.act_ws_clear.triggered.connect(self.workspace.clear_with_confirm)
         self.menu_workspace.addSeparator()
         self.act_ws_delete = self.menu_workspace.addAction("Delete Workspace…")
@@ -1228,7 +1232,7 @@ class MainWindow(QMainWindow):
         self.act_find.setShortcut(QKeySequence("Ctrl+F"))
         self.act_find.triggered.connect(self._open_search)
         self.menu_edit.addSeparator()
-        self.act_edit_label_panel = self.menu_edit.addAction("Edit Label Panel…")
+        self.act_edit_label_panel = self.menu_edit.addAction("Customize Fields…")
         self.act_edit_label_panel.triggered.connect(self._open_label_panel_editor)
         self.menu_edit.aboutToShow.connect(self._update_edit_menu_state)
 
@@ -1331,6 +1335,8 @@ class MainWindow(QMainWindow):
 
         # ---------------- TOOLS ----------------
         self.menu_tools = mb.addMenu("&Tools")
+        self.act_tools_workflow = self.menu_tools.addAction("Workflow Canvas")
+        self.act_tools_workflow.triggered.connect(self._open_workflow_canvas)
         self.act_jobs = self.menu_tools.addAction("Jobs & Groups")
         self.act_jobs.triggered.connect(lambda: self._switch_center_view(1))
         self.act_links = self.menu_tools.addAction("Links & Mentions")
@@ -1361,19 +1367,33 @@ class MainWindow(QMainWindow):
         self.act_about = self.menu_help.addAction("About")
         self.act_about.triggered.connect(self._show_about)
 
+    def _selected_file_for_menu(self) -> Path | None:
+        sel = self.explorer.selected_file_paths()
+        if sel:
+            return sel[0]
+        return self.workspace.selected_file_path()
+
     def _update_file_menu_state(self) -> None:
         sel = self.explorer.selected_file_paths()
-        has_file = len(sel) >= 1
+        target_file = self._selected_file_for_menu()
+        has_file = target_file is not None
+        is_cdr = bool(target_file is not None and target_file.suffix.lower() == ".cdr")
+        is_img = bool(target_file is not None and target_file.suffix.lower() in RASTER_PREVIEW_EXTENSIONS)
         ws_id = self.workspace.active_workspace_id()
-        self.act_open_corel.setEnabled(has_file)
+        # Only show CorelDRAW action when a .cdr file is actually selected (domain-agnostic!)
+        self.act_open_corel.setVisible(is_cdr)
+        self.act_open_corel.setEnabled(is_cdr)
+        self.act_open_default.setText("Open in Image Editor" if is_img else "Open in Default App")
         self.act_open_default.setEnabled(has_file)
-        self.act_ws_add_selected.setEnabled(has_file)
+        self.act_ws_add_selected.setEnabled(len(sel) >= 1)
         has_ws_items = len(self.store.list_workspace_items(ws_id)) > 0
+        has_wf_content = self.store.get_workspace_workflow_summary(ws_id, include_details=False)["has_content"]
+        can_export = has_ws_items or has_wf_content
         self.act_ws_clear.setEnabled(has_ws_items)
-        self.act_save_prompt.setEnabled(has_ws_items)
+        self.act_save_prompt.setEnabled(can_export)
         if hasattr(self, "act_export_refs"):
-            self.act_export_refs.setEnabled(has_ws_items)
-            self.act_export_res.setEnabled(has_ws_items)
+            self.act_export_refs.setEnabled(can_export)
+            self.act_export_res.setEnabled(can_export)
         self.act_ws_undo_delete.setEnabled(self.workspace.can_undo_delete())
         self.act_ws_toggle_list.blockSignals(True)
         self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_visible())
@@ -1459,16 +1479,21 @@ class MainWindow(QMainWindow):
             self.workspace.add_files([Path(f) for f in files])
 
     def _menu_open_corel(self) -> None:
-        sel = self.explorer.selected_file_paths()
-        if sel:
-            _ok, msg = open_in_coreldraw(sel[0])
+        target = self._selected_file_for_menu()
+        if target is not None:
+            _ok, msg = open_in_coreldraw(target)
             self._show_temp_message(msg)
 
     def _menu_open_default(self) -> None:
-        sel = self.explorer.selected_file_paths()
-        if sel:
-            _ok, msg = open_in_default_app(sel[0])
-            self._show_temp_message(msg)
+        target = self._selected_file_for_menu()
+        if target is None:
+            return
+        if target.suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
+            rec = self.store.get_or_register_file(target)
+            self._open_image_editor("file", str(rec["id"]))
+            return
+        _ok, msg = open_in_default_app(target)
+        self._show_temp_message(msg)
 
     def _open_output_folder(self) -> None:
         out = Path(self.config.export_dir)
@@ -1735,7 +1760,8 @@ class MainWindow(QMainWindow):
             (self.act_ws_duplicate, "copy-plus"),
             (self.act_ws_add_selected, "plus"),
             (self.act_ws_paste_shot, "clipboard-paste"),
-            (self.act_ws_clear, "trash"),
+            (self.act_ws_open_workflow, "workflow"),
+            (self.act_ws_clear, "list-x"),
             (self.act_ws_delete, "trash"),
             (self.act_ws_undo_delete, "undo-2"),
             (self.act_ws_toggle_list, "panel-left"),
@@ -1773,6 +1799,7 @@ class MainWindow(QMainWindow):
             (self.act_go_home, "house"),
             (self.act_go_folder, "folder-open"),
             (self.act_clear_crop, "x"),
+            (self.act_tools_workflow, "workflow"),
             (self.act_jobs, "briefcase"),
             (self.act_links, "link"),
             (self.act_tools_search, "search"),

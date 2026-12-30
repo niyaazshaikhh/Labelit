@@ -145,9 +145,17 @@ def test_edit_label_panel_menu_and_live_reload(tmp_path: Path) -> None:
     win.show()
     app.processEvents()
 
-    # Edit > Edit Label Panel… exists in Edit menu
+    # Edit > Customize Fields… exists in Edit menu
     edit_texts = [a.text() for a in win.menu_edit.actions() if a.text()]
-    assert "Edit Label Panel…" in edit_texts
+    assert "Customize Fields…" in edit_texts
+
+    # File menu is domain-agnostic: hides CorelDRAW unless a .cdr file is selected,
+    # and labels single image files "Open in Image Editor"
+    win._update_file_menu_state()
+    assert win.act_open_corel.isVisible() is False
+    assert win.act_open_default.text() == "Open in Default App"
+    tools_texts = [a.text() for a in win.menu_tools.actions() if a.text()]
+    assert "Workflow Canvas" in tools_texts
 
     # Dialog constructs cleanly
     dlg = LabelEditorDialog(store, parent=win)
