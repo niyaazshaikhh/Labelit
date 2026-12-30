@@ -1,0 +1,167 @@
+# Labelit — Architecture Map
+
+Offline-first Windows desktop application built with **PySide6 (Qt6)** and **SQLite** for non-destructive file labeling, workspace curation, visual workflow mapping, screenshot annotation, and structured LLM-ready export.
+
+For contributor rules, run/test commands, and task routing, see [`AGENTS.md`](AGENTS.md).
+
+---
+
+## 1. High-Level Architecture
+
+```mermaid
+flowchart LR
+    Main["app/main.py<br/>Entry &amp; crash marker"] --> MW["MainWindow<br/>(app/ui/main_window.py)"]
+    MW <--> Bus["AppEventBus<br/>(app/ui/event_bus.py)"]
+
+    subgraph UI["app/ui/ — Views, Panes &amp; StyledDialogs"]
+        direction TB
+        Nav["ExplorerNavPane / ExplorerPane<br/>SearchPane / JobsPane / LinksPane"]
+        WS["WorkspacePane / WorkspaceInspectorPane<br/>InspectorPane / RichNoteEditor"]
+        Editors["WorkflowCanvasPane<br/>ScreenshotEditorPane / LargePreviewOverlay"]
+        Dialogs["StyledDialog Modals<br/>(CommandPalette, QuickOpen, LabelEditor,<br/>Shortcuts, SavePrompt, ExportWorkflow, ...)"]
+    end
+
+    MW --> UI
+    Bus <--> UI
+
+    subgraph Services["app/services/ — I/O, Rendering &amp; Export"]
+        direction TB
+        Win["win_nav.py / win_icons.py / filesystem.py<br/>(SMB-safe non-blocking helpers)"]
+        Media["thumbnails.py / corel_preview.py<br/>cdr_format.py / image_render.py"]
+        Export["prompt_export.py / workflow_export.py<br/>bundle_export.py / backup.py"]
+    end
+
+    UI --> Services
+
+    subgraph DB["app/db/ — Persistence"]
+        direction TB
+        Store["DataStore (store.py)<br/>WAL + synchronous=NORMAL + FK + FTS5"]
+        Mentions["mentions.py<br/>[[ref:id|name]] tokens"]
+        Schema["schema.sql (24 tables)"]
+    end
+
+    MW --> Store
+    UI --> Store
+    Services --> Store
+    Store --> Local["%LOCALAPPDATA%\\Labelit\\<br/>config.json · labelit.sqlite<br/>media/ · cache/ · session.active"]
+```
+
+---
+
+## 2. Module Map (Verified Line Counts)
+
+### Entry & Configuration
+| File | Lines | Responsibility |
+| --- | ---: | --- |
+| `app/main.py` | 113 | Entry point, `WINDOWS_APP_ID = "Labelit.App.1"`, `session.active` crash marker, DB error dialog |
+| `app/config.py` | 137 | `AppConfig` load/save, default splitter sizes, theme, layout flags |
+
+### Persistence (`app/db/`)
+| File | Lines | Responsibility |
+| --- | ---: | --- |
+| `app/db/store.py` | 4,261 | **Monolith hotspot.** `DataStore` (WAL, `synchronous = NORMAL`, `foreign_keys = ON`, optional FTS5), all CRUD/query/sync methods |
+| `app/db/schema.sql` | — | SQLite DDL defining 24 tables + indexes |
+| `app/db/mentions.py` | 43 | `REF_TOKEN_RE` parsing/formatting for `[[ref:<uuid>|<name>]]` and `[[ref:ws:<uuid>|<name>]]` |
+
+### Services (`app/services/`)
+| File | Lines | Responsibility |
+| --- | ---: | --- |
+| `app/services/prompt_export.py` | 1,525 | Structured prompt/references export planning & writing |
+| `app/services/workflow_export.py` | 1,128 | Workflow canvas LLM-readable export & bundle assembly |
+| `app/services/bundle_export.py` | 1,043 | Resource bundle export (copying referenced files cleanly) |
+| `app/services/win_nav.py` | 662 | Windows Explorer navigation, SMB/UNC/WSL detection, reveal helpers |
+| `app/services/image_render.py` | 437 | Rendering marks, crops, and overlay images |
+| `app/services/thumbnails.py` | 400 | Async thumbnail/preview caching service |
+| `app/services/win_icons.py` | 351 | Shell/file-type icon extraction |
+| `app/services/backup.py` | 349 | Create, list, verify, and restore database/media backups |
+| `app/services/corel_preview.py` | 273 | Embedded preview extraction for `.cdr` files |
+| `app/services/cdr_format.py` | 137 | CorelDRAW format detection helpers |
+| `app/services/filesystem.py` | 106 | Safe hashing (`compute_sha256`), filename validation, local path utilities |
+
+### UI (`app/ui/`) — Core Shell & Monoliths
+| File | Lines | Key Class(es) & Responsibility |
+| --- | ---: | --- |
+| `app/ui/workflow_canvas.py` | 6,747 | **Monolith hotspot.** `WorkflowCanvasPane` — node graph, groups, edges, undo/redo, SMB health pools, relocation scan, async export |
+| `app/ui/main_window.py` | 5,025 | **Monolith hotspot.** `MainWindow` — menus, global shortcuts, `Esc`/`Ctrl+S`/`Ctrl+F` routing, layout persistence, bus wiring |
+| `app/ui/workspace_pane.py` | 4,306 | **Monolith hotspot.** `WorkspacePane` — collapsible multi-workspace rail, active tray, drag/drop reorder, workflow card, inline filter |
+| `app/ui/explorer_pane.py` | 3,877 | **Monolith hotspot.** `ExplorerPane` — thumbnail/list file grid, marquee select, drag source, subfolder mode |
+| `app/ui/nav_pane.py` | 3,611 | **Monolith hotspot.** `ExplorerNavPane` — drives, quick access, library tree, pinned/recent folders |
+| `app/ui/screenshot_editor.py` | 3,035 | **Monolith hotspot.** `ScreenshotEditorPane` — shapes, arrows, text, blur, crop, overlay image import/paste/transform, marks panel |
+| `app/ui/inspector_pane.py` | 2,254 | `InspectorPane` — single/multi-select item labeling, non-blocking SMB size/preview tasks |
+| `app/ui/theme.py` | 1,679 | `theme_colors()`, Light/Dark QSS builder, SVG chevron/arrow styling |
+| `app/ui/workspace_inspector.py` | 1,544 | `WorkspaceInspectorPane` — workspace title, rich note, `@link`, status, metadata, tags, export buttons |
+
+### UI (`app/ui/`) — Secondary Panes, Controls & Dialogs
+| File | Lines | Key Class(es) |
+| --- | ---: | --- |
+| `app/ui/jobs_pane.py` | 1,209 | `GroupsListPane`, `JobBoardPane` |
+| `app/ui/label_editor_dialog.py` | 1,016 | `LabelEditorDialog` (custom fields & dropdown lists) |
+| `app/ui/note_editor.py` | 765 | `RichNoteEditor`, `HoverPreviewCard` |
+| `app/ui/links_pane.py` | 755 | `LinksPane`, `AddLinkDialog` |
+| `app/ui/workflow_details.py` | 696 | `WorkflowMentionNoteEdit`, detail cards |
+| `app/ui/workflow_nodes.py` | 684 | Node, edge, and group graphics items |
+| `app/ui/dialog_base.py` | 668 | `StyledDialog`, `StyledProgressDialog`, alert/confirm helpers |
+| `app/ui/workflow_nav.py` | 650 | `WorkflowSearchBar`, minimap, toolbar helpers |
+| `app/ui/save_prompt_dialog.py` | 556 | `SavePromptDialog` |
+| `app/ui/dialogs.py` | 555 | `ElementTypesDialog`, `SettingsBackupDialog` |
+| `app/ui/search_pane.py` | 475 | `SearchPane` |
+| `app/ui/preview_overlay.py` | 438 | `LargePreviewOverlay`, `InteractivePreviewLabel` |
+| `app/ui/tag_chips.py` | 372 | Tag pills & suggestion chips |
+| `app/ui/shortcuts_dialog.py` | 360 | `KeyboardShortcutsDialog` |
+| `app/ui/editor_controls.py` | 284 | Screenshot editor toolbar/property widgets |
+| `app/ui/command_palette.py` | 280 | `CommandPaletteDialog` (`Ctrl+Shift+P`) |
+| `app/ui/animations.py` | 262 | Fade/expand helpers with `_has_descendant_effect()` guard |
+| `app/ui/quick_open_dialog.py` | 253 | `QuickOpenDialog` (`Ctrl+P`) |
+| `app/ui/icons.py` | 231 | Lucide SVG loader (**85 SVGs** in `app/assets/icons/lucide/`) |
+| `app/ui/widgets.py` | 226 | Shared layout & badge widgets (`FlowLayout`, collapsible sections) |
+| `app/ui/visuals.py` | 186 | Canvas mark/overlay visual definitions |
+| `app/ui/shortcuts.py` | 144 | `DEFAULT_SHORTCUTS` registry & conflict lookup |
+| `app/ui/workflow_export_dialog.py` | 135 | `ExportWorkflowDialog` |
+| `app/ui/error_handler.py` | 107 | Global exception hook & logging |
+| `app/ui/tooltip_helper.py` | 52 | Tooltip formatting helper |
+| `app/ui/guide_dialog.py` | 40 | `QuickGuideDialog` |
+| `app/ui/event_bus.py` | 23 | `AppEventBus` |
+
+---
+
+## 3. SQLite Schema Inventory (24 Tables)
+
+| Domain | Tables |
+| --- | --- |
+| **App metadata** | `app_meta` |
+| **Schema & dynamic lists** | `element_types`, `label_field_defs`, `label_lists` |
+| **Core files & labels** | `files`, `file_labels`, `tags`, `file_tags`, `hidden_tag_suggestions` |
+| **Groups & cross-links** | `groups`, `group_items`, `note_mentions` |
+| **Workspaces** | `workspaces`, `workspace_items`, `workspace_screenshots` |
+| **Workflows** | `workflows`, `workflow_templates`, `workflow_nodes`, `workflow_edges`, `workflow_groups` |
+| **Image annotations** | `image_marks`, `image_crops` |
+| **Exports** | `exports`, `export_items` |
+
+*Full-text search:* `DataStore` builds an **FTS5** virtual index when available in the runtime SQLite build and falls back cleanly if unavailable.
+
+---
+
+## 4. `AppEventBus` Signals (`app/ui/event_bus.py`)
+
+| Signal | Payload | Purpose |
+| --- | --- | --- |
+| `labels_changed` | `str` (`file_id` or `""`) | Sync item label edits across Explorer, Inspector, Search, Workflow |
+| `tags_changed` | — | Refresh tag suggestions and applied tag chips across inspectors |
+| `schema_changed` | — | Rebuild dynamic fields/dropdowns after `LabelEditorDialog` or `ElementTypesDialog` changes |
+| `workspaces_changed` | — | Refresh rail, counts, status dots, and `@link` workspace candidates |
+| `active_workspace_changed` | `str` (`workspace_id`) | Sync active workspace selection across tray, inspector, menus, and Workflow |
+| `jobs_changed` | — | Refresh Jobs & Groups boards and menus |
+| `links_changed` | `str` (`entity_id`) | Refresh `LinksPane` and mention indicators |
+| `exports_changed` | — | Refresh export history / Repeat Last Export state |
+| `folder_fs_changed` | `str` (`folder_path`) | Notify nav/explorer after filesystem mutations or refreshes |
+
+---
+
+## 5. Monolith Hotspots & Roadmap Alignment
+
+The 7 files above 3,000 lines (`workflow_canvas.py`, `main_window.py`, `workspace_pane.py`, `store.py`, `explorer_pane.py`, `nav_pane.py`, `screenshot_editor.py`) are the primary candidates for incremental decomposition in later roadmap phases.
+
+**Roadmap status notes:**
+- **Phase 1 — AI & Developer Map:** Completed by `AGENTS.md` + `ARCHITECTURE.md`.
+- **Phase 2 — DB Layer Audit & Modularization:** Note that `store.py` **already enables** `WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and **FTS5** indexing. Future Phase 2 work should focus on splitting `store.py` into focused repositories and auditing slow queries/indexes rather than re-adding WAL/FTS5.
+- **Later Phases (3–10):** Service/UI decomposition of the remaining monoliths, performance profiling on large folders & SMB shares, domain-agnostic schema templates/presets, plugin-style file-type handlers, unified icon-first design audit, and end-to-end sync/regression automation.
