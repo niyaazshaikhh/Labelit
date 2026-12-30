@@ -2953,6 +2953,11 @@ class MainWindow(QMainWindow):
         ):
             if self.job_board.undo_last_removal():
                 return
+        if self.center_stack.currentIndex() == 3 and (
+            focus is self.links_pane or (focus is not None and self.links_pane.isAncestorOf(focus))
+        ):
+            if self.links_pane.undo_last_removal():
+                return
         if self.workspace.tray_has_focus():
             if self.workspace.undo_last_removal():
                 return
