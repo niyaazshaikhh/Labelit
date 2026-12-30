@@ -1739,7 +1739,7 @@ class WorkspacePane(QWidget):
 
         self.clear_refs_btn = QToolButton()
         self.clear_refs_btn.setObjectName("iconBtn")
-        self.clear_refs_btn.setIcon(lucide_icon("x", size=13))
+        self.clear_refs_btn.setIcon(lucide_icon("list-x", size=13))
         self.clear_refs_btn.setToolTip("Clear references… (originals stay on disk)")
         self.clear_refs_btn.clicked.connect(self.clear_references_with_batch_undo)
         hdr.addWidget(self.clear_refs_btn)
@@ -3183,7 +3183,7 @@ class WorkspacePane(QWidget):
         a_ren = menu.addAction(lucide_icon("pencil", size=14), "Rename\tF2")
         a_dup = menu.addAction(lucide_icon("copy-plus", size=14), "Duplicate Workspace")
         a_copy = menu.addAction(lucide_icon("copy", size=14), "Copy All Paths")
-        a_clear = menu.addAction(lucide_icon("x", size=14), "Clear References…")
+        a_clear = menu.addAction(lucide_icon("list-x", size=14), "Clear References…")
         is_temp = bool(ws.get("is_temp", 0)) if ws else False
         a_toggle = menu.addAction(
             lucide_icon("layers" if is_temp else "clock", size=14),
@@ -3276,7 +3276,7 @@ class WorkspacePane(QWidget):
         a_copy_all = menu.addAction(lucide_icon("copy", size=14), "Copy All Paths")
         a_copy_all.setEnabled(bool(self.store.list_workspace_items(self.active_workspace_id())))
         menu.addSeparator()
-        a_clear = menu.addAction(lucide_icon("x", size=14), "Clear References…")
+        a_clear = menu.addAction(lucide_icon("list-x", size=14), "Clear References…")
         a_clear.setEnabled(bool(self.store.list_workspace_items(self.active_workspace_id())))
         a_undo = None
         if self._deleted_stack:
