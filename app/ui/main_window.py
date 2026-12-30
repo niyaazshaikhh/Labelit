@@ -1483,6 +1483,144 @@ class MainWindow(QMainWindow):
         self.act_about.setToolTip("Version and offline privacy details")
         self.act_about.triggered.connect(self._show_about)
 
+        self._build_menu_corner_strip(mb)
+
+    def _build_menu_corner_strip(self, mb) -> None:
+        """Compact VS Code-style power-user strip in the right corner of the native QMenuBar."""
+        wrap = QWidget(mb)
+        wrap.setObjectName("menuCornerStrip")
+        wrap.setStyleSheet("QWidget#menuCornerStrip { background: transparent; border: none; }")
+        wrap.setFixedHeight(24)
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(4, 0, 6, 0)
+        lay.setSpacing(3)
+
+        self.cmd_center_btn = QPushButton("Quick Open")
+        self.cmd_center_btn.setObjectName("cmdCenterBtn")
+        self.cmd_center_btn.setFixedHeight(20)
+        self.cmd_center_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cmd_center_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cmd_center_btn.setToolTip("Jump to any file or workspace (Ctrl+P)")
+        self.cmd_center_btn.clicked.connect(self._open_quick_open)
+        lay.addWidget(self.cmd_center_btn)
+
+        self.top_cmd_btn = QPushButton()
+        self.top_cmd_btn.setObjectName("iconBtn")
+        self.top_cmd_btn.setFixedSize(22, 20)
+        self.top_cmd_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.top_cmd_btn.setToolTip("Command Palette (Ctrl+Shift+P)")
+        self.top_cmd_btn.clicked.connect(self._open_command_palette)
+        lay.addWidget(self.top_cmd_btn)
+
+        self.top_wf_btn = QPushButton()
+        self.top_wf_btn.setObjectName("iconBtn")
+        self.top_wf_btn.setFixedSize(22, 20)
+        self.top_wf_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.top_wf_btn.setToolTip("Workflow Canvas")
+        self.top_wf_btn.clicked.connect(self._open_workflow_canvas)
+        lay.addWidget(self.top_wf_btn)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setFixedHeight(14)
+        self._top_corner_sep = sep
+        lay.addWidget(sep)
+
+        self.top_toggle_left_btn = QPushButton()
+        self.top_toggle_left_btn.setObjectName("iconBtn")
+        self.top_toggle_left_btn.setFixedSize(22, 20)
+        self.top_toggle_left_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.top_toggle_left_btn.setToolTip("Toggle Folders panel (Ctrl+B)")
+        self.top_toggle_left_btn.clicked.connect(lambda: self._toggle_folders_panel(self.left_panel.isHidden()))
+        lay.addWidget(self.top_toggle_left_btn)
+
+        self.top_toggle_ws_btn = QPushButton()
+        self.top_toggle_ws_btn.setObjectName("iconBtn")
+        self.top_toggle_ws_btn.setFixedSize(22, 20)
+        self.top_toggle_ws_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.top_toggle_ws_btn.setToolTip("Toggle Workspace panel")
+        self.top_toggle_ws_btn.clicked.connect(lambda: self._toggle_workspace_panel(self.workspace.isHidden()))
+        lay.addWidget(self.top_toggle_ws_btn)
+
+        self.top_toggle_right_btn = QPushButton()
+        self.top_toggle_right_btn.setObjectName("iconBtn")
+        self.top_toggle_right_btn.setFixedSize(22, 20)
+        self.top_toggle_right_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.top_toggle_right_btn.setToolTip("Toggle Labels panel")
+        self.top_toggle_right_btn.clicked.connect(lambda: self._toggle_labels_panel(self.right_panel.isHidden()))
+        lay.addWidget(self.top_toggle_right_btn)
+
+        self.top_theme_btn = QPushButton()
+        self.top_theme_btn.setObjectName("iconBtn")
+        self.top_theme_btn.setFixedSize(22, 20)
+        self.top_theme_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.top_theme_btn.setToolTip("Switch Light / Dark Modern theme")
+        self.top_theme_btn.clicked.connect(self._cycle_light_dark_theme)
+        lay.addWidget(self.top_theme_btn)
+
+        self._menu_corner_wrap = wrap
+        mb.setCornerWidget(wrap, Qt.Corner.TopRightCorner)
+        self._sync_chrome_power_controls()
+
+    def _cycle_light_dark_theme(self) -> None:
+        from app.ui.theme import resolve_theme
+
+        eff = resolve_theme(self.config.theme)
+        self._set_theme("light" if eff == "dark" else "dark_modern")
+        self._sync_chrome_power_controls()
+
+    def _sync_chrome_power_controls(self) -> None:
+        from app.ui.theme import resolve_theme, theme_colors
+
+        eff = resolve_theme(self.config.theme)
+        c = theme_colors(eff)
+        accent = c["link_fg"]
+        muted = c["muted"]
+        if hasattr(self, "cmd_center_btn"):
+            self.cmd_center_btn.setIcon(lucide_icon("search", color=muted, size=12))
+            self.cmd_center_btn.setStyleSheet(
+                f"QPushButton#cmdCenterBtn {{ background: {c['bg']}; color: {muted}; "
+                f"border: 1px solid {c['border']}; border-radius: 4px; padding: 0 8px; font-size: 7.8pt; }}"
+                f"QPushButton#cmdCenterBtn:hover {{ border-color: {accent}; color: {c['text_strong']}; background: {c['hover_bg']}; }}"
+            )
+            self.top_cmd_btn.setIcon(lucide_icon("terminal", color=muted, size=13))
+            wf_act = self.is_workflow_active()
+            self.top_wf_btn.setIcon(lucide_icon("workflow", color=accent if wf_act else muted, size=13))
+            if hasattr(self, "_top_corner_sep"):
+                self._top_corner_sep.setStyleSheet(f"color: {c['border']};")
+            f_vis = not self.left_panel.isHidden() if hasattr(self, "left_panel") else True
+            w_vis = not self.workspace.isHidden() if hasattr(self, "workspace") else True
+            l_vis = not self.right_panel.isHidden() if hasattr(self, "right_panel") else True
+            editing = self.is_editor_active() or wf_act
+            self.top_toggle_left_btn.setEnabled(not editing)
+            self.top_toggle_ws_btn.setEnabled(not editing)
+            self.top_toggle_right_btn.setEnabled(not editing)
+            self.top_toggle_left_btn.setIcon(lucide_icon("panel-left", color=accent if (f_vis and not editing) else muted, size=13))
+            self.top_toggle_ws_btn.setIcon(lucide_icon("panel-bottom", color=accent if (w_vis and not editing) else muted, size=13))
+            self.top_toggle_right_btn.setIcon(lucide_icon("panel-right", color=accent if (l_vis and not editing) else muted, size=13))
+            self.top_theme_btn.setIcon(lucide_icon("sun-moon", color=muted, size=13))
+            self.top_theme_btn.setToolTip(
+                "Switch to Light theme" if eff == "dark" else "Switch to Dark Modern theme"
+            )
+        if hasattr(self, "status_view_btn") and hasattr(self, "explorer"):
+            is_list = self.explorer.view_mode == "list"
+            self.status_view_btn.setIcon(lucide_icon("list" if is_list else "layout-grid", color=muted, size=12))
+            self.status_view_btn.setToolTip(
+                "View: List — click to switch to Thumbnails"
+                if is_list
+                else "View: Thumbnails — click to switch to List"
+            )
+        if hasattr(self, "status_shortcuts_btn"):
+            self.status_shortcuts_btn.setIcon(lucide_icon("keyboard", color=muted, size=12))
+            self.status_settings_btn.setIcon(lucide_icon("settings", color=muted, size=12))
+        if hasattr(self, "status_wf_btn"):
+            self.status_wf_btn.setIcon(lucide_icon("workflow", color=accent, size=12))
+            self.status_wf_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; color: {accent}; "
+                f"padding: 0 5px; font-size: 7.8pt; font-weight: 600; border-radius: 3px; }}"
+                f"QPushButton:hover {{ background: {c['hover_bg']}; }}"
+            )
+
     def _selected_file_for_menu(self) -> Path | None:
         sel = self.explorer.selected_file_paths()
         if sel:
@@ -2268,10 +2406,13 @@ class MainWindow(QMainWindow):
 
     def _build_status_bar(self) -> None:
         bar = QStatusBar()
-        bar.setMinimumHeight(22)
+        bar.setMinimumHeight(26)
         bar.setMaximumHeight(36)
         bar.setSizeGripEnabled(False)
-        bar.setStyleSheet("QStatusBar { font-size: 8pt; padding: 0 4px; } QStatusBar::item { border: none; }")
+        bar.setStyleSheet(
+            "QStatusBar { font-size: 8pt; padding: 0 6px; } "
+            "QStatusBar::item { border: none; }"
+        )
         self.setStatusBar(bar)
         self.count_label = _ElidingStatusLabel(bar)
         self.status_msg_label = _ElidingStatusLabel(bar)
@@ -2281,12 +2422,58 @@ class MainWindow(QMainWindow):
         self._status_msg_timer.timeout.connect(self._clear_temp_message)
         bar.messageChanged.connect(self._on_statusbar_raw_message_changed)
         self.zoom_badge = QLabel("")
+        self.zoom_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_badge.setToolTip("Click to reset zoom (Ctrl+0)")
+        self.zoom_badge.mousePressEvent = lambda _e: self.dispatch_zoom("reset", use_pointer=False)  # type: ignore[method-assign]
         self.zoom_badge.setStyleSheet(
             "color: #4FC1FF; background-color: #04395E; border: 1px solid #0078D4; "
             "border-radius: 3px; padding: 0px 6px; font-size: 7.5pt; font-weight: 600;"
         )
         self.zoom_badge.setVisible(False)
         bar.addPermanentWidget(self.zoom_badge)
+
+        self.status_wf_btn = QPushButton("")
+        self.status_wf_btn.setFlat(True)
+        self.status_wf_btn.setFixedHeight(22)
+        self.status_wf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_wf_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.status_wf_btn.setToolTip("Open this workspace's workflow canvas")
+        self.status_wf_btn.clicked.connect(self._open_workflow_canvas)
+        self.status_wf_btn.setVisible(False)
+        bar.addPermanentWidget(self.status_wf_btn)
+
+        self.status_view_btn = QPushButton()
+        self.status_view_btn.setObjectName("iconBtn")
+        self.status_view_btn.setFixedSize(24, 22)
+        self.status_view_btn.setStyleSheet("padding: 0px;")
+        self.status_view_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.status_view_btn.setToolTip("Toggle List / Thumbnails view")
+        self.status_view_btn.clicked.connect(
+            lambda: (
+                self.return_to_files(),
+                self.explorer.set_view_mode("grid" if self.explorer.view_mode == "list" else "list"),
+                self._sync_chrome_power_controls(),
+            )
+        )
+        bar.addPermanentWidget(self.status_view_btn)
+
+        self.status_shortcuts_btn = QPushButton()
+        self.status_shortcuts_btn.setObjectName("iconBtn")
+        self.status_shortcuts_btn.setFixedSize(24, 22)
+        self.status_shortcuts_btn.setStyleSheet("padding: 0px;")
+        self.status_shortcuts_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.status_shortcuts_btn.setToolTip("Keyboard Shortcuts")
+        self.status_shortcuts_btn.clicked.connect(self._show_shortcuts_dialog)
+        bar.addPermanentWidget(self.status_shortcuts_btn)
+
+        self.status_settings_btn = QPushButton()
+        self.status_settings_btn.setObjectName("iconBtn")
+        self.status_settings_btn.setFixedSize(24, 22)
+        self.status_settings_btn.setStyleSheet("padding: 0px;")
+        self.status_settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.status_settings_btn.setToolTip("Settings & Backups (Ctrl+,)")
+        self.status_settings_btn.clicked.connect(self._open_settings_backups)
+        bar.addPermanentWidget(self.status_settings_btn)
         self.autosave_label = QPushButton("✓ Saved")
         self.autosave_label.setFlat(True)
         self.autosave_label.setCursor(Qt.CursorShape.ArrowCursor)
@@ -2433,6 +2620,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, "home_layout_action"):
                 ic_sz = max(12, int(round(14 * ui_scale)))
                 self.home_layout_action.setIcon(lucide_icon("house", size=ic_sz))
+            self._sync_chrome_power_controls()
 
     def _show_zoom_badge(self, text: str) -> None:
         if hasattr(self, "zoom_badge"):
@@ -2783,16 +2971,19 @@ class MainWindow(QMainWindow):
         if self.is_editor_active() or self.is_workflow_active():
             return
         self._apply_panel_visibility(left=bool(visible))
+        self._sync_chrome_power_controls()
 
     def _toggle_workspace_panel(self, visible: bool) -> None:
         if self.is_editor_active() or self.is_workflow_active():
             return
         self._apply_panel_visibility(workspace=bool(visible))
+        self._sync_chrome_power_controls()
 
     def _toggle_labels_panel(self, visible: bool) -> None:
         if self.is_editor_active() or self.is_workflow_active():
             return
         self._apply_panel_visibility(right=bool(visible))
+        self._sync_chrome_power_controls()
 
     def _safe_title_part(self, raw: str, *, strip_path: bool = False) -> str:
         """Clean newlines/whitespace and optionally strip full directory paths (never expose paths on taskbar)."""
@@ -2827,15 +3018,22 @@ class MainWindow(QMainWindow):
                 or self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=True)
                 or "Workflow"
             )
-            self.setWindowTitle(f"Labelit - Workflow: {wf_name}")
+            n_nodes = len(getattr(self._workflow_canvas, "_nodes_by_id", {}))
+            suffix = f" ({n_nodes})" if n_nodes else ""
+            self.setWindowTitle(f"Labelit - Workflow: {wf_name}{suffix}")
+            self._sync_chrome_power_controls()
             return
         view_names = {1: "Jobs", 2: "Search", 3: "Links"}
         if idx in view_names:
             self.setWindowTitle(f"Labelit - {view_names[idx]}")
+            self._sync_chrome_power_controls()
             return
         ws_live = self._safe_title_part(self.workspace_inspector.title_edit.text(), strip_path=False)
         ws_name = ws_live or self._safe_title_part(self.workspace.active_workspace_name(), strip_path=False) or "Workspace"
-        self.setWindowTitle(f"Labelit - {ws_name}")
+        cur_dir = (self.explorer.current_folder or "").strip() if hasattr(self, "explorer") else ""
+        dir_name = self._safe_title_part(Path(cur_dir).name or cur_dir, strip_path=True) if cur_dir else ""
+        self.setWindowTitle(f"Labelit - {ws_name}" + (f" · {dir_name}" if dir_name else ""))
+        self._sync_chrome_power_controls()
 
     def _style_tool_nav_buttons(self) -> None:
         if not hasattr(self, "_tool_nav_buttons"):
@@ -4606,13 +4804,48 @@ class MainWindow(QMainWindow):
         self.config.save(self.data_paths["root"])
 
     def _update_counts(self, selected: int) -> None:
+        from app.services.filesystem import format_size
+        from app.services.win_nav import is_network_or_unc_path
+
         total = self.explorer.visible_count()
         ws_id = self.workspace.active_workspace_id()
         ws_name = self.workspace.active_workspace_name()
         ws_count = len(self.store.list_workspace_items(ws_id))
+        size_txt = ""
+        if selected > 0 and self.center_stack.currentIndex() == 0:
+            sel_paths = self.explorer.selected_file_paths()
+            if sel_paths and len(sel_paths) <= 40:
+                total_b = 0
+                ok_any = False
+                for p in sel_paths:
+                    if is_network_or_unc_path(str(p)):
+                        ok_any = False
+                        break
+                    try:
+                        if p.is_file():
+                            total_b += p.stat().st_size
+                            ok_any = True
+                    except OSError:
+                        pass
+                if ok_any and total_b > 0:
+                    size_txt = f" ({format_size(total_b)})"
         self.count_label.setText(
-            f"{total}  ·  {selected} sel" + (f"  ·  {ws_name}: {ws_count}" if ws_name else "")
+            f"{total}  ·  {selected} sel{size_txt}" + (f"  ·  {ws_name}: {ws_count}" if ws_name else "")
         )
+        if hasattr(self, "status_wf_btn"):
+            try:
+                wf_sum = self.store.get_workspace_workflow_summary(ws_id, include_details=False)
+                n_cnt = int(wf_sum.get("node_count") or 0)
+                has_wf = bool(wf_sum.get("has_content"))
+                self.status_wf_btn.setVisible(has_wf)
+                if has_wf:
+                    self.status_wf_btn.setText(str(n_cnt) if n_cnt else "")
+                    self.status_wf_btn.setToolTip(
+                        f"Workflow canvas ({n_cnt} item{'s' if n_cnt != 1 else ''}) — click to open"
+                    )
+            except Exception:
+                self.status_wf_btn.setVisible(False)
+        self._sync_chrome_power_controls()
 
     def _on_statusbar_raw_message_changed(self, msg: str) -> None:
         if msg:

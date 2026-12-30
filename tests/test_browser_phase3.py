@@ -135,6 +135,8 @@ def test_marquee_drag_modes_cleanup_and_card_drag_safety(tmp_path: Path) -> None
 
         # 3) Shift marquee unions with pre-drag snapshot
         exp._select_row_set({4}, current=4)
+        grid.verticalScrollBar().setValue(0)
+        app.processEvents()
         p_down_s = QMouseEvent(QEvent.Type.MouseButtonPress, empty_start, empty_start, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)
         p_move_s = QMouseEvent(QEvent.Type.MouseMove, r0.center(), r0.center(), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier)
         p_up_s = QMouseEvent(QEvent.Type.MouseButtonRelease, r0.center(), r0.center(), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.ShiftModifier)
