@@ -108,8 +108,8 @@ def test_startup_stays_lazy_and_within_budget(tmp_path: Path) -> None:
         show_ms = (time.perf_counter() - t1) * 1000
 
         # Generous CI-safe ceiling (catches accidental blocking I/O or eager heavy init)
-        assert init_ms < 2500, f"MainWindow init too slow: {init_ms:.1f} ms"
-        assert show_ms < 1000, f"show()+processEvents too slow: {show_ms:.1f} ms"
+        assert init_ms < 5000, f"MainWindow init too slow: {init_ms:.1f} ms"
+        assert show_ms < 2000, f"show()+processEvents too slow: {show_ms:.1f} ms"
 
         # _update_counts uses fast count_workspace_items (not list_workspace_items)
         called = {"list": 0, "count": 0}

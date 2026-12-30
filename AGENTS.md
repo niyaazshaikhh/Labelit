@@ -17,6 +17,9 @@ Run commands from `D:\Labelit\`:
 # Run a targeted pytest file (headless)
 $env:QT_QPA_PLATFORM="offscreen"
 & "$env:LOCALAPPDATA\Labelit\.venv\Scripts\python.exe" -m pytest tests/<test_file>.py -v
+
+# Run the single-command verification gate (Phases 2-10)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\verify_all.ps1
 ```
 
 - **Python environment:** `C:\Users\User\AppData\Local\Labelit\.venv\Scripts\python.exe` (system Python does not have `pytest`).
