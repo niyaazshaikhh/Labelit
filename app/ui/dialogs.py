@@ -54,6 +54,7 @@ class ElementTypesDialog(StyledDialog):
 
         sec, sl = make_section("list", "Types")
         self.list_widget = QListWidget()
+        self.list_widget.setAlternatingRowColors(True)
         self.list_widget.currentItemChanged.connect(lambda _c, _p: self._update_button_states())
         self.list_widget.itemSelectionChanged.connect(self._update_button_states)
         self.list_widget.itemDoubleClicked.connect(lambda _it: self._rename_type())
@@ -80,11 +81,12 @@ class ElementTypesDialog(StyledDialog):
         self.delete_btn.clicked.connect(self._delete_type)
         close_btn = make_action_button("Close", "check", primary=True, default=True)
         close_btn.clicked.connect(self.accept)
+        self.set_footer_hint("Double-click or F2 to rename · Del to delete", "keyboard")
+        self.footer_layout.addStretch(1)
         self.footer_layout.addWidget(self.rename_btn)
         self.footer_layout.addWidget(self.delete_btn)
-        self.footer_layout.addStretch(1)
         self.footer_layout.addWidget(close_btn)
-        self.set_preferred_size(460, 480)
+        self.set_preferred_size(520, 520)
 
         self._reload()
 
@@ -122,7 +124,7 @@ class ElementTypesDialog(StyledDialog):
         self.list_widget.clear()
         rows = self.store.list_element_types(active_only=False)
         if not rows:
-            empty = QListWidgetItem("No element types yet")
+            empty = QListWidgetItem("No element types yet — add one below")
             empty.setFlags(empty.flags() & ~(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled))
             empty.setData(Qt.ItemDataRole.UserRole, None)
             self.list_widget.addItem(empty)
@@ -206,8 +208,11 @@ class SettingsBackupDialog(StyledDialog):
         # Section 1: Appearance & Navigation
         sec_app, app_l = make_section("palette", "Appearance & Navigation")
         f_app = QFormLayout()
-        f_app.setSpacing(7)
+        f_app.setHorizontalSpacing(14)
+        f_app.setVerticalSpacing(10)
+        f_app.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         self.theme_combo = QComboBox()
+        self.theme_combo.setMinimumWidth(240)
         self.theme_combo.addItem("Dark Modern (default)", "dark_modern")
         self.theme_combo.addItem("Follow system", "system")
         self.theme_combo.addItem("Light", "light")
@@ -215,6 +220,7 @@ class SettingsBackupDialog(StyledDialog):
         f_app.addRow(field_label("sun-moon", "Theme"), self.theme_combo)
 
         self.anim_combo = QComboBox()
+        self.anim_combo.setMinimumWidth(240)
         self.anim_combo.addItem("Follow Windows (default)", "system")
         self.anim_combo.addItem("On", "on")
         self.anim_combo.addItem("Reduced", "reduced")
@@ -235,7 +241,9 @@ class SettingsBackupDialog(StyledDialog):
         # Section 2: Folders & Auto-Backup
         sec_dir, dir_l = make_section("folder", "Folders & Auto-Backup")
         f_dir = QFormLayout()
-        f_dir.setSpacing(7)
+        f_dir.setHorizontalSpacing(14)
+        f_dir.setVerticalSpacing(10)
+        f_dir.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         root_row = QHBoxLayout()
         root_row.setSpacing(6)
@@ -283,6 +291,10 @@ class SettingsBackupDialog(StyledDialog):
         ret_row.addWidget(self.daily_days_spin)
         ret_row.addStretch(1)
         f_dir.addRow(field_label("clock", "Retention"), ret_row)
+        ret_hint = QLabel("Keeps your newest backups plus one daily snapshot for the chosen number of days.")
+        ret_hint.setObjectName("dlgMuted")
+        ret_hint.setWordWrap(True)
+        f_dir.addRow("", ret_hint)
 
         self.auto_backup_chk = QCheckBox("Back up DB + media automatically when closing")
         self.auto_backup_chk.setChecked(config.auto_backup_on_close)
@@ -293,7 +305,8 @@ class SettingsBackupDialog(StyledDialog):
         # Section 3: Available Backups
         sec_bk, bk_l = make_section("database-backup", "Available Backups")
         self.backup_list = QListWidget()
-        self.backup_list.setMinimumHeight(110)
+        self.backup_list.setAlternatingRowColors(True)
+        self.backup_list.setMinimumHeight(96)
         self.backup_list.currentItemChanged.connect(lambda _c, _p: self._update_backup_button_states())
         self.backup_list.itemSelectionChanged.connect(self._update_backup_button_states)
         bk_l.addWidget(self.backup_list)
@@ -326,7 +339,7 @@ class SettingsBackupDialog(StyledDialog):
         save_btn.clicked.connect(self._save_and_accept)
         self.footer_layout.addWidget(cancel_btn)
         self.footer_layout.addWidget(save_btn)
-        self.set_preferred_size(640, 720)
+        self.set_preferred_size(700, 760)
 
         self.lib_root_edit.textChanged.connect(
             lambda _t: self._set_field_error(self.lib_root_edit, self.lib_root_error_lbl, "")

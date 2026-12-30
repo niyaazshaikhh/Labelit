@@ -56,6 +56,7 @@ class QuickOpenDialog(StyledDialog):
         self.body_layout.addLayout(top_row)
 
         self.list_widget = QListWidget()
+        self.list_widget.setAlternatingRowColors(True)
         self.list_widget.itemActivated.connect(self._choose_item)
         self.list_widget.itemClicked.connect(self._choose_item)
         self.list_widget.installEventFilter(self)
@@ -68,7 +69,7 @@ class QuickOpenDialog(StyledDialog):
 
         self.set_footer_hint("Enter Open  ·  Home/End Jump  ·  Esc Close  ·  Ctrl+Shift+P Commands", "keyboard")
         self.footer_layout.addStretch(1)
-        self.set_preferred_size(560, 460)
+        self.set_preferred_size(640, 520)
 
         self._entries: list[tuple[str, str, str, str]] = []  # (kind, value, display, search_text)
         self._load_entries()

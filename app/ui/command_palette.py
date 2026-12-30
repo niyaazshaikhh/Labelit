@@ -43,7 +43,7 @@ class _CommandItemDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
         base = super().sizeHint(option, index)
-        return QSize(base.width(), max(30, base.height() + 6))
+        return QSize(base.width(), max(34, base.height() + 8))
 
     def paint(self, painter: QPainter, option, index) -> None:
         cmd = index.data(_ROLE_CMD)
@@ -163,7 +163,7 @@ class CommandPaletteDialog(StyledDialog):
 
         self.set_footer_hint("↑/↓ Select  ·  Home/End Jump  ·  Enter Run  ·  Esc Close", "keyboard")
         self.footer_layout.addStretch(1)
-        self.set_preferred_size(540, 460)
+        self.set_preferred_size(620, 520)
 
         self._reload("")
         self.search_edit.setFocus()

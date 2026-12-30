@@ -89,6 +89,7 @@ class AddLinkDialog(StyledDialog):
         tl.addWidget(self.match_count_label)
 
         self.list_widget = QListWidget()
+        self.list_widget.setAlternatingRowColors(True)
         self.list_widget.currentItemChanged.connect(lambda _c, _p: self._update_ok_enabled())
         self.list_widget.itemSelectionChanged.connect(self._update_ok_enabled)
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
@@ -96,6 +97,7 @@ class AddLinkDialog(StyledDialog):
         tl.addWidget(self.list_widget, 1)
         self.body_layout.addWidget(sec_t, 1)
 
+        self.set_footer_hint("Enter or double-click to link · ↓ Jump to list", "keyboard")
         self.footer_layout.addStretch(1)
         cancel_btn = make_action_button("Cancel", "x")
         cancel_btn.clicked.connect(self.reject)
@@ -103,7 +105,7 @@ class AddLinkDialog(StyledDialog):
         self.ok_btn.clicked.connect(self._accept)
         self.footer_layout.addWidget(cancel_btn)
         self.footer_layout.addWidget(self.ok_btn)
-        self.set_preferred_size(500, 480)
+        self.set_preferred_size(560, 540)
 
         self._reload_candidates()
 
@@ -130,7 +132,7 @@ class AddLinkDialog(StyledDialog):
             return
         for rec in recs:
             extra = f" — {rec['client_brand']}" if rec.get("client_brand") else ""
-            item = QListWidgetItem(f"{rec['name']}{extra}")
+            item = QListWidgetItem(lucide_icon("file", size=14), f"{rec['name']}{extra}")
             item.setData(Qt.ItemDataRole.UserRole, rec["id"])
             item.setToolTip(rec.get("rel_path") or "")
             self.list_widget.addItem(item)

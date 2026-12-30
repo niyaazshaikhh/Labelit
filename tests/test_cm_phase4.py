@@ -49,7 +49,7 @@ def test_element_types_buttons_empty_state_and_keyboard(tmp_path: Path) -> None:
             # Empty placeholder row & button enablement
             assert dlg.list_widget.count() == 1
             empty = dlg.list_widget.item(0)
-            assert empty.text() == "No element types yet"
+            assert empty.text() == "No element types yet — add one below"
             assert not (empty.flags() & Qt.ItemFlag.ItemIsSelectable)
             assert dlg.add_btn.isEnabled() is False
             assert dlg.rename_btn.isEnabled() is False
@@ -90,7 +90,7 @@ def test_element_types_buttons_empty_state_and_keyboard(tmp_path: Path) -> None:
             with patch("app.ui.dialogs.ask_confirm", return_value=True):
                 dlg._delete_type()
             assert dlg.list_widget.count() == 1
-            assert dlg.list_widget.item(0).text() == "No element types yet"
+            assert dlg.list_widget.item(0).text() == "No element types yet — add one below"
             assert dlg.rename_btn.isEnabled() is False
             assert dlg.delete_btn.isEnabled() is False
         finally:

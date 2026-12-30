@@ -21,7 +21,7 @@ class QuickGuideDialog(StyledDialog):
         steps = [
             ("folder-open", "1. Browse", "Open folders in Files, switch between List and Thumbnails, and press Space for Quick Preview."),
             ("tag", "2. Label", "Click a file or workspace to add status, brand, and notes — everything autosaves."),
-            ("layers", "3. Workspaces & Jobs", "Drop files or paste screenshots (Ctrl+V) into a workspace, or group sets as a Job."),
+            ("layers", "3. Workspaces, Jobs & Workflows", "Drop files or paste screenshots (Ctrl+V) into a workspace, group sets as a Job, or map steps on the Workflow Canvas."),
             ("link", "4. Link with @", "Type @ inside a note to link active workspace items, other workspaces, or recent files. Hover to peek, Ctrl+Click or click to open."),
         ]
         for ic_name, heading, desc in steps:
@@ -37,4 +37,4 @@ class QuickGuideDialog(StyledDialog):
         self.ok_btn = make_action_button("Got It", "check", primary=True, default=True)
         self.ok_btn.clicked.connect(self.accept)
         self.footer_layout.addWidget(self.ok_btn)
-        self.set_preferred_size(520, None)
+        self.set_preferred_size(580, None)

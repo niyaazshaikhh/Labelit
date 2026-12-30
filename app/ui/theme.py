@@ -532,22 +532,27 @@ def build_palette(effective: Literal["light", "dark"]) -> QPalette:
     return pal
 
 
-def _ensure_combo_chevron_svg(color_hex: str) -> str:
+def _ensure_chevron_svg(color_hex: str, direction: str = "down") -> str:
     import tempfile
     from pathlib import Path
 
     safe = color_hex.lstrip("#").lower()
     folder = Path(tempfile.gettempdir()) / "labelit_ui_icons"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"chevron_down_{safe}.svg"
+    path = folder / f"chevron_{direction}_{safe}.svg"
     if not path.is_file():
+        d_path = "m18 15-6-6-6 6" if direction == "up" else "m6 9 6 6 6-6"
         path.write_text(
             f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" '
             f'fill="none" stroke="{color_hex}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
-            f'<path d="m6 9 6 6 6-6"/></svg>',
+            f'<path d="{d_path}"/></svg>',
             encoding="utf-8",
         )
     return path.as_posix()
+
+
+def _ensure_combo_chevron_svg(color_hex: str) -> str:
+    return _ensure_chevron_svg(color_hex, "down")
 
 
 def build_stylesheet(effective: Literal["light", "dark"]) -> str:
@@ -1234,58 +1239,145 @@ QFrame#dlgSection QRadioButton {{
 }}
 QLabel#dlgTitle {{
     color: {c["text_strong"]};
-    font-size: 11.5pt;
+    font-size: 12pt;
     font-weight: 700;
     background: transparent;
 }}
 QLabel#dlgSubtitle {{
     color: {c["muted"]};
-    font-size: 8pt;
+    font-size: 8.5pt;
     background: transparent;
 }}
 QLabel#dlgSectionTitle {{
     color: {c["text_strong"]};
-    font-size: 8.5pt;
+    font-size: 9pt;
     font-weight: 700;
     background: transparent;
 }}
 QLabel#dlgMuted {{
     color: {c["muted"]};
-    font-size: 8pt;
+    font-size: 8.3pt;
     background: transparent;
 }}
 QLabel#dlgSummary {{
     background-color: {c["dlg_summary_bg"]};
     color: {c["dlg_summary_fg"]};
     border: 1px solid {c["dlg_summary_border"]};
-    border-radius: 5px;
-    padding: 8px 10px;
-    font-size: 8.5pt;
+    border-radius: 6px;
+    padding: 9px 12px;
+    font-size: 8.6pt;
 }}
 QLabel#dlgWarn {{
     background-color: {c["dlg_warn_bg"]};
     color: {c["dlg_warn_fg"]};
     border: 1px solid {c["dlg_warn_border"]};
-    border-radius: 5px;
-    padding: 7px 10px;
-    font-size: 8.5pt;
+    border-radius: 6px;
+    padding: 8px 11px;
+    font-size: 8.6pt;
 }}
 QLabel#dlgDanger {{
     background-color: {c["dlg_danger_bg"]};
     color: {c["dlg_danger"]};
     border: 1px solid {c["dlg_danger_border"]};
+    border-radius: 6px;
+    padding: 8px 11px;
+    font-size: 8.6pt;
+}}
+QDialog#sharedDialog QLineEdit,
+QDialog#sharedDialog QComboBox {{
+    min-height: 28px;
+    padding: 3px 9px;
     border-radius: 5px;
-    padding: 7px 10px;
-    font-size: 8.5pt;
+    font-size: 8.8pt;
+}}
+QDialog#sharedDialog QKeySequenceEdit {{
+    background: transparent;
+    border: none;
+    padding: 0px;
+}}
+QDialog#sharedDialog QKeySequenceEdit QLineEdit {{
+    background-color: {c["input_bg"]};
+    color: {c["text"]};
+    border: 1px solid {c["dlg_btn_border"]};
+    border-radius: 5px;
+    min-height: 24px;
+    max-height: 26px;
+    padding: 1px 8px;
+    font-size: 8.6pt;
+}}
+QDialog#sharedDialog QKeySequenceEdit QLineEdit:focus {{
+    border-color: {c["primary"]};
+}}
+QDialog#sharedDialog QCheckBox,
+QDialog#sharedDialog QRadioButton {{
+    spacing: 8px;
+    font-size: 8.8pt;
+}}
+QDialog#sharedDialog QTableWidget,
+QDialog#sharedDialog QListWidget {{
+    background-color: {c["surface"]};
+    alternate-background-color: {c["alt"]};
+    border: 1px solid {c["border"]};
+    border-radius: 6px;
+    gridline-color: {c["border_soft"]};
+    outline: none;
+    font-size: 8.8pt;
+}}
+QDialog#sharedDialog QTableWidget::item {{
+    padding: 4px 10px;
+    border-bottom: 1px solid {c["border_soft"]};
+}}
+QDialog#sharedDialog QListWidget::item {{
+    padding: 6px 10px;
+    border-radius: 4px;
+}}
+QDialog#sharedDialog QTableWidget::item:selected,
+QDialog#sharedDialog QListWidget::item:selected {{
+    background-color: {c["sel_bg"]};
+    color: {c["sel_text"]};
+}}
+QDialog#sharedDialog QTableWidget::item:hover,
+QDialog#sharedDialog QListWidget::item:hover {{
+    background-color: {c["hover_bg"]};
+}}
+QDialog#sharedDialog QHeaderView::section {{
+    background-color: {c["side"]};
+    color: {c["muted"]};
+    border: none;
+    border-bottom: 1px solid {c["border"]};
+    border-right: 1px solid {c["border_soft"]};
+    padding: 6px 10px;
+    font-size: 8.3pt;
+    font-weight: 600;
+}}
+QPushButton#dlgScopeChip {{
+    background-color: transparent;
+    color: {c["muted"]};
+    border: 1px solid {c["border"]};
+    border-radius: 12px;
+    padding: 3px 11px;
+    font-size: 8.3pt;
+    min-height: 24px;
+}}
+QPushButton#dlgScopeChip:hover {{
+    background-color: {c["hover_bg"]};
+    color: {c["text_strong"]};
+    border-color: {c["muted"]};
+}}
+QPushButton#dlgScopeChip:checked {{
+    background-color: {c["insp_chip_bg"]};
+    color: {c["insp_chip_fg"]};
+    border-color: {c["primary"]};
+    font-weight: 600;
 }}
 QPushButton#dlgBtn {{
     background-color: {c["dlg_btn_bg"]};
     color: {c["text"]};
     border: 1px solid {c["dlg_btn_border"]};
-    border-radius: 4px;
-    padding: 5px 12px;
-    font-size: 8.5pt;
-    min-height: 28px;
+    border-radius: 5px;
+    padding: 5px 13px;
+    font-size: 8.6pt;
+    min-height: 30px;
 }}
 QPushButton#dlgBtn:hover {{
     background-color: {c["dlg_btn_hover"]};
@@ -1293,36 +1385,47 @@ QPushButton#dlgBtn:hover {{
     color: {c["text_strong"]};
 }}
 QPushButton#dlgBtn:disabled {{
-    color: {c["muted"]};
-    opacity: 0.6;
+    background-color: {c["side"]};
+    color: {c["insp_btn_disabled_fg"]};
+    border-color: {c["border_soft"]};
 }}
 QPushButton#dlgPrimaryBtn {{
     background-color: {c["primary"]};
     color: #FFFFFF;
     border: 1px solid {c["primary"]};
-    border-radius: 4px;
-    padding: 5px 14px;
-    font-size: 8.5pt;
+    border-radius: 5px;
+    padding: 5px 15px;
+    font-size: 8.6pt;
     font-weight: 600;
-    min-height: 28px;
+    min-height: 30px;
 }}
 QPushButton#dlgPrimaryBtn:hover {{
     background-color: {c["primary_hover"]};
     border-color: {c["primary_hover"]};
 }}
+QPushButton#dlgPrimaryBtn:disabled {{
+    background-color: {c["insp_btn_disabled_bg"]};
+    color: {c["insp_btn_disabled_fg"]};
+    border-color: {c["insp_btn_disabled_border"]};
+}}
 QPushButton#dlgDangerBtn {{
     background-color: {c["dlg_danger"]};
     color: #FFFFFF;
     border: 1px solid {c["dlg_danger"]};
-    border-radius: 4px;
-    padding: 5px 14px;
-    font-size: 8.5pt;
+    border-radius: 5px;
+    padding: 5px 15px;
+    font-size: 8.6pt;
     font-weight: 600;
-    min-height: 28px;
+    min-height: 30px;
 }}
 QPushButton#dlgDangerBtn:hover {{
     background-color: {c["dlg_danger_hover"]};
     border-color: {c["dlg_danger_hover"]};
+}}
+QPushButton#dlgDangerBtn:disabled {{
+    background-color: {c["insp_btn_disabled_bg"]};
+    color: {c["insp_btn_disabled_fg"]};
+    border-color: {c["insp_btn_disabled_border"]};
 }}
 QPushButton#dlgCloseBtn {{
     background: transparent;
@@ -1382,6 +1485,16 @@ QSpinBox::down-button, QDoubleSpinBox::down-button {{
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
 QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
     background-color: {c["dlg_btn_hover"]};
+}}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{_ensure_chevron_svg(c["muted"], "up")}");
+    width: 10px;
+    height: 10px;
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{_ensure_chevron_svg(c["muted"], "down")}");
+    width: 10px;
+    height: 10px;
 }}
 QColorDialog {{
     background-color: {c["bg"]};

@@ -2224,26 +2224,29 @@ class MainWindow(QMainWindow):
             self._workflow_canvas.apply_shortcuts()
 
     def _show_about(self) -> None:
-        from app.ui.dialog_base import StyledDialog, make_action_button
+        from app.ui.dialog_base import StyledDialog, make_action_button, make_section
 
         dlg = StyledDialog(
-            f"About Labelit",
+            "About Labelit",
             f"Version {__version__} · Offline Windows Workspace",
             "tag",
             parent=self,
         )
+        sec, sl = make_section("info", "Overview")
         lbl = QLabel(
-            "Personal, fully offline Windows workspace for labeling design files, "
-            "annotating screenshots, and exporting structured prompts — without ever modifying originals."
+            "Personal, fully offline Windows workspace for organizing files, "
+            "annotating screenshots, mapping workflows, and exporting structured prompts — "
+            "without ever modifying your original files."
         )
         lbl.setWordWrap(True)
-        dlg.body_layout.addWidget(lbl)
-        dlg.set_footer_hint("All data stays on this PC", "lock")
+        sl.addWidget(lbl)
+        dlg.body_layout.addWidget(sec)
+        dlg.set_footer_hint("All data stays locally on this PC", "lock")
         dlg.footer_layout.addStretch(1)
         ok_btn = make_action_button("Close", "check", primary=True, default=True)
         ok_btn.clicked.connect(dlg.accept)
         dlg.footer_layout.addWidget(ok_btn)
-        dlg.set_preferred_size(440, None)
+        dlg.set_preferred_size(500, None)
         dlg.exec()
 
     def _build_shortcuts(self) -> None:

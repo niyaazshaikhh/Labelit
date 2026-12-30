@@ -155,7 +155,9 @@ class SavePromptDialog(StyledDialog):
         # Section 1: Output
         sec_out, out_l = make_section("folder-output", "Output")
         form = QFormLayout()
-        form.setSpacing(8)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.name_edit = QLineEdit(default_name)
         self.name_edit.setPlaceholderText("Prompt folder name")
@@ -200,6 +202,7 @@ class SavePromptDialog(StyledDialog):
         )
         refs_desc.setObjectName("dlgMuted")
         refs_desc.setWordWrap(True)
+        refs_desc.setContentsMargins(22, 0, 0, 4)
 
         self.radio_res = QRadioButton("Save with Resources (portable copy)")
         self.radio_res.setChecked(self._fixed_mode == "resources")
@@ -208,6 +211,7 @@ class SavePromptDialog(StyledDialog):
         )
         res_desc.setObjectName("dlgMuted")
         res_desc.setWordWrap(True)
+        res_desc.setContentsMargins(22, 0, 0, 0)
         mode_l.addWidget(self.radio_refs)
         mode_l.addWidget(refs_desc)
         mode_l.addWidget(self.radio_res)
@@ -240,7 +244,7 @@ class SavePromptDialog(StyledDialog):
         self.save_btn.clicked.connect(self._on_save_clicked)
         self.footer_layout.addWidget(self.cancel_btn)
         self.footer_layout.addWidget(self.save_btn)
-        self.set_preferred_size(560, None)
+        self.set_preferred_size(620, None)
 
         self.radio_refs.toggled.connect(self._update_summary)
         self.radio_res.toggled.connect(self._update_summary)

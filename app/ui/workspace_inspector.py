@@ -885,33 +885,36 @@ class WorkspaceInspectorPane(QWidget):
         """Reset metadata fields without ever removing workspace references or disk files."""
         also_note = False
         if clear_note is None:
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Clear Metadata")
-            dlg.setMinimumWidth(360)
-            vl = QVBoxLayout(dlg)
-            vl.setContentsMargins(14, 14, 14, 12)
-            vl.setSpacing(10)
+            from app.ui.dialog_base import StyledDialog, make_action_button
+            from app.ui.theme import resolve_theme, theme_colors
+
+            c = theme_colors(resolve_theme("light" if self.palette().window().color().lightness() >= 128 else "dark_modern"))
+            dlg = StyledDialog(
+                "Clear Metadata",
+                "References and original files on disk will stay safe",
+                "trash",
+                accent=c["dlg_danger"],
+                parent=self,
+            )
             msg = QLabel(
                 "Reset Status, Client / Brand, Product, Design Type, Production, Approval, "
                 "and Style Tags for this workspace?\n\n"
                 "Workspace references and disk files will NOT be removed."
             )
             msg.setWordWrap(True)
-            vl.addWidget(msg)
+            dlg.body_layout.addWidget(msg)
             chk_note = QCheckBox("Also clear Workspace Note")
             chk_note.setChecked(False)
-            vl.addWidget(chk_note)
-            brow = QHBoxLayout()
-            brow.addStretch(1)
-            b_cancel = QPushButton("Cancel")
-            b_cancel.setObjectName("secondaryBtn")
+            dlg.body_layout.addWidget(chk_note)
+            dlg.footer_layout.addStretch(1)
+            b_cancel = make_action_button("Cancel", "x", default=True)
             b_cancel.clicked.connect(dlg.reject)
-            b_ok = QPushButton("Clear Metadata")
-            b_ok.setObjectName("dangerBtn")
+            b_ok = make_action_button("Clear Metadata", "trash", danger=True)
             b_ok.clicked.connect(dlg.accept)
-            brow.addWidget(b_cancel)
-            brow.addWidget(b_ok)
-            vl.addLayout(brow)
+            dlg.footer_layout.addWidget(b_cancel)
+            dlg.footer_layout.addWidget(b_ok)
+            dlg.set_preferred_size(460, None)
+            b_cancel.setFocus()
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return False
             also_note = bool(chk_note.isChecked())

@@ -5,11 +5,14 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QButtonGroup,
     QHBoxLayout,
     QHeaderView,
     QKeySequenceEdit,
     QLabel,
     QLineEdit,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QWidget,
@@ -41,11 +44,12 @@ class KeyboardShortcutsDialog(StyledDialog):
         self._seq_edits: dict[str, QKeySequenceEdit] = {}
         self._visible_defs: list[ShortcutDef] = list(DEFAULT_SHORTCUTS)
         self._conflicts: list[str] = []
+        self._scope_filter: str = "all"
 
         top = QHBoxLayout()
         top.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Search shortcuts…")
+        self.search_edit.setPlaceholderText("Search actions, scopes, or keys…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._populate)
         self.search_edit.installEventFilter(self)
@@ -53,22 +57,53 @@ class KeyboardShortcutsDialog(StyledDialog):
 
         self.count_label = QLabel("")
         self.count_label.setObjectName("dlgMuted")
+        self.count_label.setMinimumWidth(84)
         self.count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top.addWidget(self.count_label)
         self.body_layout.addLayout(top)
 
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(6)
+        self._scope_group = QButtonGroup(self)
+        self._scope_group.setExclusive(True)
+        self._scope_chips: dict[str, QPushButton] = {}
+        for skey, slbl in (("all", "All"), ("app", "App"), ("editor", "Editor"), ("workflow", "Workflow")):
+            chip = QPushButton(slbl)
+            chip.setObjectName("dlgScopeChip")
+            chip.setCheckable(True)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setChecked(skey == "all")
+            chip.clicked.connect(lambda _c=False, k=skey: self._set_scope_filter(k))
+            self._scope_group.addButton(chip)
+            self._scope_chips[skey] = chip
+            scope_row.addWidget(chip)
+        scope_row.addStretch(1)
+        hint_inline = QLabel("Click a shortcut box and press keys to rebind")
+        hint_inline.setObjectName("dlgMuted")
+        scope_row.addWidget(hint_inline)
+        self.body_layout.addLayout(scope_row)
+
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Scope", "Action", "Shortcut", "Status / Default"])
+        self.table.setHorizontalHeaderLabels(["Scope", "Action", "Shortcut", "Status / Description"])
         self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.table.currentCellChanged.connect(lambda *_args: self._update_row_button_states())
         self.table.itemSelectionChanged.connect(self._update_row_button_states)
         hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hdr.setMinimumSectionSize(88)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 98)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(1, 245)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(2, 185)
+        self.table.setColumnWidth(2, 195)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.body_layout.addWidget(self.table, 1)
 
@@ -97,9 +132,13 @@ class KeyboardShortcutsDialog(StyledDialog):
         self.save_btn.clicked.connect(self._on_save_clicked)
         self.footer_layout.addWidget(cancel_btn)
         self.footer_layout.addWidget(self.save_btn)
-        self.set_preferred_size(760, 560)
+        self.set_preferred_size(940, 620)
 
         self._populate("")
+
+    def _set_scope_filter(self, scope: str) -> None:
+        self._scope_filter = scope
+        self._populate(self.search_edit.text())
 
     def _palette_colors(self) -> dict[str, str]:
         is_light = self.palette().window().color().lightness() >= 128
@@ -139,6 +178,8 @@ class KeyboardShortcutsDialog(StyledDialog):
         tokens = q.split()
         self._visible_defs = []
         for sdef in DEFAULT_SHORTCUTS:
+            if self._scope_filter != "all" and sdef.scope != self._scope_filter:
+                continue
             eff = effective_shortcut(sdef.action_id, self._overrides)
             hay = f"{sdef.scope} {sdef.label} {eff} {sdef.default_key} {sdef.note}".lower()
             if tokens and not all(tok in hay for tok in tokens):
@@ -167,28 +208,35 @@ class KeyboardShortcutsDialog(StyledDialog):
             scope_txt = {"editor": "Editor", "workflow": "Workflow"}.get(sdef.scope, "App")
             it_scope = QTableWidgetItem(scope_txt)
             it_scope.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            it_scope.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             it_scope.setData(Qt.ItemDataRole.UserRole, sdef.action_id)
+            it_scope.setToolTip(f"Scope: {scope_txt}")
             self.table.setItem(row, 0, it_scope)
 
             it_lbl = QTableWidgetItem(sdef.label)
             it_lbl.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            if sdef.note:
-                it_lbl.setToolTip(sdef.note)
+            it_lbl.setToolTip(f"{sdef.label}\n{sdef.note}" if sdef.note else sdef.label)
             self.table.setItem(row, 1, it_lbl)
 
+            seq_wrap = QWidget()
+            seq_wrap.setStyleSheet("background: transparent;")
+            seq_lay = QHBoxLayout(seq_wrap)
+            seq_lay.setContentsMargins(6, 5, 6, 5)
             seq_edit = QKeySequenceEdit(QKeySequence(effective_shortcut(sdef.action_id, self._overrides)))
             seq_edit.setMaximumSequenceLength(1)
-            seq_edit.setToolTip("Press a key combination to rebind")
+            seq_edit.setFixedHeight(28)
+            seq_edit.setToolTip("Click here and press a key combination to rebind")
             seq_edit.editingFinished.connect(
                 lambda aid=sdef.action_id, ed=seq_edit: self._on_seq_changed(aid, ed)
             )
+            seq_lay.addWidget(seq_edit)
             self._seq_edits[sdef.action_id] = seq_edit
-            self.table.setCellWidget(row, 2, seq_edit)
+            self.table.setCellWidget(row, 2, seq_wrap)
 
             it_status = QTableWidgetItem("")
             it_status.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             self.table.setItem(row, 3, it_status)
-            self.table.setRowHeight(row, 30)
+            self.table.setRowHeight(row, 40)
 
         n = len(self._visible_defs)
         self.count_label.setText(f"{n} shortcut{'s' if n != 1 else ''}")
@@ -229,13 +277,19 @@ class KeyboardShortcutsDialog(StyledDialog):
                 continue
             if confs:
                 names = ", ".join(cf.label for cf in confs)
-                it_status.setText(f"⚠ Conflict with {names}")
+                txt = f"⚠ Conflict with {names}"
+                it_status.setText(txt)
+                it_status.setToolTip(txt)
                 it_status.setForeground(danger_col)
             elif sdef.action_id in self._overrides:
-                it_status.setText(f"Custom (default: {sdef.default_key})")
+                txt = f"Custom (default: {sdef.default_key})"
+                it_status.setText(txt)
+                it_status.setToolTip(txt)
                 it_status.setForeground(custom_col)
             else:
-                it_status.setText(sdef.note or f"Default: {sdef.default_key}")
+                txt = sdef.note or f"Default: {sdef.default_key}"
+                it_status.setText(txt)
+                it_status.setToolTip(txt)
                 it_status.setForeground(muted_col)
 
         if all_conflicts:

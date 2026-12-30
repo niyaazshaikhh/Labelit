@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.services.prompt_export import format_bytes
-from app.ui.dialog_base import StyledDialog, make_action_button
+from app.ui.dialog_base import StyledDialog, field_label, make_action_button, make_section
 from app.ui.theme import resolve_theme, theme_colors
 
 
@@ -35,44 +36,60 @@ class ExportWorkflowDialog(StyledDialog):
     ):
         super().__init__(
             "Export Workflow",
-            "Exports workflow.png, workflow.pdf, prompt.md, and labels.jsonl (never overwrites earlier exports)",
+            "Exports workflow.png, workflow.pdf, workflow.json, prompt.md, and labels.jsonl",
             "folder-output",
             parent=parent,
         )
         self.missing_count = int(missing_count)
         self.offline_count = int(offline_count)
+
+        sec_out, out_l = make_section("folder-output", "Output")
         form = QFormLayout()
-        form.setSpacing(8)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.name_edit = QLineEdit(default_name or "Workflow")
         self.name_edit.setPlaceholderText("Bundle name…")
-        form.addRow("Name", self.name_edit)
+        form.addRow(field_label("tag", "Name", "Folder name created inside your output folder"), self.name_edit)
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(6)
         self.dir_edit = QLineEdit(default_dir or "")
         self.dir_edit.setPlaceholderText("Output folder…")
         dir_row.addWidget(self.dir_edit, 1)
-        browse_btn = make_action_button("Browse…", "folder-open")
+        browse_btn = make_action_button("Browse…", "folder-open", tooltip="Choose output folder")
         browse_btn.clicked.connect(self._browse)
         dir_row.addWidget(browse_btn)
-        form.addRow("Save to", dir_row)
-        self.body_layout.addLayout(form)
+        form.addRow(field_label("folder", "Save to", "Where the workflow bundle folder will be saved"), dir_row)
+        out_l.addLayout(form)
+        self.body_layout.addWidget(sec_out)
 
-        self.rb_refs = QRadioButton("References — keep original file paths (no files copied)")
+        sec_mode, mode_l = make_section("layers", "Export Mode")
+        self.rb_refs = QRadioButton("References (paths only)")
         self.rb_refs.setChecked(True)
+        refs_desc = QLabel("Keeps original file paths — fast, no design files copied.")
+        refs_desc.setObjectName("dlgMuted")
+        refs_desc.setWordWrap(True)
+        refs_desc.setContentsMargins(22, 0, 0, 4)
         size_txt = format_bytes(total_bytes)
-        self.rb_res = QRadioButton(
-            f"Resources — copy {file_count} file(s) ({size_txt}) into resources/ (portable, relative paths only)"
-        )
-        self.body_layout.addWidget(self.rb_refs)
-        self.body_layout.addWidget(self.rb_res)
+        self.rb_res = QRadioButton(f"Resources (portable copy · {file_count} file(s), {size_txt})")
+        res_desc = QLabel("Copies files into resources/ using relative paths so the bundle can be moved.")
+        res_desc.setObjectName("dlgMuted")
+        res_desc.setWordWrap(True)
+        res_desc.setContentsMargins(22, 0, 0, 0)
+        mode_l.addWidget(self.rb_refs)
+        mode_l.addWidget(refs_desc)
+        mode_l.addWidget(self.rb_res)
+        mode_l.addWidget(res_desc)
+        self.body_layout.addWidget(sec_mode)
 
-        safety_lbl = QLabel("Copy-only · Never overwrites")
-        safety_lbl.setToolTip("Original files are never modified, and earlier exports are never overwritten.")
-        safety_lbl.setObjectName("dlgSubtitle")
-        safety_lbl.setWordWrap(True)
-        self.body_layout.addWidget(safety_lbl)
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        eff = "light" if (isinstance(app, QApplication) and app.palette().window().color().lightness() > 140) else "dark"
+        c = theme_colors(resolve_theme("light" if eff == "light" else "dark_modern"))
 
         self.missing_warn_lbl: QLabel | None = None
         if self.missing_count > 0:
@@ -85,20 +102,17 @@ class ExportWorkflowDialog(StyledDialog):
 
         self.offline_warn_lbl: QLabel | None = None
         if self.offline_count > 0:
-            from PySide6.QtWidgets import QApplication
-            app = QApplication.instance()
-            eff = "light" if (isinstance(app, QApplication) and app.palette().window().color().lightness() > 140) else "dark"
-            c = theme_colors(resolve_theme("light" if eff == "light" else "dark_modern"))
             self.offline_warn_lbl = QLabel(
                 f"Offline SMB: {self.offline_count} network file(s) unreachable (drive may be disconnected) — skipped cleanly."
             )
             self.offline_warn_lbl.setWordWrap(True)
             self.offline_warn_lbl.setStyleSheet(
                 f"background: {c['wf_banner_found_bg']}; color: {c['wf_banner_found_fg']}; "
-                f"border: 1px solid {c['wf_banner_found_border']}; border-radius: 6px; padding: 6px 8px; font-size: 8.2pt;"
+                f"border: 1px solid {c['wf_banner_found_border']}; border-radius: 6px; padding: 8px 11px; font-size: 8.6pt;"
             )
             self.body_layout.addWidget(self.offline_warn_lbl)
 
+        self.set_footer_hint("Copy-only · Never overwrites earlier exports", "circle-check", c["saved_fg"])
         cancel_btn = make_action_button("Cancel", "x")
         cancel_btn.clicked.connect(self.reject)
         self.export_btn = make_action_button("Export Workflow", "check", primary=True, default=True)
@@ -106,8 +120,7 @@ class ExportWorkflowDialog(StyledDialog):
         self.footer_layout.addStretch(1)
         self.footer_layout.addWidget(cancel_btn)
         self.footer_layout.addWidget(self.export_btn)
-        extra_h = (36 if self.missing_count > 0 else 0) + (42 if self.offline_count > 0 else 0)
-        self.set_preferred_size(560, 310 + extra_h)
+        self.set_preferred_size(600, None)
 
     def _browse(self) -> None:
         picked = QFileDialog.getExistingDirectory(self, "Choose Workflow Export Folder", self.dir_edit.text())

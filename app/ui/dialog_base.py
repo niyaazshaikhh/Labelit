@@ -112,8 +112,8 @@ def make_section(icon_name: str, title: str, *, tooltip: str = "") -> tuple[QFra
     box = QFrame()
     box.setObjectName("dlgSection")
     lay = QVBoxLayout(box)
-    lay.setContentsMargins(12, 10, 12, 10)
-    lay.setSpacing(8)
+    lay.setContentsMargins(14, 12, 14, 12)
+    lay.setSpacing(9)
     hdr = QHBoxLayout()
     hdr.setSpacing(6)
     if icon_name:
@@ -245,8 +245,8 @@ class StyledDialog(QDialog):
         body_widget = QWidget()
         self._body_widget = body_widget
         self.body_layout = QVBoxLayout(body_widget)
-        self.body_layout.setContentsMargins(16, 14, 16, 14)
-        self.body_layout.setSpacing(10)
+        self.body_layout.setContentsMargins(18, 16, 18, 16)
+        self.body_layout.setSpacing(12)
 
         if scrollable_body:
             scroll = QScrollArea()
@@ -260,7 +260,7 @@ class StyledDialog(QDialog):
         self.footer_frame = QFrame()
         self.footer_frame.setObjectName("dlgFooter")
         self.footer_layout = QHBoxLayout(self.footer_frame)
-        self.footer_layout.setContentsMargins(16, 10, 16, 10)
+        self.footer_layout.setContentsMargins(18, 11, 18, 11)
         self.footer_layout.setSpacing(8)
         self.footer_frame.setVisible(footer_visible)
         root.addWidget(self.footer_frame)
