@@ -3674,8 +3674,8 @@ class WorkspacePane(QWidget):
         return len(removed_snaps)
 
     def _activate_focused_or_selected(self) -> None:
+        from app.services.file_adapters import is_editable_image
         from app.services.filesystem import (
-            RASTER_PREVIEW_EXTENSIONS,
             open_in_coreldraw,
             open_in_default_app,
         )
@@ -3693,7 +3693,7 @@ class WorkspacePane(QWidget):
                     self.item_edit_requested.emit("screenshot", str(it["item_id"]))
                     return
                 rp = str((it.get("record") or {}).get("resolved_path") or "")
-                if rp and Path(rp).suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
+                if rp and is_editable_image(rp):
                     self.item_edit_requested.emit("file", str(it["item_id"]))
                     return
         file_paths: list[Path] = []
@@ -3884,7 +3884,7 @@ class WorkspacePane(QWidget):
 
     def _build_card_context_menu(self, row_id: str, item_type: str, item_id: str) -> tuple[QMenu, dict]:
         """Build full capability-guarded reference-only context menu (zero disk delete actions!)."""
-        from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS
+        from app.services.file_adapters import is_editable_image
 
         if row_id not in self._selected_row_ids:
             self._selected_row_ids = {row_id}
@@ -3904,7 +3904,7 @@ class WorkspacePane(QWidget):
         if sel_count == 1 and item_type == "file":
             rec = self.store.get_file_record(item_id)
             is_single_image_file = bool(
-                rec and Path(rec["resolved_path"]).suffix.lower() in RASTER_PREVIEW_EXTENSIONS
+                rec and is_editable_image(rec["resolved_path"])
             )
 
         if sel_count == 1 and item_type == "screenshot":

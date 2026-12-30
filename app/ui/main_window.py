@@ -54,7 +54,8 @@ from app import __version__
 from app.config import AppConfig
 from app.db.store import LINK_TYPE_LABELS, DataStore
 from app.services.corel_preview import CorelPreviewService
-from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, format_size, open_in_coreldraw, open_in_default_app
+from app.services.file_adapters import get_adapter, is_editable_image
+from app.services.filesystem import format_size, open_in_coreldraw, open_in_default_app
 from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
 from app.ui.shortcuts import effective_shortcut, normalize_key_seq
 from app.services.thumbnails import ThumbnailService
@@ -1708,7 +1709,7 @@ class MainWindow(QMainWindow):
         target_file = self._selected_file_for_menu()
         has_file = target_file is not None
         is_cdr = bool(target_file is not None and target_file.suffix.lower() == ".cdr")
-        is_img = bool(target_file is not None and target_file.suffix.lower() in RASTER_PREVIEW_EXTENSIONS)
+        is_img = bool(target_file is not None and is_editable_image(target_file))
         ws_id = self.workspace.active_workspace_id()
         editing_img = self.is_editor_active()
         wf_active = self.is_workflow_active()
@@ -2216,11 +2217,11 @@ class MainWindow(QMainWindow):
         target = self._selected_file_for_menu()
         if target is None:
             return
-        if target.suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
+        if is_editable_image(target):
             rec = self.store.get_or_register_file(target)
             self._open_image_editor("file", str(rec["id"]))
             return
-        _ok, msg = open_in_default_app(target)
+        _ok, msg = get_adapter(target).open_external(target)
         self._show_temp_message(msg)
 
     def _open_output_folder(self) -> None:
@@ -3472,7 +3473,7 @@ class MainWindow(QMainWindow):
         if not rec:
             return
         fpath = Path(rec["resolved_path"])
-        if fpath.suffix.lower() not in RASTER_PREVIEW_EXTENSIONS:
+        if not is_editable_image(fpath):
             self._show_temp_message("Double-click a screenshot or image file (PNG/JPG/BMP/TIFF/WEBP) to edit.")
             return
         if not fpath.is_file():

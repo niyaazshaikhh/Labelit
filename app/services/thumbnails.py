@@ -11,12 +11,7 @@ from PySide6.QtCore import QBuffer, QIODevice, QObject, QRunnable, QSize, Qt, QT
 from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPixmap, QPixmapCache, QPen
 from PySide6.QtSvg import QSvgRenderer
 
-from app.services.cdr_format import extract_cdr_thumbnail
-from app.services.filesystem import (
-    CDR_EXTENSIONS,
-    RASTER_PREVIEW_EXTENSIONS,
-    SVG_EXTENSIONS,
-)
+from app.services.file_adapters import get_adapter, supports_thumbnail
 from app.services.win_icons import WindowsIconService
 from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
 
@@ -180,49 +175,21 @@ def load_or_generate_thumbnail(
     key = _cache_key(path, size)
     cached_png = cache_dir / f"{key}.png"
 
-    if ext in CDR_EXTENSIONS:
-        if cached_png.is_file():
-            try:
-                return None, cached_png.read_bytes()
-            except OSError:
-                pass
-        fmt, png = extract_cdr_thumbnail(path, max_size=size)
-        if png:
-            try:
-                cached_png.write_bytes(png)
-            except OSError:
-                pass
-        return fmt, png
-
-    if ext in RASTER_PREVIEW_EXTENSIONS:
-        if cached_png.is_file():
-            try:
-                return None, cached_png.read_bytes()
-            except OSError:
-                pass
-        png = _render_raster_bytes(path, size)
-        if png:
-            try:
-                cached_png.write_bytes(png)
-            except OSError:
-                pass
-        return None, png
-
-    if ext in SVG_EXTENSIONS:
-        if cached_png.is_file():
-            try:
-                return None, cached_png.read_bytes()
-            except OSError:
-                pass
-        png = _render_svg_bytes(path, size)
-        if png:
-            try:
-                cached_png.write_bytes(png)
-            except OSError:
-                pass
-        return None, png
-
-    return None, None
+    adapter = get_adapter(ext)
+    if not adapter.supports_thumbnail:
+        return None, None
+    if cached_png.is_file():
+        try:
+            return None, cached_png.read_bytes()
+        except OSError:
+            pass
+    fmt, png = adapter.thumbnail(path, size=size)
+    if png:
+        try:
+            cached_png.write_bytes(png)
+        except OSError:
+            pass
+    return fmt, png
 
 
 class _ThumbnailSignals(QObject):
@@ -300,7 +267,7 @@ class ThumbnailService(QObject):
             self._mem_cache[key] = self._mem_cache.pop(key)  # LRU touch
             return cached
         ext = path.suffix.lower()
-        if enqueue and key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+        if enqueue and key not in self._pending and supports_thumbnail(ext):
             self._pending.add(key)
             task = _ThumbnailTask(
                 self._generation, self._current_generation, path, self.cache_dir, max(128, size), self._signals
@@ -314,7 +281,7 @@ class ThumbnailService(QObject):
         if key in self._mem_cache or key in self._pending:
             return False
         ext = path.suffix.lower()
-        if ext not in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+        if not supports_thumbnail(ext):
             return False
         self._pending.add(key)
         task = _ThumbnailTask(
@@ -335,7 +302,7 @@ class ThumbnailService(QObject):
             if not pix.isNull():
                 return pix
         ext = path.suffix.lower()
-        if key not in self._pending and ext in CDR_EXTENSIONS | RASTER_PREVIEW_EXTENSIONS | SVG_EXTENSIONS:
+        if key not in self._pending and supports_thumbnail(ext):
             self._pending.add(key)
             target = max(128, min(256, max(max_size.width(), max_size.height())))
             task = _ThumbnailTask(
