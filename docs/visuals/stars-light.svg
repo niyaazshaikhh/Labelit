@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 176" width="1080" height="176" role="img" aria-label="1 star on 2026-12-30 UTC">
+  <title>1 star on 2026-12-30 UTC</title>
+  <defs>
+    <linearGradient id="areaLight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="1078.5" height="174.5" rx="16" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+  <path d="M55 44L62 59L79 61L66 73L69 90L55 82L40 90L43 73L31 61L48 59Z" fill="#d97706"/>
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Arial, sans-serif">
+    <text x="96" y="81" font-weight="700" font-size="38" fill="#1f2328">1 star</text>
+    <text x="34" y="122" font-size="16" fill="#57606a">Updated 2026-12-30 UTC</text>
+    <text x="34" y="144" font-size="13" fill="#57606a">Auto-updated on star &amp; daily</text>
+    <path d="M320 122H1020" stroke="#d8dee4" stroke-width="1" fill="none"/>
+    <path d="M320 32H1020" stroke="#d8dee4" stroke-width="1" fill="none"/>
+    <g fill="#57606a" font-size="15">
+      <text x="304" y="127" text-anchor="end">0</text>
+      <text x="304" y="37" text-anchor="end">1</text>
+      <text x="320" y="150">2026-12-30</text>
+      
+      <text x="1020" y="150" text-anchor="end">Today</text>
+    </g>
+    <polygon points="320,122 320,32 1020,32 1020,122" fill="url(#areaLight)"/>
+    <polyline points="320,32 1020,32" stroke="#d97706" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    <circle cx="1020" cy="32" r="6.5" fill="#d97706" stroke="#f6f8fa" stroke-width="2.5"/>
+  </g>
+</svg>

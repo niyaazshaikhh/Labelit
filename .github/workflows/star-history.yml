@@ -1,0 +1,48 @@
+name: Update Star History
+
+on:
+  watch:
+    types: [started]
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: star-history
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Refresh star history CSV and SVG charts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 scripts/star_history.py
+
+      - name: Commit updated charts if changed
+        run: |
+          if git diff --quiet -- docs/visuals/stars.csv docs/visuals/stars.svg docs/visuals/stars-light.svg; then
+            echo "Star history is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/visuals/stars.csv docs/visuals/stars.svg docs/visuals/stars-light.svg
+          git commit -m "Update star history chart [skip ci]"
+          git push

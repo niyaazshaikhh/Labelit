@@ -85,6 +85,12 @@ Labelit stores notes and marks separately from your originals. You can reopen a 
 
 ## Star history
 
-[![Labelit star counts by date. Open the live stargazers list on GitHub.](docs/visuals/stars.svg)](https://github.com/niyaazshaikhh/Labelit/stargazers)
+<a href="https://github.com/niyaazshaikhh/Labelit/stargazers">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/visuals/stars.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/visuals/stars-light.svg" />
+    <img alt="Labelit star history chart" src="docs/visuals/stars.svg" width="100%" />
+  </picture>
+</a>
 
-[Live stargazers](https://github.com/niyaazshaikhh/Labelit/stargazers) · [Recorded counts](docs/visuals/stars.csv)
+<sub>Automatically updated on every star and daily at 00:00 UTC · <a href="https://github.com/niyaazshaikhh/Labelit/stargazers">Live stargazers</a> · <a href="docs/visuals/stars.csv">History CSV</a></sub>
