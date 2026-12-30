@@ -1427,32 +1427,91 @@ class MainWindow(QMainWindow):
         self.act_select_all.setEnabled(in_text or wf_active or (self.center_stack.currentIndex() == 0))
 
     def _update_view_menu_state(self) -> None:
-        self.act_view_list.setChecked(self.explorer.view_mode == "list")
-        self.act_view_thumbs.setChecked(self.explorer.view_mode == "grid")
+        from app.ui.theme import resolve_theme, theme_colors
+
+        eff = resolve_theme(self.config.theme)
+        c = theme_colors(eff)
+        accent = c["link_fg"]
+        muted = c["muted"]
+
+        wf_active = self.is_workflow_active()
+        img_active = self.is_editor_active()
+        editing = wf_active or img_active
+        on_files = not editing and self.center_stack.currentIndex() == 0
+
+        # View mode (List / Thumbnails) + active accent icon
+        is_list = self.explorer.view_mode == "list"
+        self.act_view_list.setChecked(is_list)
+        self.act_view_thumbs.setChecked(not is_list)
+        self.act_view_list.setText("✓ List" if (on_files and is_list) else "List")
+        self.act_view_thumbs.setText("✓ Thumbnails" if (on_files and not is_list) else "Thumbnails")
+        self.act_view_list.setIcon(lucide_icon("list", color=accent if (on_files and is_list) else muted, size=15))
+        self.act_view_thumbs.setIcon(lucide_icon("layout-grid", color=accent if (on_files and not is_list) else muted, size=15))
+        self.act_view_list.setEnabled(not editing)
+        self.act_view_thumbs.setEnabled(not editing)
+        self.menu_sort.setEnabled(on_files)
+        self.act_refresh.setEnabled(not img_active)
+
+        # Hidden files toggle (verb updates dynamically so state is clear even with icon)
+        show_hid = self.explorer.show_hidden_items()
         self.act_show_hidden.blockSignals(True)
-        self.act_show_hidden.setChecked(self.explorer.show_hidden_items())
+        self.act_show_hidden.setChecked(show_hid)
+        self.act_show_hidden.setText("Hide Hidden Items" if show_hid else "Show Hidden Items")
+        self.act_show_hidden.setEnabled(on_files)
         self.act_show_hidden.blockSignals(False)
-        editing = self.is_editor_active() or self.is_workflow_active()
-        # Context-aware zoom stays available everywhere (image, thumbnails, or whole UI)
+
+        # Context-aware Zoom labels (reflect exact active target & live scale)
         self.act_zoom_in.setEnabled(True)
         self.act_zoom_out.setEnabled(True)
         self.act_zoom_fit.setEnabled(True)
-        self.act_toggle_folders.blockSignals(True)
-        self.act_toggle_workspace.blockSignals(True)
-        self.act_toggle_labels.blockSignals(True)
-        self.act_toggle_folders.setChecked(self.left_panel.isVisible())
-        self.act_toggle_workspace.setChecked(self.workspace.isVisible())
-        self.act_toggle_labels.setChecked(self.right_panel.isVisible())
-        self.act_toggle_folders.setEnabled(not editing)
-        self.act_toggle_workspace.setEnabled(not editing)
-        self.act_toggle_labels.setEnabled(not editing)
-        self.act_toggle_folders.blockSignals(False)
-        self.act_toggle_workspace.blockSignals(False)
-        self.act_toggle_labels.blockSignals(False)
+        if wf_active:
+            self.act_zoom_in.setText("Zoom In (Canvas)")
+            self.act_zoom_out.setText("Zoom Out (Canvas)")
+            self.act_zoom_fit.setText("Fit Workflow")
+        elif img_active:
+            self.act_zoom_in.setText("Zoom In (Image)")
+            self.act_zoom_out.setText("Zoom Out (Image)")
+            self.act_zoom_fit.setText("Fit Image")
+        else:
+            self.act_zoom_in.setText("Zoom In")
+            self.act_zoom_out.setText("Zoom Out")
+            scale = float(getattr(self.explorer, "thumb_scale", lambda: 1.0)())
+            pct = int(round(scale * 100))
+            self.act_zoom_fit.setText(f"Zoom Reset ({pct}%)" if pct != 100 else "Zoom Reset / Fit")
+
+        # Panel toggles (dynamic Show / Hide labels + active accent icon)
+        f_vis = not self.left_panel.isHidden()
+        w_vis = not self.workspace.isHidden()
+        l_vis = not self.right_panel.isHidden()
+        for act, vis, icon_name, label in (
+            (self.act_toggle_folders, f_vis, "panel-left", "Folders Panel"),
+            (self.act_toggle_workspace, w_vis, "panel-bottom", "Workspace Panel"),
+            (self.act_toggle_labels, l_vis, "panel-right", "Labels Panel"),
+        ):
+            act.blockSignals(True)
+            act.setChecked(vis)
+            act.setText(f"Hide {label}" if vis else f"Show {label}")
+            act.setIcon(lucide_icon(icon_name, color=accent if (vis and not editing) else muted, size=15))
+            act.setEnabled(not editing)
+            act.blockSignals(False)
+
+        # Home Layout only needed when something is hidden or away from Files view
+        all_vis = f_vis and w_vis and l_vis
+        self.act_home_layout.setEnabled(editing or not on_files or not all_vis)
+
+        # Theme submenu reflects active choice right on its label
         cur_theme = self.config.theme or "dark_modern"
+        theme_names = {"dark_modern": "Dark Modern", "system": "System", "light": "Light"}
+        self.menu_theme.setTitle(f"Theme ({theme_names.get(cur_theme, 'Dark Modern')})")
         for mode, act in self.theme_actions.items():
             act.setChecked(mode == cur_theme)
-        self.act_fullscreen.setChecked(self.isFullScreen())
+
+        is_fs = self.isFullScreen()
+        self.act_fullscreen.setChecked(is_fs)
+        self.act_fullscreen.setText("Exit Full Screen" if is_fs else "Full Screen")
+        self.act_fullscreen.setIcon(
+            lucide_icon("minimize-2" if is_fs else "maximize-2", color=accent if is_fs else muted, size=15)
+        )
 
     def _update_go_menu_state(self) -> None:
         self.act_go_back.setEnabled(

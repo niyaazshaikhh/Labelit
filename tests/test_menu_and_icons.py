@@ -63,11 +63,38 @@ def test_standard_menu_bar_and_no_toolbar_or_bottom_more_settings(tmp_path: Path
     win._update_file_menu_state()
     assert win.act_save_prompt.isEnabled()
 
-    # Check panel toggle actions hide/show cleanly
+    # Check panel toggle actions hide/show cleanly + dynamic View menu labels & states
+    win._update_view_menu_state()
+    assert win.act_toggle_folders.text() == "Hide Folders Panel"
+    assert win.act_home_layout.isEnabled() is False
+    assert "Dark Modern" in win.menu_theme.title()
+
     win.act_toggle_folders.setChecked(False)
     assert win.left_panel.isHidden()
+    win._update_view_menu_state()
+    assert win.act_toggle_folders.text() == "Show Folders Panel"
+    assert win.act_home_layout.isEnabled() is True
+
     win.act_toggle_folders.setChecked(True)
     assert not win.left_panel.isHidden()
+
+    # Switching view mode updates ✓ marker cleanly
+    win.explorer.set_view_mode("list")
+    win._update_view_menu_state()
+    assert win.act_view_list.text().startswith("✓")
+    assert not win.act_view_thumbs.text().startswith("✓")
+
+    # Entering Workflow Canvas updates Zoom labels & disables List/Thumbnails/Sort
+    win._open_workflow_canvas()
+    app.processEvents()
+    win._update_view_menu_state()
+    assert "Canvas" in win.act_zoom_in.text()
+    assert win.act_zoom_fit.text() == "Fit Workflow"
+    assert win.act_view_list.isEnabled() is False
+    assert win.menu_sort.isEnabled() is False
+    assert win.act_home_layout.isEnabled() is True
+    win.return_to_files()
+    app.processEvents()
 
     win.close()
     app.processEvents()
