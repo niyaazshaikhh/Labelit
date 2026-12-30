@@ -484,7 +484,7 @@ class InspectorPane(QWidget):
         self.preview_retry_btn.setStyleSheet(
             f"QPushButton {{ font-size: 7.5pt; font-weight: 600; color: {c['dlg_warn_fg']}; "
             f"background-color: {c['dlg_warn_bg']}; border: 1px solid {c['dlg_warn_border']}; "
-            "border-radius: 4px; padding: 2px 8px; }}"
+            "border-radius: 4px; padding: 2px 8px; }"
             f"QPushButton:hover {{ background-color: {c['hover_bg']}; color: {c['text_strong']}; }}"
         )
 

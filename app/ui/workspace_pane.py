@@ -2109,7 +2109,7 @@ class WorkspacePane(QWidget):
         if on:
             self.cards_scroll.setStyleSheet(
                 f"QScrollArea {{ border: 2px solid {accent}; border-radius: 6px; "
-                "background-color: rgba(0, 120, 212, 0.06); }}"
+                "background-color: rgba(0, 120, 212, 15); }"
             )
             self._drop_banner.setText(
                 f"+ Add reference to {self.active_workspace_name()} — originals untouched"

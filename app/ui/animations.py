@@ -117,6 +117,13 @@ def is_animating(widget: QWidget, slot: str | None = None) -> bool:
     return any(k[0] == wid and (slot is None or k[1] == slot) for k in _active_anims)
 
 
+def _has_descendant_effect(widget: QWidget) -> bool:
+    for child in widget.findChildren(QWidget):
+        if child.graphicsEffect() is not None:
+            return True
+    return False
+
+
 def animate_opacity(
     widget: QWidget,
     start: float,
@@ -129,7 +136,9 @@ def animate_opacity(
     """Smooth calm opacity transition; removes QGraphicsOpacityEffect when finished for crisp text."""
     dur = anim_duration(duration_ms, allow_in_reduced=True)
     cancel_animation(widget, "opacity")
-    if dur <= 0:
+    # Never nest a QGraphicsOpacityEffect over a widget whose descendant already owns one
+    # (triggers Qt 'QPainter::begin: A paint device can only be painted by one painter at a time').
+    if dur <= 0 or _has_descendant_effect(widget):
         if clear_effect_on_finish:
             widget.setGraphicsEffect(None)
         if on_finished is not None:
