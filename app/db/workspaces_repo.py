@@ -871,6 +871,15 @@ class WorkspacesMixin:
             return cur.rowcount > 0
         return False
 
+    def count_workspace_items(self, workspace_id: str | None = None) -> int:
+        """Fast indexed count of items in a workspace (no record loading or JSON decode)."""
+        target_ws = workspace_id or self.get_active_workspace_id()
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM workspace_items WHERE workspace_id = ?",
+            (target_ws,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def list_workspace_items(self, workspace_id: str | None = None) -> list[dict[str, Any]]:
         target_ws = workspace_id or self.get_active_workspace_id()
         rows = self.conn.execute(

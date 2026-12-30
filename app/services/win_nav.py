@@ -176,11 +176,25 @@ def is_protected_system_path(path_str: str | Path) -> bool:
     return False
 
 
-def get_network_drive_roots() -> set[str]:
-    """Return lowercase normalized drive roots (e.g. {'w:\\', 'x:\\'}) that are DRIVE_REMOTE."""
+_NET_ROOTS_CACHE: tuple[float, set[str]] | None = None
+_NET_ROOTS_TTL_S = 5.0
+
+
+def get_network_drive_roots(*, force_refresh: bool = False) -> set[str]:
+    """Return lowercase normalized drive roots (e.g. {'w:\\', 'x:\\'}) that are DRIVE_REMOTE.
+
+    Cached briefly (5s) so panes/dialogs opening together don't re-probe all 26 drive letters.
+    """
+    global _NET_ROOTS_CACHE
+    now = time.monotonic()
+    if not force_refresh and _NET_ROOTS_CACHE is not None:
+        ts, cached = _NET_ROOTS_CACHE
+        if (now - ts) < _NET_ROOTS_TTL_S:
+            return set(cached)
     roots: set[str] = set()
     if sys.platform != "win32":
-        return roots
+        _NET_ROOTS_CACHE = (now, roots)
+        return set(roots)
     try:
         kernel32 = ctypes.windll.kernel32
         mask = kernel32.GetLogicalDrives()
@@ -191,7 +205,8 @@ def get_network_drive_roots() -> set[str]:
                     roots.add(os.path.normcase(root))
     except Exception:
         pass
-    return roots
+    _NET_ROOTS_CACHE = (now, roots)
+    return set(roots)
 
 
 def _run_cancellable(

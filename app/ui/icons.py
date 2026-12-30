@@ -106,8 +106,7 @@ def set_default_icon_color(hex_color: str) -> None:
     _DEFAULT_COLOR = hex_color
 
 
-def _render_svg(svg_bytes: bytes, size: int, dpr: float) -> QPixmap:
-    renderer = QSvgRenderer(QByteArray(svg_bytes))
+def _render_with_renderer(renderer: QSvgRenderer, size: int, dpr: float) -> QPixmap:
     px = max(8, int(round(size * dpr)))
     pix = QPixmap(px, px)
     pix.fill(Qt.GlobalColor.transparent)
@@ -118,6 +117,10 @@ def _render_svg(svg_bytes: bytes, size: int, dpr: float) -> QPixmap:
         painter.end()
     pix.setDevicePixelRatio(dpr)
     return pix
+
+
+def _render_svg(svg_bytes: bytes, size: int, dpr: float) -> QPixmap:
+    return _render_with_renderer(QSvgRenderer(QByteArray(svg_bytes)), size, dpr)
 
 
 def lucide_icon(name: str, *, color: str | None = None, size: int = 16) -> QIcon:
@@ -135,9 +138,11 @@ def lucide_icon(name: str, *, color: str | None = None, size: int = 16) -> QIcon
         return icon
 
     colored = raw.replace("currentColor", fg).encode("utf-8")
+    # Parse the SVG XML once and paint both 1x and 2x pixmaps with the same renderer
+    renderer = QSvgRenderer(QByteArray(colored))
     icon = QIcon()
-    icon.addPixmap(_render_svg(colored, size, 1.0))
-    icon.addPixmap(_render_svg(colored, size, 2.0))
+    icon.addPixmap(_render_with_renderer(renderer, size, 1.0))
+    icon.addPixmap(_render_with_renderer(renderer, size, 2.0))
     _ICON_CACHE[key] = icon
     return icon
 

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtWidgets import QAbstractButton, QApplication, QProxyStyle, QStyle, QWidget
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QWidget
 
 TOOLTIP_DELAY_MS = 1000
+_SH_WAKEUP = QStyle.StyleHint.SH_ToolTip_WakeUpDelay
+_SH_FALLASLEEP = QStyle.StyleHint.SH_ToolTip_FallAsleepDelay
+_EV_CHILD_ADDED = QEvent.Type.ChildAdded
+_WA_ALWAYS_TIPS = Qt.WidgetAttribute.WA_AlwaysShowToolTips
 
 
 class TooltipDelayStyle(QProxyStyle):
     """Ensure hover tooltips wake up after ~1 second consistently across the app."""
 
     def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802
-        if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+        if hint == _SH_WAKEUP:
             return TOOLTIP_DELAY_MS
-        if hint == QStyle.StyleHint.SH_ToolTip_FallAsleepDelay:
+        if hint == _SH_FALLASLEEP:
             return 2000
         return super().styleHint(hint, option, widget, returnData)
 
@@ -23,12 +27,10 @@ class AlwaysToolTipFilter(QObject):
     """Ensure newly added buttons/icons keep showing tooltips even when greyed out."""
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.ChildAdded:
-            child = getattr(event, "child", lambda: None)()
-            if isinstance(child, QAbstractButton):
-                child.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
-            elif isinstance(child, QWidget):
-                child.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
+        if event.type() == _EV_CHILD_ADDED:
+            child = event.child()
+            if isinstance(child, QWidget):
+                child.setAttribute(_WA_ALWAYS_TIPS, True)
         return False
 
 

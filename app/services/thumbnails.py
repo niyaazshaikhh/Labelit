@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, QObject, QRunnable, QSize, Qt, QThreadPool, Signal
@@ -85,12 +86,20 @@ def make_badge_pixmap(ext: str, size: int = 128, subtitle: str = "") -> QPixmap:
     return pix
 
 
+_ENSURED_CACHE_DIRS: set[str] = set()
+
+
+def _norm_path_key(path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 def _cache_key(path: Path, size: int) -> str:
+    norm = _norm_path_key(path)
     try:
-        st = path.stat()
-        raw = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{size}"
+        st = os.stat(norm)
+        raw = f"{norm}|{st.st_size}|{st.st_mtime_ns}|{size}"
     except OSError:
-        raw = f"{path}|{size}"
+        raw = f"{norm}|{size}"
     return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 
@@ -164,7 +173,10 @@ def load_or_generate_thumbnail(
     Reads original file strictly read-only.
     """
     ext = path.suffix.lower()
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_key_dir = str(cache_dir)
+    if cache_key_dir not in _ENSURED_CACHE_DIRS:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _ENSURED_CACHE_DIRS.add(cache_key_dir)
     key = _cache_key(path, size)
     cached_png = cache_dir / f"{key}.png"
 
@@ -282,7 +294,7 @@ class ThumbnailService(QObject):
 
     def icon_for(self, path: Path, size: int = 128, *, enqueue: bool = True) -> QIcon:
         """Return cached thumbnail immediately, else instant Windows icon (ZERO network I/O on UI thread)."""
-        key = str(path)
+        key = _norm_path_key(path)
         cached = self._mem_cache.get(key)
         if cached is not None:
             self._mem_cache[key] = self._mem_cache.pop(key)  # LRU touch
@@ -298,7 +310,7 @@ class ThumbnailService(QObject):
 
     def request_thumbnail(self, path: Path, size: int = 128) -> bool:
         """Queue background thumbnail extraction if supported and not yet cached/pending."""
-        key = str(path)
+        key = _norm_path_key(path)
         if key in self._mem_cache or key in self._pending:
             return False
         ext = path.suffix.lower()
@@ -316,7 +328,7 @@ class ThumbnailService(QObject):
 
         Queues background extraction if the file supports previews and isn't cached yet.
         """
-        key = str(path)
+        key = _norm_path_key(path)
         cached = self._mem_cache.get(key)
         if cached is not None:
             pix = cached.pixmap(max_size)
@@ -334,28 +346,29 @@ class ThumbnailService(QObject):
 
     def has_cached_preview(self, path: Path) -> bool:
         """Return True only when a real image/SVG/CDR preview is cached (not a shell icon fallback)."""
-        return str(path) in self._preview_keys
+        return _norm_path_key(path) in self._preview_keys
 
     def _store_mem_cache(self, path_str: str, icon: QIcon, *, is_real_preview: bool = False) -> None:
-        if path_str in self._mem_cache:
+        norm = _norm_path_key(path_str)
+        if norm in self._mem_cache:
             # Refresh LRU position
-            self._mem_cache.pop(path_str, None)
+            self._mem_cache.pop(norm, None)
         elif len(self._mem_cache) >= self._MAX_MEM_CACHE:
             # Evict oldest 100 entries to keep memory strictly bounded
             for old_key in list(self._mem_cache.keys())[:100]:
                 self._mem_cache.pop(old_key, None)
                 self._preview_keys.discard(old_key)
-        self._mem_cache[path_str] = icon
+        self._mem_cache[norm] = icon
         if is_real_preview:
-            self._preview_keys.add(path_str)
+            self._preview_keys.add(norm)
         else:
-            self._preview_keys.discard(path_str)
+            self._preview_keys.discard(norm)
 
     def _on_ready(self, generation: int, path_str: str, cdr_format: str, png_bytes: bytes) -> None:
         # Always clear pending for this key, but ignore stale folder updates
         if generation != self._generation:
             return
-        self._pending.discard(path_str)
+        self._pending.discard(_norm_path_key(path_str))
         if png_bytes:
             pix = QPixmap()
             if pix.loadFromData(png_bytes, "PNG"):

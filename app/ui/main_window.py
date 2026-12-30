@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -53,7 +54,8 @@ from app import __version__
 from app.config import AppConfig
 from app.db.store import LINK_TYPE_LABELS, DataStore
 from app.services.corel_preview import CorelPreviewService
-from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw, open_in_default_app
+from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, format_size, open_in_coreldraw, open_in_default_app
+from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
 from app.ui.shortcuts import effective_shortcut, normalize_key_seq
 from app.services.thumbnails import ThumbnailService
 from app.ui.animations import animate_opacity, cancel_animation, set_animation_mode
@@ -4945,26 +4947,28 @@ class MainWindow(QMainWindow):
             self.status_wf_btn.setVisible(False)
 
     def _update_counts(self, selected: int) -> None:
-        from app.services.filesystem import format_size
-        from app.services.win_nav import is_network_or_unc_path
-
         total = self.explorer.visible_count()
         ws_id = self.workspace.active_workspace_id()
         ws_name = self.workspace.active_workspace_name()
-        ws_count = len(self.store.list_workspace_items(ws_id))
+        ws_count = self.store.count_workspace_items(ws_id)
         size_txt = ""
         if selected > 0 and self.center_stack.currentIndex() == 0:
             sel_paths = self.explorer.selected_file_paths()
             if sel_paths and len(sel_paths) <= 40:
+                net_roots = getattr(self, "_net_roots", None)
+                if net_roots is None:
+                    net_roots = get_network_drive_roots()
+                    self._net_roots = net_roots
                 total_b = 0
                 ok_any = False
                 for p in sel_paths:
-                    if is_network_or_unc_path(str(p)):
+                    if is_network_or_unc_path(str(p), net_roots):
                         ok_any = False
                         break
                     try:
-                        if p.is_file():
-                            total_b += p.stat().st_size
+                        st = os.stat(p)
+                        if stat.S_ISREG(st.st_mode):
+                            total_b += st.st_size
                             ok_any = True
                     except OSError:
                         pass
