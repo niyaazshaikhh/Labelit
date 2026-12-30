@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -60,6 +60,7 @@ class LabelEditorDialog(StyledDialog):
         self._allow_close = False
         self._selected_field_key: str = ""
         self._build_ui()
+        self._install_keyboard_filters()
         self._reload_fields()
         self._reload_list_items()
         self._update_field_button_states()
@@ -219,6 +220,7 @@ class LabelEditorDialog(StyledDialog):
         self.choices_list = QListWidget()
         self.choices_list.currentItemChanged.connect(lambda _c, _p: self._update_choice_button_states())
         self.choices_list.itemSelectionChanged.connect(self._update_choice_button_states)
+        self.choices_list.itemDoubleClicked.connect(lambda _it: self._rename_choice())
         lay.addWidget(self.choices_list, 1)
 
         add_row = QHBoxLayout()
@@ -235,13 +237,27 @@ class LabelEditorDialog(StyledDialog):
         lay.addLayout(add_row)
 
         act_row = QHBoxLayout()
+        self.choice_up_btn = QPushButton()
+        self.choice_up_btn.setObjectName("iconBtn")
+        self.choice_up_btn.setIcon(lucide_icon("arrow-up", size=14))
+        self.choice_up_btn.setToolTip("Move choice up")
+        self.choice_up_btn.clicked.connect(lambda: self._move_choice(-1))
+        self.choice_down_btn = QPushButton()
+        self.choice_down_btn.setObjectName("iconBtn")
+        self.choice_down_btn.setIcon(lucide_icon("arrow-down", size=14))
+        self.choice_down_btn.setToolTip("Move choice down")
+        self.choice_down_btn.clicked.connect(lambda: self._move_choice(1))
         self.choice_ren_btn = QPushButton("Rename")
+        self.choice_ren_btn.setToolTip("Rename selected choice (F2 or double-click)")
         self.choice_ren_btn.clicked.connect(self._rename_choice)
         self.choice_hide_btn = QPushButton("Hide / Show")
         self.choice_hide_btn.clicked.connect(self._toggle_choice_active)
         self.choice_del_btn = QPushButton("Delete")
+        self.choice_del_btn.setToolTip("Delete selected choice (Delete)")
         self.choice_del_btn.setIcon(lucide_icon("trash", size=14))
         self.choice_del_btn.clicked.connect(self._delete_choice)
+        act_row.addWidget(self.choice_up_btn)
+        act_row.addWidget(self.choice_down_btn)
         act_row.addWidget(self.choice_ren_btn)
         act_row.addWidget(self.choice_hide_btn)
         act_row.addWidget(self.choice_del_btn)
@@ -321,11 +337,70 @@ class LabelEditorDialog(StyledDialog):
             self.f_type_combo.setEnabled(False)
 
     def _update_choice_button_states(self) -> None:
-        has_choice = self.choices_list.currentItem() is not None
+        row = self.choices_list.currentRow()
+        count = self.choices_list.count()
+        has_choice = 0 <= row < count and self.choices_list.currentItem() is not None
+        self.choice_up_btn.setEnabled(has_choice and row > 0)
+        self.choice_down_btn.setEnabled(has_choice and row < count - 1)
         self.choice_ren_btn.setEnabled(has_choice)
         self.choice_hide_btn.setEnabled(has_choice)
         self.choice_del_btn.setEnabled(has_choice)
         self.choice_add_btn.setEnabled(bool(self.new_choice_edit.text().strip()))
+
+    def _install_keyboard_filters(self) -> None:
+        for w in (
+            self,
+            self.fields_list,
+            self.choices_list,
+            self.f_label_edit,
+            self.f_type_combo,
+            self.f_visible_chk,
+            self.f_adv_chk,
+            self.f_placeholder_edit,
+            self.f_help_edit,
+            self.f_opts_edit,
+            self.new_choice_edit,
+        ):
+            w.installEventFilter(self)
+
+    def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype == QEvent.Type.ShortcutOverride:
+            key = event.key()
+            mods = event.modifiers()
+            if (
+                key == Qt.Key.Key_S
+                and (mods & Qt.KeyboardModifier.ControlModifier)
+                and not (mods & Qt.KeyboardModifier.AltModifier)
+                and not (mods & Qt.KeyboardModifier.ShiftModifier)
+            ):
+                if self.tabs.currentIndex() == 0:
+                    event.accept()
+                    return True
+        elif etype == QEvent.Type.KeyPress:
+            key = event.key()
+            mods = event.modifiers()
+            has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            has_alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if has_ctrl and not has_alt and not has_shift and key == Qt.Key.Key_S:
+                if self.tabs.currentIndex() == 0:
+                    self._save_current_field()
+                    return True
+            if isinstance(obj, (QLineEdit, QPlainTextEdit)):
+                return super().eventFilter(obj, event)
+            if obj is self.choices_list and not has_ctrl and not has_alt:
+                if key == Qt.Key.Key_F2:
+                    self._rename_choice()
+                    return True
+                if key == Qt.Key.Key_Delete:
+                    self._delete_choice()
+                    return True
+            if obj is self.fields_list and not has_ctrl and not has_alt:
+                if key == Qt.Key.Key_Delete:
+                    self._delete_field()
+                    return True
+        return super().eventFilter(obj, event)
 
     def _confirm_discard_or_save(self, action_label: str = "switching fields") -> bool:
         if not self._field_dirty:
@@ -389,8 +464,14 @@ class LabelEditorDialog(StyledDialog):
             for idx, f in enumerate(fields):
                 vis_tag = "" if f["visible"] else "  [hidden]"
                 kind_tag = "builtin" if f["is_builtin"] else f["field_type"]
-                item = QListWidgetItem(f"{f['label']}  ({kind_tag}){vis_tag}")
+                usage = self.store.count_label_field_usage(f["field_key"])
+                usage_txt = f"{usage} file{'s' if usage != 1 else ''}" if usage > 0 else "unused"
+                item = QListWidgetItem(f"{f['label']}  ({kind_tag})  ·  {usage_txt}{vis_tag}")
                 item.setData(Qt.ItemDataRole.UserRole, f["field_key"])
+                item.setToolTip(
+                    f"{f['label']} ({f['field_key']})\nType: {kind_tag} · Usage: {usage_txt}"
+                    + ("" if f["visible"] else " · Hidden")
+                )
                 self.fields_list.addItem(item)
                 if f["field_key"] == want_key:
                     target_row = idx
@@ -592,24 +673,62 @@ class LabelEditorDialog(StyledDialog):
     def _current_list_kind(self) -> str:
         return str(self.list_kind_combo.currentData() or "status")
 
-    def _reload_list_items(self) -> None:
-        self.choices_list.clear()
+    def _reload_list_items(self, select_key: str = "") -> None:
         kind = self._current_list_kind()
-        for row in self.store.list_choice_items(kind, active_only=False):
-            tag = "" if row["is_active"] else "  [hidden]"
-            it = QListWidgetItem(f"{row['label']}{tag}")
-            it.setData(Qt.ItemDataRole.UserRole, row)
-            self.choices_list.addItem(it)
+        cur_item = self.choices_list.currentItem()
+        want_key = select_key
+        if not want_key and cur_item is not None:
+            cur_row = cur_item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(cur_row, dict) and cur_row.get("list_kind") == kind:
+                want_key = str(cur_row.get("item_key") or "")
+        self.choices_list.blockSignals(True)
+        try:
+            self.choices_list.clear()
+            target_row = -1
+            for idx, row in enumerate(self.store.list_choice_items(kind, active_only=False)):
+                tag = "" if row["is_active"] else "  [hidden]"
+                usage = self.store.count_choice_usage(kind, row["item_key"], row["label"])
+                usage_txt = f"{usage} used" if usage > 0 else "unused"
+                it = QListWidgetItem(f"{row['label']}  ·  {usage_txt}{tag}")
+                it.setData(Qt.ItemDataRole.UserRole, row)
+                it.setToolTip(
+                    f"{row['label']} ({row['item_key']})\nUsage: {usage_txt}"
+                    + ("" if row["is_active"] else " · Hidden")
+                )
+                self.choices_list.addItem(it)
+                if want_key and str(row["item_key"]) == want_key:
+                    target_row = idx
+            if target_row >= 0:
+                self.choices_list.setCurrentRow(target_row)
+        finally:
+            self.choices_list.blockSignals(False)
         self._update_choice_button_states()
+
+    def _move_choice(self, delta: int) -> None:
+        row = self.choices_list.currentRow()
+        count = self.choices_list.count()
+        if row < 0:
+            return
+        new_row = row + delta
+        if new_row < 0 or new_row >= count:
+            return
+        keys = [
+            str(self.choices_list.item(i).data(Qt.ItemDataRole.UserRole)["item_key"])
+            for i in range(count)
+        ]
+        moved_key = keys[row]
+        keys[row], keys[new_row] = keys[new_row], keys[row]
+        self.store.reorder_choice_items(self._current_list_kind(), keys)
+        self._reload_list_items(select_key=moved_key)
 
     def _add_choice(self) -> None:
         name = self.new_choice_edit.text().strip()
         if not name:
             return
         try:
-            self.store.add_choice_item(self._current_list_kind(), name)
+            added = self.store.add_choice_item(self._current_list_kind(), name)
             self.new_choice_edit.clear()
-            self._reload_list_items()
+            self._reload_list_items(select_key=str(added.get("item_key") or ""))
         except Exception as exc:
             show_warning(self, "Could Not Add", str(exc))
 
@@ -625,7 +744,7 @@ class LabelEditorDialog(StyledDialog):
             return
         try:
             self.store.update_choice_item(self._current_list_kind(), row["item_key"], label=new_lbl.strip())
-            self._reload_list_items()
+            self._reload_list_items(select_key=str(row["item_key"]))
         except Exception as exc:
             show_warning(self, "Could Not Rename", str(exc))
 
@@ -637,7 +756,7 @@ class LabelEditorDialog(StyledDialog):
         self.store.update_choice_item(
             self._current_list_kind(), row["item_key"], is_active=not bool(row["is_active"])
         )
-        self._reload_list_items()
+        self._reload_list_items(select_key=str(row["item_key"]))
 
     def _delete_choice(self) -> None:
         it = self.choices_list.currentItem()

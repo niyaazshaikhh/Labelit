@@ -4013,6 +4013,21 @@ class DataStore:
         self.conn.execute("DELETE FROM label_lists WHERE list_kind = ? AND item_key = ?", (list_kind, item_key))
         self.conn.commit()
 
+    def reorder_choice_items(self, list_kind: str, ordered_item_keys: list[str]) -> None:
+        if list_kind == "element_type":
+            for idx, item_key in enumerate(ordered_item_keys):
+                self.conn.execute(
+                    "UPDATE element_types SET sort_order = ? WHERE id = ?",
+                    (idx, int(item_key)),
+                )
+        else:
+            for idx, item_key in enumerate(ordered_item_keys):
+                self.conn.execute(
+                    "UPDATE label_lists SET sort_order = ? WHERE list_kind = ? AND item_key = ?",
+                    (idx, list_kind, str(item_key)),
+                )
+        self.conn.commit()
+
     def _update_fts_for_file(self, file_id: str) -> None:
         if not getattr(self, "_fts_enabled", False):
             return
