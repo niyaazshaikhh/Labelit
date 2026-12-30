@@ -31,6 +31,7 @@ from app.ui.dialog_base import (
     show_warning,
 )
 from app.ui.icons import lucide_icon
+from app.ui.theme import resolve_theme, theme_colors
 
 _LIST_TABS = (
     ("status", "Statuses"),
@@ -53,10 +54,16 @@ class LabelEditorDialog(StyledDialog):
         )
         self.store = store
         self._loading = False
+        self._field_dirty = False
+        self._field_row = -1
+        self._guarding_switch = False
+        self._allow_close = False
         self._selected_field_key: str = ""
         self._build_ui()
         self._reload_fields()
         self._reload_list_items()
+        self._update_field_button_states()
+        self._update_choice_button_states()
 
     def _build_ui(self) -> None:
         self.tabs = QTabWidget()
@@ -96,27 +103,27 @@ class LabelEditorDialog(StyledDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(3)
-        add_btn = QPushButton("Add Field")
-        add_btn.setIcon(lucide_icon("plus", size=14))
-        add_btn.setObjectName("primaryBtn")
-        add_btn.clicked.connect(self._add_field)
-        up_btn = QPushButton()
-        up_btn.setObjectName("iconBtn")
-        up_btn.setIcon(lucide_icon("arrow-up", size=14))
-        up_btn.setToolTip("Move field up")
-        up_btn.clicked.connect(lambda: self._move_field(-1))
-        down_btn = QPushButton()
-        down_btn.setObjectName("iconBtn")
-        down_btn.setIcon(lucide_icon("arrow-down", size=14))
-        down_btn.setToolTip("Move field down")
-        down_btn.clicked.connect(lambda: self._move_field(1))
-        del_btn = QPushButton("Delete")
-        del_btn.setIcon(lucide_icon("trash", size=14))
-        del_btn.clicked.connect(self._delete_field)
-        btn_row.addWidget(add_btn)
-        btn_row.addWidget(up_btn)
-        btn_row.addWidget(down_btn)
-        btn_row.addWidget(del_btn)
+        self.field_add_btn = QPushButton("Add Field")
+        self.field_add_btn.setIcon(lucide_icon("plus", size=14))
+        self.field_add_btn.setObjectName("primaryBtn")
+        self.field_add_btn.clicked.connect(self._add_field)
+        self.field_up_btn = QPushButton()
+        self.field_up_btn.setObjectName("iconBtn")
+        self.field_up_btn.setIcon(lucide_icon("arrow-up", size=14))
+        self.field_up_btn.setToolTip("Move field up")
+        self.field_up_btn.clicked.connect(lambda: self._move_field(-1))
+        self.field_down_btn = QPushButton()
+        self.field_down_btn.setObjectName("iconBtn")
+        self.field_down_btn.setIcon(lucide_icon("arrow-down", size=14))
+        self.field_down_btn.setToolTip("Move field down")
+        self.field_down_btn.clicked.connect(lambda: self._move_field(1))
+        self.field_del_btn = QPushButton("Delete")
+        self.field_del_btn.setIcon(lucide_icon("trash", size=14))
+        self.field_del_btn.clicked.connect(self._delete_field)
+        btn_row.addWidget(self.field_add_btn)
+        btn_row.addWidget(self.field_up_btn)
+        btn_row.addWidget(self.field_down_btn)
+        btn_row.addWidget(self.field_del_btn)
         ll.addLayout(btn_row)
         split.addWidget(left)
 
@@ -132,40 +139,62 @@ class LabelEditorDialog(StyledDialog):
 
         self.f_label_edit = QLineEdit()
         self.f_label_edit.setPlaceholderText("Display label…")
+        self.f_label_edit.textChanged.connect(self._on_label_text_changed)
         rl.addRow("Label:", self.f_label_edit)
+
+        self.f_error_lbl = QLabel("")
+        self.f_error_lbl.setObjectName("fieldErrorLabel")
+        self.f_error_lbl.setWordWrap(True)
+        self.f_error_lbl.setVisible(False)
+        rl.addRow("", self.f_error_lbl)
 
         self.f_type_combo = QComboBox()
         for key, lbl in self.store.FIELD_TYPES:
             self.f_type_combo.addItem(lbl, key)
         self.f_type_combo.currentIndexChanged.connect(self._toggle_options_box)
+        self.f_type_combo.currentIndexChanged.connect(self._mark_field_dirty)
         rl.addRow("Type:", self.f_type_combo)
 
         self.f_visible_chk = QCheckBox("Show in Label panel")
+        self.f_visible_chk.toggled.connect(self._mark_field_dirty)
         rl.addRow("", self.f_visible_chk)
 
         self.f_adv_chk = QCheckBox("Place under 'More fields'")
+        self.f_adv_chk.toggled.connect(self._mark_field_dirty)
         rl.addRow("", self.f_adv_chk)
 
         self.f_placeholder_edit = QLineEdit()
         self.f_placeholder_edit.setPlaceholderText("e.g. Notebook")
         self.f_placeholder_edit.setToolTip("Example text shown inside the field when it is empty")
+        self.f_placeholder_edit.textChanged.connect(self._mark_field_dirty)
         rl.addRow("Example:", self.f_placeholder_edit)
 
         self.f_help_edit = QLineEdit()
         self.f_help_edit.setPlaceholderText("One plain sentence explaining this field…")
         self.f_help_edit.setToolTip("Shown when hovering the field's icon")
+        self.f_help_edit.textChanged.connect(self._mark_field_dirty)
         rl.addRow("Explanation:", self.f_help_edit)
 
         self.f_opts_lbl = QLabel("Choices (one per line):")
         self.f_opts_edit = QPlainTextEdit()
         self.f_opts_edit.setMaximumHeight(130)
         self.f_opts_edit.setPlaceholderText("Option 1\nOption 2\nOption 3")
+        self.f_opts_edit.textChanged.connect(self._mark_field_dirty)
         rl.addRow(self.f_opts_lbl, self.f_opts_edit)
 
-        save_btn = QPushButton("Save Field Changes")
-        save_btn.setObjectName("primaryBtn")
-        save_btn.clicked.connect(self._save_current_field)
-        rl.addRow("", save_btn)
+        save_row = QHBoxLayout()
+        save_row.setContentsMargins(0, 0, 0, 0)
+        save_row.setSpacing(8)
+        self.field_save_btn = QPushButton("Save Field Changes")
+        self.field_save_btn.setObjectName("primaryBtn")
+        self.field_save_btn.clicked.connect(self._save_current_field)
+        save_row.addWidget(self.field_save_btn)
+        self.field_dirty_lbl = QLabel("Unsaved changes")
+        self.field_dirty_lbl.setObjectName("fieldDirtyLabel")
+        self.field_dirty_lbl.setVisible(False)
+        save_row.addWidget(self.field_dirty_lbl)
+        save_row.addStretch(1)
+        rl.addRow("", save_row)
 
         split.addWidget(right)
         split.setSizes([310, 390])
@@ -188,34 +217,165 @@ class LabelEditorDialog(StyledDialog):
         lay.addLayout(top)
 
         self.choices_list = QListWidget()
+        self.choices_list.currentItemChanged.connect(lambda _c, _p: self._update_choice_button_states())
+        self.choices_list.itemSelectionChanged.connect(self._update_choice_button_states)
         lay.addWidget(self.choices_list, 1)
 
         add_row = QHBoxLayout()
         self.new_choice_edit = QLineEdit()
         self.new_choice_edit.setPlaceholderText("New choice name…")
+        self.new_choice_edit.textChanged.connect(lambda _t: self._update_choice_button_states())
         self.new_choice_edit.returnPressed.connect(self._add_choice)
-        add_btn = QPushButton("Add")
-        add_btn.setIcon(lucide_icon("plus", size=14))
-        add_btn.setObjectName("primaryBtn")
-        add_btn.clicked.connect(self._add_choice)
+        self.choice_add_btn = QPushButton("Add")
+        self.choice_add_btn.setIcon(lucide_icon("plus", size=14))
+        self.choice_add_btn.setObjectName("primaryBtn")
+        self.choice_add_btn.clicked.connect(self._add_choice)
         add_row.addWidget(self.new_choice_edit, 1)
-        add_row.addWidget(add_btn)
+        add_row.addWidget(self.choice_add_btn)
         lay.addLayout(add_row)
 
         act_row = QHBoxLayout()
-        ren_btn = QPushButton("Rename")
-        ren_btn.clicked.connect(self._rename_choice)
-        hide_btn = QPushButton("Hide / Show")
-        hide_btn.clicked.connect(self._toggle_choice_active)
-        del_btn = QPushButton("Delete")
-        del_btn.setIcon(lucide_icon("trash", size=14))
-        del_btn.clicked.connect(self._delete_choice)
-        act_row.addWidget(ren_btn)
-        act_row.addWidget(hide_btn)
-        act_row.addWidget(del_btn)
+        self.choice_ren_btn = QPushButton("Rename")
+        self.choice_ren_btn.clicked.connect(self._rename_choice)
+        self.choice_hide_btn = QPushButton("Hide / Show")
+        self.choice_hide_btn.clicked.connect(self._toggle_choice_active)
+        self.choice_del_btn = QPushButton("Delete")
+        self.choice_del_btn.setIcon(lucide_icon("trash", size=14))
+        self.choice_del_btn.clicked.connect(self._delete_choice)
+        act_row.addWidget(self.choice_ren_btn)
+        act_row.addWidget(self.choice_hide_btn)
+        act_row.addWidget(self.choice_del_btn)
         act_row.addStretch()
         lay.addLayout(act_row)
         return tab
+
+    # ---- Dirty / validation / button-state helpers ----
+
+    def _theme_palette(self) -> dict[str, str]:
+        return theme_colors(resolve_theme("dark_modern"))
+
+    def _set_label_error(self, msg: str) -> None:
+        c = self._theme_palette()
+        if msg:
+            self.f_error_lbl.setText(msg)
+            self.f_error_lbl.setStyleSheet(f"color: {c['dlg_danger']}; font-size: 8pt; font-weight: 600;")
+            self.f_error_lbl.setVisible(True)
+            self.f_label_edit.setStyleSheet(f"border: 1px solid {c['dlg_danger']};")
+        else:
+            self.f_error_lbl.setText("")
+            self.f_error_lbl.setVisible(False)
+            self.f_label_edit.setStyleSheet("")
+
+    def _on_label_text_changed(self, text: str) -> None:
+        if text.strip() and (self.f_error_lbl.text() or not self.f_error_lbl.isHidden()):
+            self._set_label_error("")
+        self._mark_field_dirty()
+
+    def _mark_field_dirty(self, *_args) -> None:
+        if self._loading or not self._selected_field_key:
+            return
+        self._set_field_dirty(True)
+
+    def _set_field_dirty(self, dirty: bool) -> None:
+        self._field_dirty = bool(dirty)
+        c = self._theme_palette()
+        self.field_dirty_lbl.setVisible(self._field_dirty)
+        if self._field_dirty:
+            self.field_dirty_lbl.setStyleSheet(f"color: {c['unsaved_fg']}; font-size: 8pt; font-weight: 600;")
+        self._update_field_button_states()
+
+    def _update_field_button_states(self) -> None:
+        row = self.fields_list.currentRow()
+        count = self.fields_list.count()
+        has_sel = 0 <= row < count
+        self.field_up_btn.setEnabled(has_sel and row > 0)
+        self.field_down_btn.setEnabled(has_sel and row < count - 1)
+        self.field_del_btn.setEnabled(has_sel)
+        self.field_save_btn.setEnabled(has_sel)
+        c = self._theme_palette()
+        if has_sel and self._field_dirty:
+            self.field_save_btn.setObjectName("primaryBtn")
+            self.field_save_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {c['primary']}; color: #FFFFFF; "
+                f"border: 1px solid {c['unsaved_fg']}; font-weight: 700; }}"
+            )
+            self.field_save_btn.setToolTip("Unsaved changes — click to save")
+        else:
+            self.field_save_btn.setObjectName("primaryBtn")
+            self.field_save_btn.setStyleSheet("")
+            self.field_save_btn.setToolTip("Save changes to this field")
+        st = self.field_save_btn.style()
+        if st is not None:
+            st.unpolish(self.field_save_btn)
+            st.polish(self.field_save_btn)
+        for w in (
+            self.f_label_edit,
+            self.f_visible_chk,
+            self.f_adv_chk,
+            self.f_placeholder_edit,
+            self.f_help_edit,
+            self.f_opts_edit,
+        ):
+            w.setEnabled(has_sel)
+        if not has_sel:
+            self.f_type_combo.setEnabled(False)
+
+    def _update_choice_button_states(self) -> None:
+        has_choice = self.choices_list.currentItem() is not None
+        self.choice_ren_btn.setEnabled(has_choice)
+        self.choice_hide_btn.setEnabled(has_choice)
+        self.choice_del_btn.setEnabled(has_choice)
+        self.choice_add_btn.setEnabled(bool(self.new_choice_edit.text().strip()))
+
+    def _confirm_discard_or_save(self, action_label: str = "switching fields") -> bool:
+        if not self._field_dirty:
+            return True
+        choice = ask_choice(
+            self,
+            "Unsaved Field Changes",
+            f"You have unsaved changes to this field.\n\nSave them before {action_label}?",
+            [
+                ("cancel", "Cancel", "x", False, False),
+                ("discard", "Discard", "trash", False, True),
+                ("save", "Save", "check", True, False),
+            ],
+            icon_name="save",
+        )
+        if choice == "save":
+            return self._save_current_field()
+        if choice == "discard":
+            self._set_label_error("")
+            self._set_field_dirty(False)
+            return True
+        return False
+
+    def _can_close(self) -> bool:
+        if self._allow_close or not self._field_dirty:
+            return True
+        if self._confirm_discard_or_save("closing"):
+            self._allow_close = True
+            return True
+        return False
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._allow_close = False
+        super().showEvent(event)
+
+    def accept(self) -> None:  # noqa: N802
+        if not self._can_close():
+            return
+        super().accept()
+
+    def reject(self) -> None:  # noqa: N802
+        if not self._can_close():
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if not self._can_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     # ---- Fields actions ----
 
@@ -224,32 +384,71 @@ class LabelEditorDialog(StyledDialog):
         try:
             self.fields_list.clear()
             fields = self.store.list_label_fields(visible_only=False)
-            target_row = 0
+            target_row = 0 if fields else -1
+            want_key = select_key or self._selected_field_key
             for idx, f in enumerate(fields):
                 vis_tag = "" if f["visible"] else "  [hidden]"
                 kind_tag = "builtin" if f["is_builtin"] else f["field_type"]
                 item = QListWidgetItem(f"{f['label']}  ({kind_tag}){vis_tag}")
                 item.setData(Qt.ItemDataRole.UserRole, f["field_key"])
                 self.fields_list.addItem(item)
-                if f["field_key"] == (select_key or self._selected_field_key):
+                if f["field_key"] == want_key:
                     target_row = idx
-            if self.fields_list.count() > 0:
+            if target_row >= 0:
                 self.fields_list.setCurrentRow(target_row)
         finally:
             self._loading = False
-        if self.fields_list.currentRow() >= 0:
-            self._on_field_selected(self.fields_list.currentRow())
+        cur_row = self.fields_list.currentRow()
+        if cur_row >= 0:
+            self._on_field_selected(cur_row)
+        else:
+            self._field_row = -1
+            self._selected_field_key = ""
+            self._set_label_error("")
+            self._set_field_dirty(False)
+            self._update_field_button_states()
 
     def _on_field_selected(self, row: int) -> None:
+        if self._guarding_switch or self._loading:
+            return
+        if self._field_dirty and row != self._field_row and self._field_row >= 0:
+            target_item = self.fields_list.item(row) if row >= 0 else None
+            target_key = str(target_item.data(Qt.ItemDataRole.UserRole)) if target_item is not None else ""
+            was_dirty_action = True
+            if not self._confirm_discard_or_save("switching fields"):
+                self._guarding_switch = True
+                prev = self.fields_list.blockSignals(True)
+                self.fields_list.setCurrentRow(self._field_row)
+                self.fields_list.blockSignals(prev)
+                self._guarding_switch = False
+                return
+            if was_dirty_action and target_key:
+                # Save may have reloaded fields_list; re-locate target_key safely
+                for i in range(self.fields_list.count()):
+                    if str(self.fields_list.item(i).data(Qt.ItemDataRole.UserRole)) == target_key:
+                        row = i
+                        self._guarding_switch = True
+                        prev = self.fields_list.blockSignals(True)
+                        self.fields_list.setCurrentRow(row)
+                        self.fields_list.blockSignals(prev)
+                        self._guarding_switch = False
+                        break
         if row < 0:
             self._selected_field_key = ""
+            self._field_row = -1
+            self._set_label_error("")
+            self._set_field_dirty(False)
+            self._update_field_button_states()
             return
         item = self.fields_list.item(row)
+        if item is None:
+            return
         key = str(item.data(Qt.ItemDataRole.UserRole))
         f = self.store.get_label_field(key)
         if not f:
             return
         self._selected_field_key = key
+        self._field_row = row
         self._loading = True
         try:
             self.f_key_lbl.setText(f"{key}  ({'built-in' if f['is_builtin'] else 'custom'})")
@@ -265,8 +464,11 @@ class LabelEditorDialog(StyledDialog):
             self.f_help_edit.setCursorPosition(0)
             self.f_opts_edit.setPlainText("\n".join(f.get("options") or []))
             self._toggle_options_box()
+            self._set_label_error("")
         finally:
             self._loading = False
+        self._set_field_dirty(False)
+        self._update_field_button_states()
 
     def _toggle_options_box(self) -> None:
         ftype = str(self.f_type_combo.currentData() or "")
@@ -289,16 +491,23 @@ class LabelEditorDialog(StyledDialog):
             return
         ftype = type_keys[type_labels.index(choice)]
         f = self.store.add_custom_label_field(label.strip(), ftype)
+        self._set_field_dirty(False)
         self._reload_fields(select_key=f["field_key"])
 
-    def _save_current_field(self) -> None:
+    def _save_current_field(self) -> bool:
         if not self._selected_field_key:
-            return
+            return False
+        label = self.f_label_edit.text().strip()
+        if not label:
+            self._set_label_error("Field label cannot be empty")
+            self.f_label_edit.setFocus()
+            return False
+        self._set_label_error("")
         opts = [line.strip() for line in self.f_opts_edit.toPlainText().splitlines() if line.strip()]
         try:
             self.store.update_label_field(
                 self._selected_field_key,
-                label=self.f_label_edit.text(),
+                label=label,
                 field_type=str(self.f_type_combo.currentData()),
                 options=opts,
                 visible=self.f_visible_chk.isChecked(),
@@ -306,9 +515,12 @@ class LabelEditorDialog(StyledDialog):
                 placeholder=self.f_placeholder_edit.text(),
                 help_text=self.f_help_edit.text(),
             )
+            self._set_field_dirty(False)
             self._reload_fields(select_key=self._selected_field_key)
+            return True
         except Exception as exc:
-            show_warning(self, "Could Not Save Field", str(exc))
+            self._set_label_error(str(exc))
+            return False
 
     def _move_field(self, delta: int) -> None:
         row = self.fields_list.currentRow()
@@ -372,6 +584,7 @@ class LabelEditorDialog(StyledDialog):
                 return
         self.store.delete_label_field(f["field_key"])
         self._selected_field_key = ""
+        self._set_field_dirty(False)
         self._reload_fields()
 
     # ---- Choice lists actions ----
@@ -387,6 +600,7 @@ class LabelEditorDialog(StyledDialog):
             it = QListWidgetItem(f"{row['label']}{tag}")
             it.setData(Qt.ItemDataRole.UserRole, row)
             self.choices_list.addItem(it)
+        self._update_choice_button_states()
 
     def _add_choice(self) -> None:
         name = self.new_choice_edit.text().strip()
@@ -470,5 +684,7 @@ class LabelEditorDialog(StyledDialog):
         ):
             return
         self.store.reset_label_schema_to_default()
+        self._set_label_error("")
+        self._set_field_dirty(False)
         self._reload_fields()
         self._reload_list_items()
