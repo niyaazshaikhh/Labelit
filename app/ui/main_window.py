@@ -57,7 +57,15 @@ from app.services.filesystem import RASTER_PREVIEW_EXTENSIONS, open_in_coreldraw
 from app.ui.shortcuts import effective_shortcut, normalize_key_seq
 from app.services.thumbnails import ThumbnailService
 from app.ui.animations import animate_opacity, cancel_animation, set_animation_mode
-from app.ui.event_bus import AppEventBus
+from app.ui.event_bus import (
+    AppEventBus,
+    DirtyViewScheduler,
+    EntityChanged,
+    FolderChanged,
+    SchemaChanged,
+    WorkflowChanged,
+    WorkspaceChanged,
+)
 from app.ui.explorer_pane import ExplorerPane
 from app.ui.icons import app_window_icon, clear_icon_cache, lucide_icon, lucide_pixmap, set_default_icon_color
 from app.ui.inspector_pane import InspectorPane
@@ -875,6 +883,7 @@ class MainWindow(QMainWindow):
         self._active_export_task: _ExportCheckTask | None = None
         self._last_export_check_ts = 0.0
         self.bus = AppEventBus(self)
+        self.dirty_views = DirtyViewScheduler(self)
         self.bus.labels_changed.connect(self._bus_on_labels_changed)
         self.bus.tags_changed.connect(self._bus_on_tags_changed)
         self.bus.schema_changed.connect(self._bus_on_schema_changed)
@@ -884,6 +893,7 @@ class MainWindow(QMainWindow):
         self.bus.links_changed.connect(self._bus_on_links_changed)
         self.bus.exports_changed.connect(self._bus_on_exports_changed)
         self.bus.folder_fs_changed.connect(self._bus_on_folder_fs_changed)
+        self.bus.workflow_changed.connect(self._bus_on_workflow_event)
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.workflow_requested.connect(self._open_workflow_canvas)
@@ -894,6 +904,7 @@ class MainWindow(QMainWindow):
         self.workspace_inspector.tag_suggestion_delete_requested.connect(self._on_delete_tag_suggestion)
         self.workspace_inspector.status_message.connect(self._show_temp_message)
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
+        self._register_dirty_views()
 
         self.right_panel = QWidget()
         self.right_panel.setObjectName("rightPanel")
@@ -3069,6 +3080,7 @@ class MainWindow(QMainWindow):
             self._workflow_canvas.flush_save()
             self.center_stack.setCurrentIndex(index)
             self._restore_pre_editor_state()
+            self._flush_dirty_for_view(index)
             self._update_counts(len(self.explorer.selected_file_paths()))
             self._sync_window_title()
             return
@@ -3079,11 +3091,13 @@ class MainWindow(QMainWindow):
             self.menu_annotate.menuAction().setVisible(False)
             self.center_stack.setCurrentIndex(index)
             self._restore_pre_editor_state()
+            self._flush_dirty_for_view(index)
             self.workspace.refresh()
             self._update_counts(len(self.explorer.selected_file_paths()))
             self._sync_window_title()
             return
         self.center_stack.setCurrentIndex(index)
+        self._flush_dirty_for_view(index)
         if index == 0 and self._pre_editor_state is not None:
             self._restore_pre_editor_state()
         self._sync_restore_strips()
@@ -3317,6 +3331,7 @@ class MainWindow(QMainWindow):
         )
         wc.open_for_workspace(ws_id, ws_name)
         self.center_stack.setCurrentWidget(wc)
+        self._flush_dirty_for_view(5)
         if hasattr(self, "workspace"):
             self.workspace.set_workflow_active(True)
         if hasattr(self, "workspace_inspector"):
@@ -3496,7 +3511,16 @@ class MainWindow(QMainWindow):
         self.bus.labels_changed.emit(owner_id if owner_kind == "file" else "")
         self._sync_window_title()
 
-    def _on_workflow_canvas_changed(self, _workflow_id: str) -> None:
+    def _on_workflow_canvas_changed(self, workflow_id: str) -> None:
+        self.bus.publish(
+            WorkflowChanged(
+                workflow_id=str(workflow_id or ""),
+                workspace_id=str(self.workspace.active_workspace_id() if hasattr(self, "workspace") else ""),
+                origin="workflow_canvas",
+            )
+        )
+
+    def _bus_on_workflow_event(self, _event: WorkflowChanged) -> None:
         if hasattr(self, "workspace_inspector"):
             self.workspace_inspector.update_workflow_badge()
         if hasattr(self, "workspace"):
@@ -4093,6 +4117,7 @@ class MainWindow(QMainWindow):
         self.workspace.refresh()
         # Keep workspace right panel strictly synced to active workspace (never replaced!)
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
+        self._register_dirty_views()
 
     def _explorer_ws_member_paths(self) -> list[str]:
         ws_id = self.workspace.active_workspace_id()
@@ -4218,16 +4243,48 @@ class MainWindow(QMainWindow):
         self.bus.labels_changed.emit("")
         self.bus.tags_changed.emit()
 
-    # ---- Central AppEventBus listeners (one source of truth; lazy on hidden views) ----
+    # ---- Central AppEventBus listeners (one source of truth; dirty-scheduled on hidden views) ----
+
+    def _register_dirty_views(self) -> None:
+        self.dirty_views.register("search_filters", self.search_pane.refresh_filter_choices)
+        self.dirty_views.register("search", self.search_pane.run_search)
+        self.dirty_views.register("links", self.links_pane.refresh)
+        self.dirty_views.register("jobs", self.groups_list.refresh)
+        self.dirty_views.register(
+            "workflow_sources",
+            lambda: self._workflow_canvas.refresh_sources() if self._workflow_canvas is not None else None,
+        )
+        self.dirty_views.register(
+            "workflow",
+            lambda: self._workflow_canvas.sync_all_nodes() if self._workflow_canvas is not None else None,
+        )
+
+    def _flush_dirty_for_view(self, index: int) -> None:
+        if index == 1:
+            self.dirty_views.flush("jobs")
+        elif index == 2:
+            self.dirty_views.flush_many(("search_filters", "search"))
+        elif index == 3:
+            self.dirty_views.flush("links")
+        elif index == 5:
+            self.dirty_views.flush_many(("workflow_sources", "workflow"))
 
     def _bus_on_labels_changed(self, _file_id: str) -> None:
         if not self.is_editor_active():
             self.workspace.refresh()
         if self.links_pane.isVisible():
             self.links_pane.refresh()
-        if self._workflow_canvas is not None and self.is_workflow_active():
-            self._workflow_canvas.sync_all_nodes()
-        self.search_pane.refresh_if_visible()
+        else:
+            self.dirty_views.mark_dirty("links")
+        if self._workflow_canvas is not None:
+            if self.is_workflow_active():
+                self._workflow_canvas.sync_all_nodes()
+            else:
+                self.dirty_views.mark_dirty("workflow")
+        if self.search_pane.isVisible():
+            self.search_pane.refresh_if_visible()
+        else:
+            self.dirty_views.mark_dirty("search")
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _bus_on_tags_changed(self) -> None:
@@ -4235,11 +4292,17 @@ class MainWindow(QMainWindow):
         self.inspector.refresh_tag_suggestions()
         if self.search_pane.isVisible():
             self.search_pane.refresh_filter_choices()
+        else:
+            self.dirty_views.mark_dirty("search_filters")
 
     def _bus_on_schema_changed(self) -> None:
         self.inspector.reload_field_schema(reload_current=True)
         self.workspace_inspector.reload_field_schema(reload_current=True)
-        self.search_pane.refresh_if_visible()
+        if self.search_pane.isVisible():
+            self.search_pane.refresh_if_visible()
+        else:
+            self.dirty_views.mark_dirty("search_filters")
+            self.dirty_views.mark_dirty("search")
 
     def _bus_on_workspaces_changed(self) -> None:
         self.explorer.update_file_statuses()
@@ -4247,10 +4310,17 @@ class MainWindow(QMainWindow):
             self.workspace.refresh_workflow_card()
         if hasattr(self, "workspace_inspector"):
             self.workspace_inspector.update_workflow_badge()
-        if self._workflow_canvas is not None and self.is_workflow_active():
-            self._workflow_canvas.refresh_sources()
-            self._workflow_canvas.sync_all_nodes()
-        self.search_pane.refresh_if_visible()
+        if self._workflow_canvas is not None:
+            if self.is_workflow_active():
+                self._workflow_canvas.refresh_sources()
+                self._workflow_canvas.sync_all_nodes()
+            else:
+                self.dirty_views.mark_dirty("workflow_sources")
+                self.dirty_views.mark_dirty("workflow")
+        if self.search_pane.isVisible():
+            self.search_pane.refresh_if_visible()
+        else:
+            self.dirty_views.mark_dirty("search")
         self._sync_window_title()
         self._update_counts(len(self.explorer.selected_file_paths()))
 
@@ -4262,24 +4332,40 @@ class MainWindow(QMainWindow):
         self._sync_window_title()
 
     def _bus_on_jobs_changed(self) -> None:
-        self.groups_list.refresh()
+        if self.center_stack.currentIndex() == 1 or not self.isVisible():
+            self.groups_list.refresh()
+        else:
+            self.dirty_views.mark_dirty("jobs")
         if self.links_pane.isVisible():
             self.links_pane.refresh()
+        else:
+            self.dirty_views.mark_dirty("links")
         if self.search_pane.isVisible():
             self.search_pane.refresh_filter_choices()
             self.search_pane.run_search()
+        else:
+            self.dirty_views.mark_dirty("search_filters")
+            self.dirty_views.mark_dirty("search")
 
     def _bus_on_links_changed(self, _file_id: str) -> None:
         if self.links_pane.isVisible():
             self.links_pane.refresh()
+        else:
+            self.dirty_views.mark_dirty("links")
 
     def _bus_on_exports_changed(self) -> None:
         if not self.is_editor_active():
             self.workspace.refresh()
         self.explorer.update_file_statuses()
-        if self._workflow_canvas is not None and self.is_workflow_active():
-            self._workflow_canvas.sync_all_nodes()
-        self.search_pane.refresh_if_visible()
+        if self._workflow_canvas is not None:
+            if self.is_workflow_active():
+                self._workflow_canvas.sync_all_nodes()
+            else:
+                self.dirty_views.mark_dirty("workflow")
+        if self.search_pane.isVisible():
+            self.search_pane.refresh_if_visible()
+        else:
+            self.dirty_views.mark_dirty("search")
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _bus_on_folder_fs_changed(self, _folder: str) -> None:
@@ -4287,9 +4373,13 @@ class MainWindow(QMainWindow):
             return
         if not self.is_editor_active():
             self.workspace.refresh()
-        if self._workflow_canvas is not None and self.is_workflow_active():
-            self._workflow_canvas.refresh_sources()
-            self._workflow_canvas.sync_all_nodes()
+        if self._workflow_canvas is not None:
+            if self.is_workflow_active():
+                self._workflow_canvas.refresh_sources()
+                self._workflow_canvas.sync_all_nodes()
+            else:
+                self.dirty_views.mark_dirty("workflow_sources")
+                self.dirty_views.mark_dirty("workflow")
         self._update_counts(len(self.explorer.selected_file_paths()))
 
     def _record_current_source_before_jump(self) -> None:
@@ -4652,7 +4742,7 @@ class MainWindow(QMainWindow):
         anchor = recs[0]
         for other in recs[1:]:
             self.store.add_link("file", anchor["id"], "file", other["id"], ltype)
-        self.links_pane.refresh()
+        self.bus.publish(EntityChanged(kind="links", entity_id=anchor["id"], origin="main_window"))
         self._show_temp_message(f"Linked {len(paths)} files ({choice})")
 
     def _on_copy_shortcut(self) -> None:
@@ -4829,6 +4919,7 @@ class MainWindow(QMainWindow):
         self.explorer.refresh()
         self.inspector.show_selection([])
         self.workspace_inspector.load_workspace(self.workspace.active_workspace_id())
+        self._register_dirty_views()
         self._update_counts(0)
 
     def _on_ws_more_details_toggled(self, expanded: bool) -> None:
@@ -4913,6 +5004,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
+        if hasattr(self, "dirty_views"):
+            self.dirty_views.stop()
         if self._pre_editor_state is not None:
             if self.is_workflow_active():
                 self._workflow_canvas.flush_save()

@@ -149,19 +149,19 @@ flowchart LR
 
 ---
 
-## 4. `AppEventBus` Signals (`app/ui/event_bus.py`)
+## 4. `AppEventBus` & `DirtyViewScheduler` (`app/ui/event_bus.py`)
 
-| Signal | Payload | Purpose |
+`AppEventBus` emits **typed frozen dataclass events** (all carrying `origin: str = ""` for self-echo suppression and protected by a re-entry guard in `publish()`), and automatically mirrors them to the legacy signals for full backward compatibility.
+
+| Typed Event | Signal | Mirrored Legacy Signal(s) |
 | --- | --- | --- |
-| `labels_changed` | `str` (`file_id` or `""`) | Sync item label edits across Explorer, Inspector, Search, Workflow |
-| `tags_changed` | — | Refresh tag suggestions and applied tag chips across inspectors |
-| `schema_changed` | — | Rebuild dynamic fields/dropdowns after `LabelEditorDialog` or `ElementTypesDialog` changes |
-| `workspaces_changed` | — | Refresh rail, counts, status dots, and `@link` workspace candidates |
-| `active_workspace_changed` | `str` (`workspace_id`) | Sync active workspace selection across tray, inspector, menus, and Workflow |
-| `jobs_changed` | — | Refresh Jobs & Groups boards and menus |
-| `links_changed` | `str` (`entity_id`) | Refresh `LinksPane` and mention indicators |
-| `exports_changed` | — | Refresh export history / Repeat Last Export state |
-| `folder_fs_changed` | `str` (`folder_path`) | Notify nav/explorer after filesystem mutations or refreshes |
+| `EntityChanged(kind, entity_id, origin)` | `entity_changed` | `labels_changed`, `tags_changed`, `links_changed`, `exports_changed`, `jobs_changed` |
+| `WorkspaceChanged(action, workspace_id, origin)` | `workspace_changed` | `workspaces_changed`, `active_workspace_changed` |
+| `WorkflowChanged(workflow_id, workspace_id, action, origin)` | `workflow_changed` | — |
+| `SchemaChanged(origin)` | `schema_event` | `schema_changed` |
+| `FolderChanged(folder_path, origin)` | `folder_changed` | `folder_fs_changed` |
+
+`DirtyViewScheduler` marks hidden views (`"jobs"`, `"search"`, `"search_filters"`, `"links"`, `"workflow"`, `"workflow_sources"`) stale instead of wasting CPU/DB work, then flushes them **once** when `MainWindow._switch_center_view()` or `_open_workflow_canvas()` brings that view to the front.
 
 ---
 
@@ -172,4 +172,5 @@ The 6 remaining UI files above 3,000 lines (`workflow_canvas.py`, `main_window.p
 **Roadmap status notes:**
 - **Phase 1 — AI & Developer Map:** Complete (`AGENTS.md` + `ARCHITECTURE.md`).
 - **Phase 2 — DB Layer Audit & Modularization:** Complete. Split `store.py` (4,261 lines) into 7 focused repository mixins + `constants.py` + thin `DataStore` facade; added 11 missing performance indexes (verified by `EXPLAIN QUERY PLAN`); tuned desktop PRAGMAs (`cache_size = -16384`, `temp_store = MEMORY`, `busy_timeout = 15000`); removed DDL from `_hidden_tag_keys()` read path; batched `list_workspace_items()` (2 queries vs N+1) and `rebuild_search_index()` (single transaction, ~23× faster on 500 files).
-- **Later Phases (3–10):** Service/UI decomposition of the remaining monoliths, performance profiling on large folders & SMB shares, domain-agnostic schema templates/presets, plugin-style file-type handlers, unified icon-first design audit, and end-to-end sync/regression automation.
+- **Phase 3 — Typed `AppEventBus` & Dirty-View Scheduler:** Complete. Added frozen dataclass events (`EntityChanged`, `WorkspaceChanged`, `WorkflowChanged`, `SchemaChanged`, `FolderChanged`) with `origin` loop-suppression helpers, `publish()` re-entry guard mirroring legacy signals, and `DirtyViewScheduler` wired to `MainWindow` so hidden views (`Jobs`, `Search`, `Links`, `Workflow`) stay lazy while hidden and flush **once** when shown.
+- **Later Phases (4–10):** Performance profiling on large folders & SMB shares, domain-agnostic schema templates/presets, plugin-style file-type handlers, monolith splits, unified icon-first design audit, and end-to-end sync/regression automation.
