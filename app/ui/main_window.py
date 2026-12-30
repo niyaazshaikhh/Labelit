@@ -1791,7 +1791,7 @@ class MainWindow(QMainWindow):
             colors = theme_colors(eff)
             set_default_icon_color(colors["text"])
             clear_icon_cache()
-            self.inspector.set_link_color(colors["link_fg"])
+            self.inspector.apply_theme(eff)
             if hasattr(self, "workspace_inspector"):
                 self.workspace_inspector.apply_theme(eff)
                 if hasattr(self.workspace_inspector, "workflow_btn"):

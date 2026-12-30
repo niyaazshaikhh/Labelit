@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
+import logging
 import os
 from pathlib import Path
 
@@ -40,7 +42,10 @@ from app.ui.icons import lucide_icon
 from app.ui.note_editor import HoverPreviewCard, RichNoteEditor
 from app.ui.preview_overlay import InteractivePreviewLabel, LargePreviewOverlay
 from app.ui.tag_chips import TagChipsEditor
+from app.ui.theme import theme_colors
 from app.ui.widgets import CollapsibleSection
+
+_log = logging.getLogger(__name__)
 
 PRODUCT_SUGGESTIONS = ["", "Notebook", "Catalog", "Calendar", "Journal"]
 DESIGN_TYPE_SUGGESTIONS = ["", "Cover", "Banner", "Poster", "Logo"]
@@ -73,6 +78,7 @@ class InspectorPane(QWidget):
     """Side panel for single-file labels/@-notes AND multi-select apply-to-all."""
 
     saved = Signal(str, str, str)  # (abs_path, status, hh:mm:ss)
+    save_state_changed = Signal(str, str)  # ("saving" | "saved" | "error", message)
     status_message = Signal(str)
     file_id_changed = Signal(str)  # "" when none/multi
     reference_clicked = Signal(str)  # target file_id
@@ -108,6 +114,12 @@ class InspectorPane(QWidget):
         self._loading: bool = False
         self._dirty: bool = False
         self._shot_dirty: bool = False
+        self._file_save_state: str = "idle"
+        self._shot_save_state: str = "idle"
+        self._file_save_err: str = ""
+        self._shot_save_err: str = ""
+        self._eff_theme: str = "dark"
+        self._colors: dict[str, str] = dict(theme_colors("dark"))
         self._undo_stack: list[dict] = []  # snapshots of single-file label state
         self._last_snapshot: dict | None = None
 
@@ -125,6 +137,7 @@ class InspectorPane(QWidget):
             self.corel_preview.preview_ready.connect(self._on_corel_preview_ready)
             self.corel_preview.preview_status.connect(self._on_corel_preview_status)
         self._build_ui()
+        self.apply_theme("dark")
         self._set_enabled_fields(False)
 
     def get_preview_height(self) -> int:
@@ -148,6 +161,132 @@ class InspectorPane(QWidget):
     def set_link_color(self, hex_color: str) -> None:
         self.note_edit.set_link_color(hex_color)
         self.shot_note_edit.set_link_color(hex_color)
+
+    @staticmethod
+    def _repolish(widget: QWidget) -> None:
+        st = widget.style()
+        if st is not None:
+            st.unpolish(widget)
+            st.polish(widget)
+        widget.update()
+
+    def _close_all_popups(self) -> None:
+        for editor in (getattr(self, "note_edit", None), getattr(self, "shot_note_edit", None)):
+            if editor is not None:
+                editor.close_popups()
+        hover = getattr(self, "_chip_hover", None)
+        if hover is not None:
+            hover.hide()
+
+    def _make_save_pill(self, kind: str) -> QPushButton:
+        btn = QPushButton("")
+        btn.setObjectName("statusSaved")
+        btn.setFlat(True)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setCursor(Qt.CursorShape.ArrowCursor)
+        btn.clicked.connect(lambda _c=False, k=kind: self._on_save_pill_clicked(k))
+        return btn
+
+    def _apply_save_pill_style(self, btn: QPushButton, state: str, text: str, err: str = "") -> None:
+        c = self._colors
+        if state == "error":
+            obj_name = "statusError"
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tip = f"Save failed: {err}\nClick to retry." if err else "Save failed. Click to retry."
+            btn.setToolTip(tip)
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; background-color: {c['dlg_danger_bg']}; "
+                f"color: {c['dlg_danger']}; border: 1px solid {c['dlg_danger_border']}; "
+                f"border-radius: 4px; padding: 2px 6px; font-size: 8.5pt; font-weight: 600; }}"
+                f"QPushButton:hover {{ background-color: {c['dlg_danger_hover']}; color: #FFFFFF; "
+                f"border-color: {c['dlg_danger_hover']}; }}"
+            )
+        elif state == "saving":
+            obj_name = "statusUnsaved"
+            btn.setCursor(Qt.CursorShape.ArrowCursor)
+            btn.setToolTip("Saving changes…")
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; background: transparent; "
+                f"color: {c['unsaved_fg']}; border: none; padding: 1px 0px; font-size: 8.5pt; }}"
+            )
+        else:
+            obj_name = "statusSaved"
+            btn.setCursor(Qt.CursorShape.ArrowCursor)
+            btn.setToolTip("Changes are saved automatically." if text else "")
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; background: transparent; "
+                f"color: {c['saved_fg']}; border: none; padding: 1px 0px; font-size: 8.5pt; }}"
+            )
+        btn.setObjectName(obj_name)
+        btn.setText(text)
+        self._repolish(btn)
+
+    def _set_file_save_state(
+        self, state: str, text: str, err: str = "", *, emit_signal: bool = True
+    ) -> None:
+        self._file_save_state = state
+        self._file_save_err = err
+        self._apply_save_pill_style(self.save_state_label, state, text, err)
+        if emit_signal:
+            self.save_state_changed.emit(state, err or text)
+
+    def _set_shot_save_state(
+        self, state: str, text: str, err: str = "", *, emit_signal: bool = True
+    ) -> None:
+        self._shot_save_state = state
+        self._shot_save_err = err
+        self._apply_save_pill_style(self.shot_saved_label, state, text, err)
+        if emit_signal:
+            self.save_state_changed.emit(state, err or text)
+
+    def _on_save_pill_clicked(self, kind: str) -> None:
+        if kind == "shot":
+            if self._shot_save_state == "error" or self._shot_dirty:
+                self.flush_save()
+        else:
+            if self._file_save_state == "error" or self._dirty:
+                self.flush_save()
+
+    def apply_theme(self, eff: str) -> None:
+        self._eff_theme = "light" if eff == "light" else "dark"
+        self._colors = dict(theme_colors(self._eff_theme))
+        c = self._colors
+        self.set_link_color(c["link_fg"])
+        self.open_corel_btn.setIcon(lucide_icon("external-link", color=c["text"], size=14))
+        self.open_default_btn.setIcon(lucide_icon("file", color=c["text"], size=14))
+        self.save_prompt_btn.setIcon(lucide_icon("save", color="#FFFFFF", size=16))
+        if hasattr(self, "footer"):
+            self.footer.setStyleSheet(f"border-top: 1px solid {c['border']};")
+        if hasattr(self, "more_details"):
+            self.more_details.toggle_btn.setStyleSheet(
+                f"QToolButton {{ background: transparent; border: none; color: {c['text']}; "
+                f"font-weight: 600; padding: 3px 2px; }}"
+                f"QToolButton:hover {{ background: {c['hover_bg']}; border-radius: 4px; }}"
+            )
+        if hasattr(self, "tags_edit"):
+            self.tags_edit._rebuild_chips()
+        for ftype, cw in self._custom_widgets.values():
+            if ftype == "tags" and isinstance(cw, TagChipsEditor):
+                cw._rebuild_chips()
+            elif ftype == "multi_select":
+                for tb in cw.findChildren(QToolButton):
+                    tb.setIcon(lucide_icon("plus", color=c["text"], size=13))
+        if hasattr(self, "save_state_label"):
+            self._apply_save_pill_style(
+                self.save_state_label,
+                self._file_save_state,
+                self.save_state_label.text(),
+                self._file_save_err,
+            )
+        if hasattr(self, "shot_saved_label"):
+            self._apply_save_pill_style(
+                self.shot_saved_label,
+                self._shot_save_state,
+                self.shot_saved_label.text(),
+                self._shot_save_err,
+            )
+        if hasattr(self, "_large_overlay"):
+            self._large_overlay.apply_theme(self._eff_theme, c)
 
     def set_back_enabled(self, enabled: bool) -> None:
         self.back_ref_btn.setVisible(enabled)
@@ -336,8 +475,7 @@ class InspectorPane(QWidget):
 
         form_wrap.addWidget(self.more_details)
 
-        self.save_state_label = QLabel("")
-        self.save_state_label.setObjectName("statusSaved")
+        self.save_state_label = self._make_save_pill("file")
         form_wrap.addWidget(self.save_state_label)
 
         layout.addWidget(group)
@@ -356,9 +494,8 @@ class InspectorPane(QWidget):
         self.stack.addWidget(self._build_screenshot_page())
 
         # Anchored bottom footer holding the SINGLE blue Save Prompt button
-        footer = QWidget()
-        footer.setStyleSheet("border-top: 1px solid #2B2B2B;")
-        fl = QVBoxLayout(footer)
+        self.footer = QWidget()
+        fl = QVBoxLayout(self.footer)
         fl.setContentsMargins(6, 5, 6, 6)
         fl.setSpacing(3)
         self.save_prompt_btn = QPushButton("Save Prompt")
@@ -369,7 +506,7 @@ class InspectorPane(QWidget):
         )
         self.save_prompt_btn.clicked.connect(self.save_prompt_requested.emit)
         fl.addWidget(self.save_prompt_btn)
-        outer.addWidget(footer)
+        outer.addWidget(self.footer)
 
         self.refresh_tag_suggestions()
 
@@ -406,8 +543,8 @@ class InspectorPane(QWidget):
         self.shot_note_edit.note_changed.connect(self._mark_shot_dirty)
         lay.addWidget(self.shot_note_edit, 1)
 
-        self.shot_saved_label = QLabel("Saved automatically")
-        self.shot_saved_label.setObjectName("mutedLabel")
+        self.shot_saved_label = self._make_save_pill("shot")
+        self.shot_saved_label.setText("Saved automatically")
         lay.addWidget(self.shot_saved_label)
 
         draw_hint = QLabel("Double-click card to edit marks & crop.")
@@ -421,6 +558,7 @@ class InspectorPane(QWidget):
 
     def show_workspace_screenshot(self, screenshot_id: str) -> None:
         self.flush_save()
+        self._close_all_popups()
         srec = self.store.get_workspace_screenshot(screenshot_id)
         if srec is None:
             return
@@ -447,7 +585,7 @@ class InspectorPane(QWidget):
                     self.shot_preview.setPixmap(pix)
                 else:
                     self.shot_preview.setText("Image missing")
-            self.shot_saved_label.setText("Saved automatically")
+            self._set_shot_save_state("idle", "Saved automatically", emit_signal=False)
             self.stack.setCurrentIndex(2)
             self.file_id_changed.emit("")
         finally:
@@ -457,7 +595,7 @@ class InspectorPane(QWidget):
         if self._loading or not self._current_screenshot_id:
             return
         self._shot_dirty = True
-        self.shot_saved_label.setText("Saving…")
+        self._set_shot_save_state("saving", "Saving…")
         self._autosave_timer.start()
 
     def _build_multi_page(self) -> QWidget:
@@ -892,6 +1030,7 @@ class InspectorPane(QWidget):
 
     def show_selection(self, paths: list[Path]) -> None:
         self.flush_save()
+        self._close_all_popups()
         if not paths:
             self._current_file_id = None
             self._current_path = None
@@ -902,7 +1041,7 @@ class InspectorPane(QWidget):
             self.preview_label.clear_full_pixmap("Select a file to preview and label.")
             self.preview_hint_label.setVisible(False)
             self._preview_status_text = ""
-            self.save_state_label.setText("")
+            self._set_file_save_state("idle", "", emit_signal=False)
             self.note_edit.set_current_file_id(None)
             self._rebuild_tag_chips("")
             self._rebuild_ref_chips("")
@@ -1067,8 +1206,7 @@ class InspectorPane(QWidget):
         self._rebuild_ref_chips(note_raw)
         self._load_custom_fields(rec.get("custom_fields") or {})
 
-        self.save_state_label.setObjectName("statusSaved")
-        self.save_state_label.setText("Ready (autosave on)")
+        self._set_file_save_state("idle", "Ready (autosave on)", emit_signal=False)
         self._set_enabled_fields(True)
         self._loading = False
         self._last_snapshot = self._capture_snapshot()
@@ -1085,6 +1223,7 @@ class InspectorPane(QWidget):
             "approval_status": self.approval_combo.currentText(),
             "style_tags_raw": self.tags_edit.text(),
             "note": self.note_edit.get_canonical_note(),
+            "custom_fields": copy.deepcopy(self._read_custom_fields()),
         }
 
     def undo_last_change(self) -> bool:
@@ -1108,7 +1247,8 @@ class InspectorPane(QWidget):
             self.tags_edit.setText(snap["style_tags_raw"])
             self._rebuild_tag_chips(snap["style_tags_raw"])
             self.note_edit.set_canonical_note(snap["note"])
-            self._last_snapshot = snap
+            self._load_custom_fields(copy.deepcopy(snap.get("custom_fields") or {}))
+            self._last_snapshot = copy.deepcopy(snap)
             self._dirty = True
         finally:
             self._loading = False
@@ -1120,25 +1260,30 @@ class InspectorPane(QWidget):
         if self._loading or not self._current_file_id:
             return
         self._dirty = True
-        self.save_state_label.setObjectName("statusUnsaved")
-        self.save_state_label.setText("Saving…")
+        self._set_file_save_state("saving", "Saving…")
         self._autosave_timer.start()
 
-    def flush_save(self) -> None:
+    def flush_save(self) -> bool:
         self._autosave_timer.stop()
+        all_ok = True
         if self._shot_dirty and self._current_screenshot_id:
-            self.store.update_workspace_screenshot(
-                self._current_screenshot_id,
-                title=self.shot_title_edit.text(),
-                note=self.shot_note_edit.get_canonical_note(),
-            )
-            self._shot_dirty = False
-            stamp = datetime.now().strftime("%H:%M:%S")
-            self.shot_saved_label.setText(f"Saved {stamp}")
-            self.screenshot_updated.emit(self._current_screenshot_id)
-            return
+            try:
+                self.store.update_workspace_screenshot(
+                    self._current_screenshot_id,
+                    title=self.shot_title_edit.text(),
+                    note=self.shot_note_edit.get_canonical_note(),
+                )
+            except Exception as exc:
+                _log.exception("Failed to save screenshot %s", self._current_screenshot_id)
+                all_ok = False
+                self._set_shot_save_state("error", "Save failed — Retry", str(exc))
+            else:
+                self._shot_dirty = False
+                stamp = datetime.now().strftime("%H:%M:%S")
+                self._set_shot_save_state("saved", f"✓ Saved {stamp}")
+                self.screenshot_updated.emit(self._current_screenshot_id)
         if not self._dirty or not self._current_file_id or not self._current_path:
-            return
+            return all_ok
         status = str(self.status_combo.currentData() or "unlabeled")
         status_changed = status != getattr(self, "_loaded_status", status)
         canonical_note = self.note_edit.get_canonical_note()
@@ -1147,19 +1292,24 @@ class InspectorPane(QWidget):
         pt_val = self.prod_type_combo.currentText().strip()
         ap_val = self.approval_combo.currentText().strip()
         cf_vals = self._read_custom_fields()
-        self.store.save_file_labels(
-            self._current_file_id,
-            status=status if status_changed else None,
-            status_is_manual=True,
-            client_brand=self.client_edit.text(),
-            product=prod_val,
-            design_type=dt_val,
-            production_type=pt_val,
-            approval_status=ap_val,
-            style_tags_raw=self.tags_edit.text(),
-            note=canonical_note,
-            custom_fields=cf_vals,
-        )
+        try:
+            self.store.save_file_labels(
+                self._current_file_id,
+                status=status if status_changed else None,
+                status_is_manual=True,
+                client_brand=self.client_edit.text(),
+                product=prod_val,
+                design_type=dt_val,
+                production_type=pt_val,
+                approval_status=ap_val,
+                style_tags_raw=self.tags_edit.text(),
+                note=canonical_note,
+                custom_fields=cf_vals,
+            )
+        except Exception as exc:
+            _log.exception("Failed to save file labels for %s", self._current_file_id)
+            self._set_file_save_state("error", "Save failed — Retry", str(exc))
+            return False
         if status_changed:
             self._loaded_status = status
         # Remember newly typed dropdown values across sessions & Edit Label Panel
@@ -1180,7 +1330,7 @@ class InspectorPane(QWidget):
                         cw.addItem(cval)
         new_snap = self._capture_snapshot()
         if self._last_snapshot is not None and self._last_snapshot != new_snap:
-            self._undo_stack.append(self._last_snapshot)
+            self._undo_stack.append(copy.deepcopy(self._last_snapshot))
             if len(self._undo_stack) > 30:
                 self._undo_stack.pop(0)
         self._last_snapshot = new_snap
@@ -1188,9 +1338,9 @@ class InspectorPane(QWidget):
         self.refresh_tag_suggestions()
         self._rebuild_ref_chips(canonical_note)
         stamp = datetime.now().strftime("%H:%M:%S")
-        self.save_state_label.setObjectName("statusSaved")
-        self.save_state_label.setText(f"Saved {stamp}")
+        self._set_file_save_state("saved", f"✓ Saved {stamp}")
         self.saved.emit(str(self._current_path), status, stamp)
+        return all_ok
 
     def _open_corel(self) -> None:
         if not self._current_path:

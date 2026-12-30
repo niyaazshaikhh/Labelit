@@ -2574,7 +2574,7 @@ class WorkflowCanvasPane(QWidget):
         self.ep_note_edit.apply_theme(eff, c)
         self.np_note_edit.apply_theme(eff, c)
         if self.file_inspector is not None:
-            self.file_inspector.note_edit.set_link_color(accent)
+            self.file_inspector.apply_theme(eff)
         if self._editing_file_node_id:
             f_it = self._nodes_by_id.get(self._editing_file_node_id)
             if isinstance(f_it, _FileNodeItem):
