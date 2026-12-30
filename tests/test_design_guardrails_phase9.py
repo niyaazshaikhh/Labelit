@@ -33,6 +33,7 @@ FORBIDDEN_QT_WARNINGS = (
     "QPainter::begin",
     "QPainter::translate",
     "QObject::connect",
+    "QWidget::setTabOrder",
 )
 
 

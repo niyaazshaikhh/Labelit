@@ -844,11 +844,11 @@ class WorkspaceInspectorPane(QWidget):
         # Per-workspace Domain Pack switcher (lossless; icons-first with ✓ prefix)
         domain_menu = menu.addMenu(lucide_icon("layers", size=13), "Domain Pack")
         cur_domain = (
-            self.store.get_workspace_domain(self._ws_id)
-            if self._ws_id and hasattr(self.store, "get_workspace_domain")
+            self.store.get_workspace_domain(self._workspace_id)
+            if self._workspace_id and hasattr(self.store, "get_workspace_domain")
             else "graphic_packaging"
         )
-        c = theme_colors()
+        c = self._colors
         domain_actions: dict[object, str] = {}
         for pack in load_all_packs():
             active = pack.id == cur_domain

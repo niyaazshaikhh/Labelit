@@ -1359,7 +1359,8 @@ class InspectorPane(QWidget):
         if hasattr(self, "save_prompt_btn"):
             chain.append(self.save_prompt_btn)
         for a, b in zip(chain, chain[1:]):
-            QWidget.setTabOrder(a, b)
+            if a.window() is b.window():
+                QWidget.setTabOrder(a, b)
 
     def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
         etype = event.type()
