@@ -1692,6 +1692,7 @@ class MainWindow(QMainWindow):
             "QPushButton { color: #73C991; background: transparent; border: none; padding: 0 6px; font-size: 8pt; }"
         )
         self.autosave_label.setToolTip("Changes save automatically")
+        self.autosave_label.setVisible(False)
         self.autosave_label.clicked.connect(self._on_autosave_label_clicked)
         self.offline_badge = QLabel()
         self.offline_badge.setObjectName("offlineBadge")
@@ -1710,10 +1711,12 @@ class MainWindow(QMainWindow):
         ol.addWidget(off_ico)
         ol.addWidget(off_txt)
         off_row.setToolTip("Fully offline — no cloud or telemetry. Original files are never modified.")
+        off_row.setVisible(False)
+        self.offline_row = off_row
         bar.addWidget(self.status_msg_label, 1)
         bar.addWidget(self.count_label, 1)
         bar.addPermanentWidget(self.autosave_label)
-        bar.addPermanentWidget(off_row)
+        bar.addPermanentWidget(self.offline_row)
 
     def _apply_menu_icons(self) -> None:
         from app.ui.screenshot_editor import TOOL_ICON_MAP
@@ -3146,6 +3149,7 @@ class MainWindow(QMainWindow):
                 "QPushButton { color: #CCA700; background: transparent; border: none; padding: 0 6px; font-size: 8pt; }"
             )
             self.autosave_label.setToolTip("Saving changes…")
+            self.autosave_label.setVisible(False)
         elif state == "error":
             self.autosave_label.setText(message or "Save failed — Retry")
             self.autosave_label.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3155,6 +3159,7 @@ class MainWindow(QMainWindow):
                 "QPushButton:hover { background-color: #C83E37; }"
             )
             self.autosave_label.setToolTip("Click to retry saving changes")
+            self.autosave_label.setVisible(True)
         else:
             self.autosave_label.setText("✓ Saved")
             self.autosave_label.setCursor(Qt.CursorShape.ArrowCursor)
@@ -3162,6 +3167,7 @@ class MainWindow(QMainWindow):
                 "QPushButton { color: #73C991; background: transparent; border: none; padding: 0 6px; font-size: 8pt; }"
             )
             self.autosave_label.setToolTip(f"{message or 'Saved automatically'}")
+            self.autosave_label.setVisible(False)
 
     def _on_workspace_labels_saved(self, _ws_id: str, stamp: str) -> None:
         self.workspace.refresh()
@@ -3170,6 +3176,7 @@ class MainWindow(QMainWindow):
             self.explorer.set_active_workspace_name(ws_name)
         self.autosave_label.setText("✓ Saved")
         self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
+        self.autosave_label.setVisible(False)
         self.bus.tags_changed.emit()
         self._update_counts(len(self.explorer.selected_file_paths()))
         self._sync_window_title()
@@ -3337,6 +3344,7 @@ class MainWindow(QMainWindow):
         self.bus.tags_changed.emit()
         self.autosave_label.setText("✓ Saved")
         self.autosave_label.setToolTip(f"Saved automatically at {stamp}")
+        self.autosave_label.setVisible(False)
 
     def _on_bulk_updated(self, updated_recs: list[dict]) -> None:
         for rec in updated_recs:

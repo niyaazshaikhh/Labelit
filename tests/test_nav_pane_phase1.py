@@ -182,7 +182,15 @@ def test_explorer_header_splitter_clamp_reset_and_status_elision(tmp_path: Path)
         assert win.status_msg_label.fullText() == long_msg
         assert win.status_msg_label.toolTip() == long_msg
         assert win.statusBar().height() <= 24
+        # Quiet status bar: 'Saved' and 'Offline' stay hidden at rest; error state still reveals Retry
+        assert not win.autosave_label.isVisible()
+        assert not win.offline_row.isVisible()
+        win._on_inspector_save_state_changed("error", "Save failed — Retry")
+        app.processEvents()
         assert win.autosave_label.isVisible()
+        win._on_inspector_save_state_changed("saved", "Saved")
+        app.processEvents()
+        assert not win.autosave_label.isVisible()
 
         # Bottom-edge safety: nav pane reserves bottom padding so rows never collide with status bar
         assert win.nav_pane.layout().contentsMargins().bottom() >= 8
