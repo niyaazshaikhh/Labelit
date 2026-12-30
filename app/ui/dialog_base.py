@@ -2,7 +2,7 @@
 
 Standing rules enforced here for every dialog, pop-up, and sub-window:
 - Colours, fonts, spacing, borders, scroll bars, and icons come from theme.py only.
-- Same header (icon badge + title + subtitle + × close) and footer (hint left, Cancel | Primary right).
+- Same header (icon badge + title + subtitle) and footer (hint left, Cancel | Primary right); native OS title bar provides the single close (×) button.
 - Esc closes safely; Enter confirms only safe defaults (never Delete/Restore/destructive actions).
 - Tab order flows cleanly through fields to buttons.
 - Size automatically clamps to the active screen and respects current UI zoom scale.
@@ -238,7 +238,7 @@ class StyledDialog(QDialog):
             subtitle,
             icon_name,
             accent=accent,
-            on_close=self.reject,
+            on_close=None,  # Native OS title bar already provides the single close (×) button
         )
         root.addWidget(self.header_frame)
 

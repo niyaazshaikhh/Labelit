@@ -900,7 +900,33 @@ QFrame#dropSlot {{
 }}
 QWidget#wsSidebar {{
     background-color: {c["ws_rail_bg"]};
-    border-right: 1px solid {c["border"]};
+    border: none;
+}}
+QFrame#wsRailDivider {{
+    background-color: {c["border"]};
+    border: none;
+    min-height: 1px;
+    max-height: 1px;
+}}
+QScrollArea#wsStripScroll, QWidget#wsStripHolder {{
+    background-color: transparent;
+    border: none;
+}}
+QToolButton#wsRailActionBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0px;
+    color: {c["muted"]};
+}}
+QToolButton#wsRailActionBtn:hover {{
+    background-color: {c["ws_rail_item_hover"]};
+    border-color: transparent;
+    color: {c["text_strong"]};
+}}
+QToolButton#wsRailActionBtn:pressed {{
+    background-color: {c["sel_bg"]};
+    color: {c["sel_text"]};
 }}
 /* Inspector Phase 1 scoped tokens */
 QWidget#workspaceInspector {{
@@ -994,9 +1020,13 @@ QListWidget#wsList {{
     outline: 0;
 }}
 QListWidget#wsList::item {{
-    padding: 1px 2px;
-    border-radius: 4px;
-    margin: 1px 0;
+    padding: 1px 4px 1px 3px;
+    border-left: 3px solid transparent;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+    border-top-left-radius: 0px;
+    border-bottom-left-radius: 0px;
+    margin: 1px 0px;
 }}
 QListWidget#marksList {{
     background-color: transparent;
@@ -1020,38 +1050,39 @@ QListWidget#marksList::item:hover:!selected {{
 QListWidget#wsList::item:selected, QListWidget#wsList::item:selected:!active {{
     background-color: {c["ws_rail_item_active"]};
     color: {c["sel_text"]};
-    border: 1px solid {c["ws_rail_item_active_border"]};
+    border: none;
+    border-left: 3px solid {c["ws_rail_item_active_border"]};
 }}
 QListWidget#wsList::item:hover:!selected {{
     background-color: {c["ws_rail_item_hover"]};
 }}
 QFrame#wsInitTile {{
-    background-color: {c["input_bg"]};
-    border: 1px solid {c["border"]};
-    border-radius: 6px;
+    background-color: {c["hover_bg"]};
+    border: 1px solid transparent;
+    border-radius: 8px;
 }}
 QFrame#wsInitTile:hover {{
-    background-color: {c["hover_bg"]};
-    border-color: {c["hover_border"]};
+    background-color: {c["sel_bg"]};
+    border: 1px solid {c["hover_border"]};
 }}
 QFrame#wsInitTileActive {{
-    background-color: {c["sel_bg"]};
-    border: 1px solid {c["primary"]};
-    border-radius: 6px;
+    background-color: {c["primary"]};
+    border: 1px solid transparent;
+    border-radius: 8px;
 }}
 QFrame#wsInitTileTemp {{
-    background-color: {c["input_bg"]};
+    background-color: transparent;
     border: 1px dashed {c["unsaved_fg"]};
-    border-radius: 6px;
+    border-radius: 8px;
 }}
 QFrame#wsInitTileTemp:hover {{
-    background-color: {c["hover_bg"]};
-    border-color: {c["hover_border"]};
+    background-color: {c["ws_rail_item_hover"]};
+    border-color: {c["unsaved_fg"]};
 }}
 QFrame#wsInitTileDrop {{
     background-color: {c["sel_bg"]};
     border: 2px solid {c["primary"]};
-    border-radius: 6px;
+    border-radius: 8px;
 }}
 QWidget#cardWidget {{
     background-color: {c["bg"]};

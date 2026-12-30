@@ -549,33 +549,27 @@ class _WsInitialsTile(QFrame):
         tooltip: str,
         active: bool,
         is_temp: bool,
+        count: int = 0,
+        colors: dict[str, str] | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.ws_id = ws_id
+        self._initials = initials
         self._active = active
         self._is_temp = is_temp
+        self._count = int(count or 0)
+        self._colors = dict(colors or {})
         self._base_tooltip = tooltip
         self._drop_cue = ""
         self._base_obj = (
             "wsInitTileActive" if active else ("wsInitTileTemp" if is_temp else "wsInitTile")
         )
         self.setObjectName(self._base_obj)
-        self.setFixedSize(36, 32)
+        self.setFixedSize(34, 34)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAcceptDrops(True)
         self.setToolTip(tooltip)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lbl = QLabel(initials)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        lbl.setStyleSheet(
-            "font-weight: 700; font-size: 9pt; color: "
-            + ("#FFFFFF;" if active else ("#CCA700;" if is_temp else "#CCCCCC;"))
-        )
-        lay.addWidget(lbl)
 
     def drop_cue(self) -> str:
         return self._drop_cue
@@ -668,18 +662,48 @@ class _WsInitialsTile(QFrame):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        if self._active:
+            fg = QColor("#FFFFFF")
+        elif self._is_temp:
+            fg = QColor(self._colors.get("unsaved_fg", "#CCA700"))
+        else:
+            fg = QColor(self._colors.get("text", "#CCCCCC"))
+        f_init = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        f_init.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.25)
+        has_badge = bool(self._drop_cue) or (self._count > 0 and not self._active)
+        text_rect = self.rect().adjusted(0, 3, -2, 0) if has_badge else self.rect()
+        p.setFont(f_init)
+        p.setPen(fg)
+        p.drawText(text_rect, int(Qt.AlignmentFlag.AlignCenter), self._initials)
         if self._drop_cue:
-            p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             badge = "+" if "Add" in self._drop_cue else ("C" if "Copy" in self._drop_cue else "M")
-            col = QColor("#3794FF" if badge == "C" else "#0078D4")
+            col = QColor("#3794FF" if badge == "C" else self._colors.get("primary", "#0078D4"))
             p.setBrush(col)
             p.setPen(Qt.PenStyle.NoPen)
             p.drawEllipse(self.width() - 12, 1, 11, 11)
             p.setFont(QFont("Segoe UI", 6, QFont.Weight.Bold))
             p.setPen(QColor("#FFFFFF"))
             p.drawText(QRect(self.width() - 12, 1, 11, 11), int(Qt.AlignmentFlag.AlignCenter), badge)
-            p.end()
+        elif self._count > 0 and not self._active:
+            badge_txt = str(self._count) if self._count < 100 else "99+"
+            fb = QFont("Segoe UI", 6, QFont.Weight.Bold)
+            p.setFont(fb)
+            fm = QFontMetrics(fb)
+            bw = max(12, fm.horizontalAdvance(badge_txt) + 5)
+            bh = 12
+            br = QRect(self.width() - bw, 0, bw, bh)
+            bg = QColor(self._colors.get("ws_rail_bg", "#181818"))
+            p.setBrush(bg)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(br.adjusted(-1, -1, 1, 1), 6, 6)
+            p.setBrush(QColor(self._colors.get("primary", "#0078D4")))
+            p.drawRoundedRect(br, 6, 6)
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(br, int(Qt.AlignmentFlag.AlignCenter), badge_txt)
+        p.end()
 
 
 class _WorkspaceCard(QFrame):
@@ -1383,6 +1407,14 @@ class WorkspacePane(QWidget):
         self._colors = dict(theme_colors(effective))
         if hasattr(self, "ws_list") and hasattr(self.ws_list, "set_accent_color"):
             self.ws_list.set_accent_color(self._colors["primary"])
+        for btn, ic_name in (
+            (getattr(self, "sb_new_btn", None), "plus"),
+            (getattr(self, "sb_more_btn", None), "ellipsis"),
+            (getattr(self, "strip_new_btn", None), "plus"),
+            (getattr(self, "strip_more_btn", None), "ellipsis"),
+        ):
+            if btn is not None:
+                btn.setIcon(lucide_icon(ic_name, color=self._colors["muted"], size=14))
         self.refresh()
 
     def set_store(self, store: DataStore) -> None:
@@ -1533,17 +1565,24 @@ class WorkspacePane(QWidget):
         self.ws_list.installEventFilter(self)
         sb_lay.addWidget(self.ws_list, 1)
 
+        sb_div = QFrame()
+        sb_div.setObjectName("wsRailDivider")
+        sb_lay.addWidget(sb_div)
+
         sb_actions = QHBoxLayout()
+        sb_actions.setContentsMargins(2, 4, 2, 0)
         sb_actions.setSpacing(4)
         self.sb_new_btn = QToolButton()
-        self.sb_new_btn.setObjectName("iconBtn")
-        self.sb_new_btn.setIcon(lucide_icon("plus", size=14))
+        self.sb_new_btn.setObjectName("wsRailActionBtn")
+        self.sb_new_btn.setFixedSize(26, 26)
+        self.sb_new_btn.setIcon(lucide_icon("plus", color=self._colors["muted"], size=14))
         self.sb_new_btn.setToolTip("New Workspace")
         self.sb_new_btn.clicked.connect(lambda: self.create_new_workspace_inline(is_temp=False))
 
         self.sb_more_btn = QToolButton()
-        self.sb_more_btn.setObjectName("iconBtn")
-        self.sb_more_btn.setIcon(lucide_icon("ellipsis", size=14))
+        self.sb_more_btn.setObjectName("wsRailActionBtn")
+        self.sb_more_btn.setFixedSize(26, 26)
+        self.sb_more_btn.setIcon(lucide_icon("ellipsis", color=self._colors["muted"], size=14))
         self.sb_more_btn.setToolTip("Workspace options (Temporary, Rename, Duplicate, Delete)")
         self.sb_more_btn.clicked.connect(self._show_more_menu)
 
@@ -1553,38 +1592,45 @@ class WorkspacePane(QWidget):
         sb_lay.addLayout(sb_actions)
         self.ws_stack.addWidget(exp_page)
 
-        # Page 1: Collapsed narrow initials strip (never fully hidden)
+        # Page 1: Collapsed narrow activity rail (VS Code / Linear style)
         col_page = QWidget()
         col_lay = QVBoxLayout(col_page)
-        col_lay.setContentsMargins(4, 6, 4, 6)
-        col_lay.setSpacing(4)
+        col_lay.setContentsMargins(0, 8, 0, 8)
+        col_lay.setSpacing(6)
         col_lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
         self.strip_scroll = QScrollArea()
+        self.strip_scroll.setObjectName("wsStripScroll")
         self.strip_scroll.setWidgetResizable(True)
         self.strip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.strip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.strip_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.strip_holder = QWidget()
+        self.strip_holder.setObjectName("wsStripHolder")
         self.strip_layout = QVBoxLayout(self.strip_holder)
-        self.strip_layout.setContentsMargins(0, 0, 0, 6)
-        self.strip_layout.setSpacing(4)
+        self.strip_layout.setContentsMargins(0, 0, 0, 4)
+        self.strip_layout.setSpacing(6)
         self.strip_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         self.strip_scroll.setWidget(self.strip_holder)
         col_lay.addWidget(self.strip_scroll, 1)
 
+        strip_div = QFrame()
+        strip_div.setObjectName("wsRailDivider")
+        strip_div.setFixedWidth(24)
+        col_lay.addWidget(strip_div, 0, Qt.AlignmentFlag.AlignHCenter)
+
         self.strip_new_btn = QToolButton()
-        self.strip_new_btn.setObjectName("iconBtn")
-        self.strip_new_btn.setIcon(lucide_icon("plus", size=14))
-        self.strip_new_btn.setFixedSize(36, 26)
+        self.strip_new_btn.setObjectName("wsRailActionBtn")
+        self.strip_new_btn.setIcon(lucide_icon("plus", color=self._colors["muted"], size=14))
+        self.strip_new_btn.setFixedSize(28, 28)
         self.strip_new_btn.setToolTip("New Workspace")
         self.strip_new_btn.clicked.connect(lambda: self.create_new_workspace_inline(is_temp=False))
         col_lay.addWidget(self.strip_new_btn, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.strip_more_btn = QToolButton()
-        self.strip_more_btn.setObjectName("iconBtn")
-        self.strip_more_btn.setIcon(lucide_icon("ellipsis", size=14))
-        self.strip_more_btn.setFixedSize(36, 24)
+        self.strip_more_btn.setObjectName("wsRailActionBtn")
+        self.strip_more_btn.setIcon(lucide_icon("ellipsis", color=self._colors["muted"], size=14))
+        self.strip_more_btn.setFixedSize(28, 28)
         self.strip_more_btn.setToolTip("Workspace options (Temporary, Rename, Duplicate, Delete)")
         self.strip_more_btn.clicked.connect(self._show_more_menu)
         col_lay.addWidget(self.strip_more_btn, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -1826,15 +1872,20 @@ class WorkspacePane(QWidget):
                 rl.setSpacing(6)
 
                 ico_lbl = QLabel()
-                ico_col = "#CCA700" if is_temp else ("#4FC1FF" if is_active else "#8B8B8B")
+                ico_col = (
+                    self._colors.get("unsaved_fg", "#CCA700")
+                    if is_temp
+                    else (self._colors["primary"] if is_active else self._colors["muted"])
+                )
                 ico_lbl.setPixmap(lucide_pixmap(ICON_TEMP if is_temp else ICON_WORKSPACE, color=ico_col, size=13))
                 ico_lbl.setFixedSize(15, 15)
                 ico_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 rl.addWidget(ico_lbl)
 
                 name_lbl = QLabel(ws["name"])
+                name_fg = self._colors["sel_text"] if is_active else self._colors["text"]
                 name_lbl.setStyleSheet(
-                    f"color: {'#FFFFFF' if is_active else '#CCCCCC'}; "
+                    f"color: {name_fg}; background: transparent; border: none; "
                     f"font-weight: {'600' if is_active else '400'}; font-size: 8.5pt;"
                 )
                 rl.addWidget(name_lbl, 1)
@@ -1843,8 +1894,16 @@ class WorkspacePane(QWidget):
                 pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 pill.setFixedHeight(17)
                 pill.setMinimumWidth(20)
+                is_dark = QColor(self._colors.get("bg", "#1F1F1F")).lightness() < 128
+                if is_active:
+                    pill_bg = "rgba(255, 255, 255, 34)" if is_dark else "rgba(0, 120, 212, 34)"
+                    pill_fg = self._colors["sel_text"]
+                else:
+                    pill_bg = "rgba(255, 255, 255, 18)" if is_dark else "rgba(15, 23, 42, 18)"
+                    pill_fg = self._colors["muted"]
                 pill.setStyleSheet(
-                    pill_stylesheet("#4FC1FF" if is_active else "#8B8B8B", font_pt=6.8)
+                    f"background-color: {pill_bg}; color: {pill_fg}; border: none; "
+                    "border-radius: 8px; padding: 0px 5px; font-size: 7pt; font-weight: 600;"
                 )
                 rl.addWidget(pill)
 
@@ -1874,6 +1933,8 @@ class WorkspacePane(QWidget):
                     tooltip=tip,
                     active=(ws_id == active_id),
                     is_temp=is_temp,
+                    count=count,
+                    colors=self._colors,
                 )
                 tile.clicked.connect(self.switch_workspace)
                 tile.context_requested.connect(self._show_ws_menu_at)
