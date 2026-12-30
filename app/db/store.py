@@ -1857,6 +1857,69 @@ class DataStore:
         ).fetchone()
         return int(row[0]) if row else 0
 
+    def get_workspace_workflow_summary(
+        self, workspace_id: str, *, include_details: bool = False
+    ) -> dict[str, Any]:
+        """Return workflow counts (and optionally full graph details) for a workspace."""
+        if not workspace_id:
+            return {
+                "workflow_count": 0,
+                "node_count": 0,
+                "edge_count": 0,
+                "has_content": False,
+                "workflows": [],
+            }
+        ws_id = str(workspace_id)
+        if not include_details:
+            wf_row = self.conn.execute(
+                "SELECT COUNT(*) FROM workflows WHERE workspace_id = ?", (ws_id,)
+            ).fetchone()
+            n_row = self.conn.execute(
+                "SELECT COUNT(*) FROM workflow_nodes wn "
+                "JOIN workflows w ON w.id = wn.workflow_id "
+                "WHERE w.workspace_id = ?",
+                (ws_id,),
+            ).fetchone()
+            e_row = self.conn.execute(
+                "SELECT COUNT(*) FROM workflow_edges we "
+                "JOIN workflows w ON w.id = we.workflow_id "
+                "WHERE w.workspace_id = ?",
+                (ws_id,),
+            ).fetchone()
+            nc = int(n_row[0]) if n_row else 0
+            ec = int(e_row[0]) if e_row else 0
+            return {
+                "workflow_count": int(wf_row[0]) if wf_row else 0,
+                "node_count": nc,
+                "edge_count": ec,
+                "has_content": (nc > 0 or ec > 0),
+                "workflows": [],
+            }
+        wfs = self.list_workflows(ws_id)
+        details: list[dict[str, Any]] = []
+        total_nodes = 0
+        total_edges = 0
+        for wf in wfs:
+            wf_id = str(wf["id"])
+            nodes = self.list_workflow_nodes(wf_id)
+            edges = self.list_workflow_edges(wf_id)
+            groups = self.list_workflow_groups(wf_id)
+            total_nodes += len(nodes)
+            total_edges += len(edges)
+            if nodes or edges:
+                entry = dict(wf)
+                entry["nodes"] = nodes
+                entry["edges"] = edges
+                entry["groups"] = groups
+                details.append(entry)
+        return {
+            "workflow_count": len(wfs),
+            "node_count": total_nodes,
+            "edge_count": total_edges,
+            "has_content": (total_nodes > 0 or total_edges > 0),
+            "workflows": details,
+        }
+
     def get_or_create_default_workflow(
         self, workspace_id: str, name: str | None = None
     ) -> dict[str, Any]:
@@ -3206,7 +3269,12 @@ class DataStore:
             if not file_ids:
                 return {}
             ws_ids = [fid[3:] for fid in file_ids if str(fid).startswith("ws:")]
-            raw_ids = [fid for fid in file_ids if not str(fid).startswith("ws:")]
+            wf_ws_ids = [fid[3:] for fid in file_ids if str(fid).startswith("wf:")]
+            raw_ids = [
+                fid
+                for fid in file_ids
+                if not str(fid).startswith("ws:") and not str(fid).startswith("wf:")
+            ]
             if raw_ids:
                 placeholders = ",".join("?" for _ in raw_ids)
                 for r in self.conn.execute(
@@ -3223,6 +3291,12 @@ class DataStore:
                     f"SELECT id, name FROM workspaces WHERE id IN ({ph})", ws_ids
                 ).fetchall():
                     lookup[f"ws:{r['id']}"] = str(r["name"])
+            if wf_ws_ids:
+                ph = ",".join("?" for _ in wf_ws_ids)
+                for r in self.conn.execute(
+                    f"SELECT id FROM workspaces WHERE id IN ({ph})", wf_ws_ids
+                ).fetchall():
+                    lookup[f"wf:{r['id']}"] = "Workflow"
             return lookup
         for r in self.conn.execute("SELECT id, name FROM files").fetchall():
             lookup[str(r["id"])] = str(r["name"])
@@ -3230,6 +3304,7 @@ class DataStore:
             lookup[str(r["id"])] = str(r["title"] or "Screenshot")
         for r in self.conn.execute("SELECT id, name FROM workspaces").fetchall():
             lookup[f"ws:{r['id']}"] = str(r["name"])
+            lookup[f"wf:{r['id']}"] = "Workflow"
         return lookup
 
     def get_references_in_note(self, file_id: str) -> list[dict[str, Any]]:
@@ -3424,6 +3499,28 @@ class DataStore:
         display_names, folder_names = self._build_workspace_display_names(ws_items)
         seen_file_ids: set[str] = set()
         results: list[dict[str, Any]] = []
+
+        # 0. Active workspace's non-empty Workflow canvas (pre-defined name: "Workflow")
+        if target_ws:
+            wf_sum = self.get_workspace_workflow_summary(target_ws, include_details=False)
+            if wf_sum["has_content"]:
+                wf_score = self._fuzzy_score(ql, "workflow canvas flow graph steps")
+                if wf_score > 0:
+                    results.append(
+                        {
+                            "id": f"wf:{target_ws}",
+                            "name": "Workflow",
+                            "display_name": "Workflow",
+                            "folder_name": "",
+                            "ref_kind": "workflow",
+                            "category": "Workflow",
+                            "node_count": int(wf_sum["node_count"]),
+                            "edge_count": int(wf_sum["edge_count"]),
+                            "in_workspace": True,
+                            "status": "workflow",
+                            "resolved_path": "",
+                        }
+                    )
 
         # 1. Active workspace items (prioritized first)
         ws_scored: list[tuple[int, dict[str, Any]]] = []

@@ -2363,6 +2363,7 @@ class MainWindow(QMainWindow):
                 self.workspace_inspector.update_workflow_badge()
             if hasattr(self, "workspace"):
                 self.workspace.set_workflow_active(False)
+                self.workspace.refresh_workflow_card()
             self._update_counts(len(self.explorer.selected_file_paths()))
             self._sync_window_title()
             return
@@ -2428,6 +2429,11 @@ class MainWindow(QMainWindow):
             wc.minimap_toggled.connect(self._on_workflow_minimap_toggled)
             wc.file_data_changed.connect(lambda fid: self.bus.labels_changed.emit(fid))
             wc.workflow_changed.connect(lambda _wid: self._sync_window_title())
+            wc.workflow_changed.connect(
+                lambda _wid: self.workspace.refresh_workflow_card()
+                if hasattr(self, "workspace") and not self.workspace.isHidden()
+                else None
+            )
             wc.open_job_requested.connect(self._open_job_from_workflow)
             self._workflow_canvas = wc
             self.center_stack.addWidget(wc)  # index 5
@@ -3452,6 +3458,16 @@ class MainWindow(QMainWindow):
             self._push_history({"kind": "screenshot", "item_id": cur_shot})
 
     def _jump_to_reference(self, target_id: str) -> None:
+        if str(target_id).startswith("wf:"):
+            ws_id = str(target_id)[3:]
+            ws = self.store.get_workspace(ws_id)
+            if ws is None:
+                self._show_temp_message("Referenced workspace no longer exists.")
+                return
+            if self.workspace.active_workspace_id() != ws_id:
+                self.workspace.switch_workspace(ws_id)
+            self._open_workflow_canvas()
+            return
         # Handle cross-workspace link (`ws:<workspace_id>`)
         if str(target_id).startswith("ws:"):
             ws_id = str(target_id)[3:]

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-REF_TOKEN_RE = re.compile(r"\[\[ref:((?:ws:)?[0-9a-fA-F\-]{8,64})(?:\|([^\]]*))?\]\]")
+REF_TOKEN_RE = re.compile(r"\[\[ref:((?:ws:|wf:)?[0-9a-fA-F\-]{8,64})(?:\|([^\]]*))?\]\]")
 
 
 def format_ref_token(file_id: str, fallback_name: str = "") -> str:

@@ -119,6 +119,31 @@ class HoverPreviewCard(QWidget):
     ) -> bool:
         from app.services.win_nav import is_network_or_unc_path
 
+        if str(file_id).startswith("wf:"):
+            ws_id = str(file_id)[3:]
+            ws = store.get_workspace(ws_id)
+            self.thumb_label.clear()
+            if ws is None:
+                self.title_label.setText("Workflow removed")
+                self.meta_label.setText("⚠ Reference broken")
+                self.note_label.setText("This referenced workspace no longer exists.")
+                self.thumb_label.setText("⚠")
+                self.adjustSize()
+                return True
+            wf_sum = store.get_workspace_workflow_summary(ws_id, include_details=False)
+            nc = int(wf_sum["node_count"])
+            ec = int(wf_sum["edge_count"])
+            self.title_label.setText("Workflow")
+            self.meta_label.setText(
+                f"{nc} node{'s' if nc != 1 else ''} · {ec} link{'s' if ec != 1 else ''}"
+                if wf_sum["has_content"]
+                else "Empty workflow"
+            )
+            self.note_label.setText("Click to open the Workflow Canvas for this workspace.")
+            self.thumb_label.setPixmap(lucide_icon("workflow", color="#4FC1FF", size=34).pixmap(QSize(40, 40)))
+            self.adjustSize()
+            return True
+
         if str(file_id).startswith("ws:"):
             ws = store.get_workspace(file_id[3:])
             self.thumb_label.clear()
@@ -301,6 +326,13 @@ class RichNoteEditor(QTextEdit):
         from app.services.win_nav import is_network_or_unc_path
 
         tid = str(target_id or "")
+        if tid.startswith("wf:"):
+            ws_id = tid[3:]
+            if self.store.get_workspace(ws_id) is None:
+                return False, "Workspace deleted or removed"
+            if not self.store.get_workspace_workflow_summary(ws_id, include_details=False)["has_content"]:
+                return False, "Workflow canvas is empty"
+            return True, ""
         if tid.startswith("ws:"):
             if self.store.get_workspace(tid[3:]) is None:
                 return False, "Workspace deleted or removed"
@@ -466,6 +498,8 @@ class RichNoteEditor(QTextEdit):
 
     def _candidate_icon(self, rec: dict) -> QIcon:
         kind = rec.get("ref_kind")
+        if kind == "workflow":
+            return lucide_icon("workflow", color="#4FC1FF", size=14)
         if kind == "workspace":
             return lucide_icon("layers", color="#4FC1FF", size=14)
         if kind == "screenshot":

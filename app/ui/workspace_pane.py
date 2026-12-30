@@ -706,6 +706,86 @@ class _WsInitialsTile(QFrame):
         p.end()
 
 
+class _WorkflowSummaryCard(QFrame):
+    """Virtual pinned first-slot card representing a non-empty workspace Workflow Canvas."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        *,
+        node_count: int,
+        edge_count: int,
+        workflow_count: int = 1,
+        scale: float = 1.0,
+        colors: dict[str, str] | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._colors = dict(colors or theme_colors("dark"))
+        s = max(0.6, min(1.8, float(scale)))
+        card_w = max(100, int(round(148 * s)))
+        card_h = max(96, int(round(124 * s)))
+        tile_w = card_w - 12
+        tile_h = max(44, int(round(66 * s)))
+        self.setObjectName("wsWorkflowCard")
+        self.setFixedSize(card_w, card_h)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(
+            f"Workflow — {node_count} node{'s' if node_count != 1 else ''}"
+            f" · {edge_count} link{'s' if edge_count != 1 else ''}\n"
+            "Click to open Workflow Canvas. Reference in notes with @Workflow."
+        )
+        self.setAccessibleName(f"Workflow ({node_count} nodes, {edge_count} links)")
+        c = self._colors
+        self.setStyleSheet(
+            f"QFrame#wsWorkflowCard {{ background-color: {c['ws_card_bg']}; "
+            f"border: 1px solid {c['insp_chip_border']}; border-radius: 7px; }}"
+            f"QFrame#wsWorkflowCard:hover {{ background-color: {c['ws_card_hover']}; "
+            f"border: 1px solid {c['primary']}; }}"
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(5, 5, 5, 5)
+        lay.setSpacing(3)
+
+        thumb = QLabel()
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setFixedSize(tile_w, tile_h)
+        thumb.setStyleSheet(
+            f"background-color: {c['insp_chip_bg']}; "
+            f"border: 1px solid {c['insp_chip_border']}; border-radius: 5px;"
+        )
+        ico_sz = max(20, min(32, int(round(26 * s))))
+        thumb.setPixmap(lucide_pixmap("workflow", color=c["link_fg"], size=ico_sz))
+        lay.addWidget(thumb)
+
+        name_lbl = QLabel("Workflow")
+        name_lbl.setStyleSheet(
+            f"color: {c['text_strong']}; font-size: 8pt; font-weight: 600; "
+            "background: transparent; border: none;"
+        )
+        lay.addWidget(name_lbl)
+
+        parts = [f"{node_count} node{'s' if node_count != 1 else ''}"]
+        if edge_count > 0:
+            parts.append(f"{edge_count} link{'s' if edge_count != 1 else ''}")
+        if workflow_count > 1:
+            parts.append(f"{workflow_count} boards")
+        sub_lbl = QLabel(" · ".join(parts))
+        sub_lbl.setStyleSheet(
+            f"color: {c['muted']}; font-size: 7pt; background: transparent; border: none;"
+        )
+        lay.addWidget(sub_lbl)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class _WorkspaceCard(QFrame):
     clicked = Signal(str, str, str, object)  # (row_id, item_type, item_id, Qt.KeyboardModifiers)
     double_clicked = Signal(str, str, str)  # open image/screenshot editor
@@ -1459,6 +1539,10 @@ class WorkspacePane(QWidget):
     def active_workspace_name(self) -> str:
         ws = self.store.get_workspace(self.active_workspace_id())
         return ws["name"] if ws else "Workspace 1"
+
+    def refresh_workflow_card(self) -> None:
+        """Lightweight sync of the virtual Workflow card without rebuilding item thumbnails."""
+        self.refresh()
 
     def set_workflow_active(self, active: bool) -> None:
         self._wf_active = bool(active)
@@ -2598,6 +2682,26 @@ class WorkspacePane(QWidget):
             self._focused_row_id = self._selection_anchor_id or ""
         self._selection_order = [item["workspace_id"] for item in items]
 
+        # Virtual pinned first-slot "Workflow" card (ONLY visible when workspace workflow has content)
+        self.workflow_card: _WorkflowSummaryCard | None = None
+        wf_sum = self.store.get_workspace_workflow_summary(ws_id, include_details=False)
+        show_wf_card = bool(wf_sum["has_content"]) and (
+            not self._filter_text or self._filter_text.lower() in "workflow canvas flow graph"
+        )
+        if show_wf_card:
+            wf_card = _WorkflowSummaryCard(
+                node_count=int(wf_sum["node_count"]),
+                edge_count=int(wf_sum["edge_count"]),
+                workflow_count=int(wf_sum["workflow_count"]),
+                scale=self._thumb_scale,
+                colors=self._colors,
+                parent=self.cards_holder,
+            )
+            wf_card.clicked.connect(self.workflow_requested.emit)
+            wf_card.setAcceptDrops(False)
+            self.workflow_card = wf_card
+            self.cards_layout.addWidget(wf_card)
+
         for item in items:
             wid = item["workspace_id"]
             itype = item["item_type"]
@@ -2729,7 +2833,7 @@ class WorkspacePane(QWidget):
         self.drop_slot.setAcceptDrops(True)
         self.drop_slot.installEventFilter(self)
         self.cards_layout.addWidget(self.drop_slot)
-        self.drop_slot.setVisible(len(items) == 0)
+        self.drop_slot.setVisible(len(items) == 0 and self.workflow_card is None)
         self.cards_layout.invalidate()
         self.cards_holder.updateGeometry()
 

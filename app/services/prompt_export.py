@@ -11,6 +11,7 @@ Hard guarantees:
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -358,6 +359,7 @@ class PromptExportResult:
     duplicate_names: list[str] = field(default_factory=list)
     report_path: Path | None = None
     jsonl_path: Path | None = None
+    workflow_json_path: Path | None = None
     verification: dict[str, Any] = field(default_factory=dict)
 
 
@@ -479,7 +481,8 @@ def collect_workspace_prompt_plan(
     ws_name = ws_meta.get("name") or "workspace"
 
     items = store.list_workspace_items(target_ws_id)
-    if not items:
+    wf_summary = store.get_workspace_workflow_summary(target_ws_id, include_details=True)
+    if not items and not wf_summary.get("has_content"):
         raise ValueError(f"Workspace '{ws_name}' is empty. Drop files or paste a screenshot first.")
 
     file_recs: list[dict[str, Any]] = []
@@ -661,6 +664,7 @@ def collect_workspace_prompt_plan(
         "all_label_fields": all_label_fields,
         "label_map": label_map,
         "links": links,
+        "workflow_summary": wf_summary,
         "total_design_bytes": total_design_bytes,
         "total_screenshot_bytes": total_screenshot_bytes,
         "total_bytes": total_design_bytes + total_screenshot_bytes,
@@ -709,6 +713,14 @@ def _resolve_plan_note_refs(
     def _repl(match: re.Match[str]) -> str:
         tid = match.group(1)
         fallback = match.group(2) or tid[:8]
+        if tid.startswith("wf:"):
+            wf_sum = plan.get("workflow_summary") or {}
+            if wf_sum.get("has_content"):
+                if tid not in seen:
+                    seen.add(tid)
+                    refs.append({"name": "Workflow", "path": "workflow.json"})
+                return "`Workflow` (`workflow.json`)"
+            return "@Workflow (empty workflow)"
         if tid in ref_files:
             name = ref_files[tid]["name"]
             if include_resources:
@@ -737,6 +749,152 @@ def _resolve_plan_note_refs(
         return f"@{fallback} (missing from database)"
 
     return REF_TOKEN_RE.sub(_repl, note_raw or "").strip(), refs
+
+
+def build_workspace_workflow_export(
+    plan: dict[str, Any],
+    *,
+    include_resources: bool = False,
+    copied_file_rel: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Build an LLM-readable structured workflow graph dict, or None when empty."""
+    wf_sum = plan.get("workflow_summary") or {}
+    if not wf_sum.get("has_content"):
+        return None
+    ref_files = plan.get("ref_file_lookup") or {}
+    copied = copied_file_rel or {}
+    out_wfs: list[dict[str, Any]] = []
+    for wf in wf_sum.get("workflows") or []:
+        node_labels: dict[str, str] = {}
+        nodes_out: list[dict[str, Any]] = []
+        for n in wf.get("nodes") or []:
+            nid = str(n.get("id") or "")
+            nkind = str(n.get("node_kind") or "file")
+            ref_type = str(n.get("ref_type") or "")
+            ref_id = str(n.get("ref_id") or "")
+            title = str(n.get("title") or "").strip()
+            file_info: dict[str, str] | None = None
+            if ref_type == "file" and (ref_id in ref_files or isinstance(n.get("file_record"), dict)):
+                frec = ref_files[ref_id] if ref_id in ref_files else n["file_record"]
+                fname = str(frec.get("name") or "")
+                if not title:
+                    title = fname
+                if include_resources:
+                    fpath = copied.get(ref_id, "")
+                else:
+                    fpath = str(frec.get("resolved_path") or "")
+                file_info = {"name": fname, "path": fpath}
+            if not title:
+                title = f"{nkind.title()} node"
+            node_labels[nid] = title
+            n_entry: dict[str, Any] = {
+                "id": nid,
+                "kind": nkind,
+                "label": title,
+            }
+            step_kind = str(n.get("step_kind") or "").strip()
+            if step_kind:
+                n_entry["step"] = step_kind
+            note_txt = str(n.get("note") or "").strip()
+            if note_txt:
+                n_entry["note"] = note_txt
+            if file_info is not None:
+                n_entry["file"] = file_info
+            n_entry["position"] = {
+                "x": round(float(n.get("x") or 0.0), 1),
+                "y": round(float(n.get("y") or 0.0), 1),
+            }
+            nodes_out.append(n_entry)
+
+        edges_out: list[dict[str, Any]] = []
+        for e in wf.get("edges") or []:
+            sid = str(e.get("source_node_id") or "")
+            tid = str(e.get("target_node_id") or "")
+            e_entry: dict[str, Any] = {
+                "id": str(e.get("id") or ""),
+                "from_node_id": sid,
+                "from_label": node_labels.get(sid, sid[:8]),
+                "to_node_id": tid,
+                "to_label": node_labels.get(tid, tid[:8]),
+            }
+            lbl = str(e.get("label") or "").strip()
+            if lbl:
+                e_entry["label"] = lbl
+            enote = str(e.get("note") or "").strip()
+            if enote:
+                e_entry["note"] = enote
+            edges_out.append(e_entry)
+
+        groups_out: list[dict[str, Any]] = []
+        for g in wf.get("groups") or []:
+            g_title = str(g.get("title") or g.get("name") or "").strip()
+            groups_out.append(
+                {
+                    "id": str(g.get("id") or ""),
+                    "title": g_title or "Group",
+                }
+            )
+
+        out_wfs.append(
+            {
+                "id": str(wf.get("id") or ""),
+                "name": str(wf.get("name") or "Workflow"),
+                "is_default": bool(wf.get("is_default", 0)),
+                "nodes": nodes_out,
+                "edges": edges_out,
+                "groups": groups_out,
+            }
+        )
+    if not out_wfs:
+        return None
+    return {
+        "schema": "labelit.workflow/v1",
+        "workspace": str(plan.get("ws_name") or ""),
+        "workflow_count": len(out_wfs),
+        "total_nodes": sum(len(w["nodes"]) for w in out_wfs),
+        "total_edges": sum(len(w["edges"]) for w in out_wfs),
+        "workflows": out_wfs,
+    }
+
+
+def render_workflow_markdown_section(wf_export: dict[str, Any]) -> list[str]:
+    """Render an LLM-friendly Markdown summary of exported workflow graphs."""
+    out: list[str] = [
+        "## Workflow",
+        "",
+        "Structured graph exported in `workflow.json` (`labelit.workflow/v1`).",
+        "",
+    ]
+    for wf in wf_export.get("workflows") or []:
+        out.append(f"### {wf['name']}")
+        nodes = wf.get("nodes") or []
+        edges = wf.get("edges") or []
+        if nodes:
+            out.append("**Nodes:**")
+            for n in nodes:
+                meta_parts = [n["kind"]]
+                if n.get("step"):
+                    meta_parts.append(f"step: {n['step']}")
+                line = f"- **{n['label']}** ({', '.join(meta_parts)})"
+                finfo = n.get("file")
+                if finfo and finfo.get("path"):
+                    line += f" — `{finfo['path']}`"
+                elif finfo and finfo.get("name"):
+                    line += f" — `{finfo['name']}`"
+                if n.get("note"):
+                    line += f": {n['note']}"
+                out.append(line)
+            out.append("")
+        if edges:
+            out.append("**Connections:**")
+            for e in edges:
+                arrow = f"--[{e['label']}]-->" if e.get("label") else "-->"
+                line = f"- {e['from_label']} {arrow} {e['to_label']}"
+                if e.get("note"):
+                    line += f": {e['note']}"
+                out.append(line)
+            out.append("")
+    return out
 
 
 def _build_rendered_image_cache(plan: dict[str, Any]) -> dict[str, Any]:
@@ -1189,6 +1347,21 @@ def execute_workspace_prompt_plan(
                         lines.append(line)
                 lines.append("")
 
+        # Write structured LLM-readable workflow.json & append Markdown summary when non-empty
+        wf_export = build_workspace_workflow_export(
+            plan,
+            include_resources=include_resources,
+            copied_file_rel=copied_file_rel,
+        )
+        workflow_json_path: Path | None = None
+        if wf_export is not None:
+            workflow_json_path = bundle_dir / "workflow.json"
+            workflow_json_path.write_text(
+                json.dumps(wf_export, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            lines.extend(render_workflow_markdown_section(wf_export))
+
         prompt_path = bundle_dir / "prompt.md"
         prompt_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
@@ -1286,6 +1459,7 @@ def execute_workspace_prompt_plan(
             duplicate_names=list(plan["duplicate_names"]),
             report_path=report_path,
             jsonl_path=jsonl_path,
+            workflow_json_path=workflow_json_path,
             verification=verification,
         )
     except ExportCancelledError:
