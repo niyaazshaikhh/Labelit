@@ -3674,7 +3674,11 @@ class WorkspacePane(QWidget):
         return len(removed_snaps)
 
     def _activate_focused_or_selected(self) -> None:
-        from app.services.filesystem import open_in_coreldraw, open_in_default_app
+        from app.services.filesystem import (
+            RASTER_PREVIEW_EXTENSIONS,
+            open_in_coreldraw,
+            open_in_default_app,
+        )
 
         target_ids = self.selected_row_ids()
         if not target_ids and self._focused_row_id in self._selection_order:
@@ -3682,6 +3686,16 @@ class WorkspacePane(QWidget):
         if not target_ids:
             return
         items_by_id = {it["workspace_id"]: it for it in self.store.list_workspace_items(self.active_workspace_id())}
+        if len(target_ids) == 1:
+            it = items_by_id.get(target_ids[0])
+            if it is not None:
+                if it["item_type"] == "screenshot":
+                    self.item_edit_requested.emit("screenshot", str(it["item_id"]))
+                    return
+                rp = str((it.get("record") or {}).get("resolved_path") or "")
+                if rp and Path(rp).suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
+                    self.item_edit_requested.emit("file", str(it["item_id"]))
+                    return
         file_paths: list[Path] = []
         shots: list[tuple[str, str]] = []
         for rid in target_ids:
@@ -3886,18 +3900,24 @@ class WorkspacePane(QWidget):
         menu = QMenu(self)
         handlers: dict = {}
 
-        a_open = menu.addAction(lucide_icon("external-link", size=14), "Open\tEnter")
-        handlers["open"] = a_open
+        is_single_image_file = False
+        if sel_count == 1 and item_type == "file":
+            rec = self.store.get_file_record(item_id)
+            is_single_image_file = bool(
+                rec and Path(rec["resolved_path"]).suffix.lower() in RASTER_PREVIEW_EXTENSIONS
+            )
+
+        if sel_count == 1 and item_type == "screenshot":
+            handlers["open"] = menu.addAction(lucide_icon("pencil", size=14), "Open in Image Editor\tEnter")
+        elif is_single_image_file:
+            handlers["open"] = menu.addAction(lucide_icon("pencil", size=14), "Open in Image Editor\tEnter")
+            handlers["open_external"] = menu.addAction(lucide_icon("external-link", size=14), "Open in External App")
+        else:
+            handlers["open"] = menu.addAction(lucide_icon("external-link", size=14), "Open\tEnter")
         a_preview = menu.addAction(lucide_icon("eye", size=14), "Quick Preview\tSpace")
         handlers["preview"] = a_preview
         a_note = menu.addAction(lucide_icon("file-text", size=14), "Edit Item Note & Labels…")
         handlers["note"] = a_note
-        if sel_count == 1 and item_type == "screenshot":
-            handlers["edit"] = menu.addAction(lucide_icon("pencil", size=14), "Annotate Screenshot")
-        elif sel_count == 1 and item_type == "file":
-            rec = self.store.get_file_record(item_id)
-            if rec and Path(rec["resolved_path"]).suffix.lower() in RASTER_PREVIEW_EXTENSIONS:
-                handlers["edit"] = menu.addAction(lucide_icon("pencil", size=14), "Annotate Image")
 
         if item_type == "file":
             menu.addSeparator()
@@ -3952,6 +3972,14 @@ class WorkspacePane(QWidget):
         sel_ids = h["sel_ids"]
         if chosen is h.get("open"):
             self._activate_focused_or_selected()
+        elif chosen is h.get("open_external"):
+            from app.services.filesystem import open_in_default_app
+
+            rec = self.store.get_file_record(item_id)
+            if rec and rec.get("resolved_path"):
+                _ok, msg = open_in_default_app(Path(str(rec["resolved_path"])))
+                if msg:
+                    self.status_message.emit(msg)
         elif chosen is h.get("preview"):
             self.quick_preview_requested.emit(row_id)
         elif chosen is h.get("note"):

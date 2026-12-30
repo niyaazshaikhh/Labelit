@@ -246,15 +246,40 @@ def test_enter_activation_and_kind_icon_reveal_in_browser(tmp_path: Path) -> Non
         ws.refresh()
         app.processEvents()
 
-        # Enter on single disk card calls open_in_default_app (mocked)
+        # Enter on single image card opens Labelit's built-in Image Editor (NOT external app!)
         order = list(ws._selection_order)
         QTest.mouseClick(ws._cards_by_row_id[order[0]], Qt.MouseButton.LeftButton)
         app.processEvents()
         with patch("app.services.filesystem.open_in_default_app", return_value=(True, "Opened")) as mock_open:
             QTest.keyClick(ws.cards_holder, Qt.Key.Key_Return)
             app.processEvents()
+            assert mock_open.call_count == 0
+            assert win.is_editor_active() is True
+            win.return_to_files()
+            app.processEvents()
+            assert win.is_editor_active() is False
+
+        # Context menu for single image shows "Open in Image Editor" + "Open in External App"
+        _menu, _h = ws._build_card_context_menu(order[0], "file", ws._cards_by_row_id[order[0]].item_id)
+        assert "Image Editor" in _h["open"].text()
+        assert "open_external" in _h
+
+        # Enter on a non-image file (.txt) still calls open_in_default_app (mocked)
+        doc_path = files[0].parent / "brief.txt"
+        doc_path.write_text("notes", encoding="utf-8")
+        doc_entry = store.add_workspace_file(doc_path, workspace_id=ws_id)
+        ws.refresh()
+        app.processEvents()
+        QTest.mouseClick(ws._cards_by_row_id[doc_entry["workspace_id"]], Qt.MouseButton.LeftButton)
+        app.processEvents()
+        with patch("app.services.filesystem.open_in_default_app", return_value=(True, "Opened")) as mock_open:
+            QTest.keyClick(ws.cards_holder, Qt.Key.Key_Return)
+            app.processEvents()
             assert mock_open.call_count == 1
-            assert mock_open.call_args[0][0] == files[0]
+            assert mock_open.call_args[0][0] == doc_path
+        store.remove_workspace_item(doc_entry["workspace_id"])
+        ws.refresh()
+        app.processEvents()
 
         # Enter with >5 disk files asks confirmation first
         QTest.keyClick(ws.cards_holder, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
