@@ -50,6 +50,20 @@
 
 ## Installation (Clone & Start)
 
+### Option A — Standalone Windows Executable (No Python Needed)
+
+Download **`Labelit-v0.2.0-windows-x64.zip`** from [Releases](https://github.com/niyaazshaikhh/Labelit/releases), extract it anywhere, and double-click **`Labelit.exe`**.
+
+To build the `.exe` yourself from source:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1
+```
+
+This builds `dist\Labelit\Labelit.exe` and `dist\Labelit-v0.2.0-windows-x64.zip`.
+
+### Option B — Clone & Start From Source (Recommended for Development)
+
 ### 1. Clone the repository
 
 ```powershell

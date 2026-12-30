@@ -78,8 +78,9 @@ $ReqFile = Join-Path $RepoRoot "requirements.txt"
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 
 if ($IncludeDev) {
-    & $VenvPython -m pip install pytest>=8.0
-    if ($LASTEXITCODE -ne 0) { throw "pytest installation failed." }
+    $DevReq = Join-Path $RepoRoot "requirements-dev.txt"
+    & $VenvPython -m pip install -r $DevReq
+    if ($LASTEXITCODE -ne 0) { throw "Development dependency installation failed." }
 }
 
 # Smoke-check core imports
