@@ -57,11 +57,19 @@ flowchart LR
 | `app/config.py` | 137 | `AppConfig` load/save, default splitter sizes, theme, layout flags |
 
 ### Persistence (`app/db/`)
-| File | Lines | Responsibility |
-| --- | ---: | --- |
-| `app/db/store.py` | 4,261 | **Monolith hotspot.** `DataStore` (WAL, `synchronous = NORMAL`, `foreign_keys = ON`, optional FTS5), all CRUD/query/sync methods |
-| `app/db/schema.sql` | — | SQLite DDL defining 24 tables + indexes |
-| `app/db/mentions.py` | 43 | `REF_TOKEN_RE` parsing/formatting for `[[ref:<uuid>|<name>]]` and `[[ref:ws:<uuid>|<name>]]` |
+| File | Responsibility |
+| --- | --- |
+| `app/db/store.py` | Thin `DataStore` facade composing all 7 mixins; WAL, `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 15000`, `cache_size = -16384`, `temp_store = MEMORY`; re-exports constants for backward compatibility |
+| `app/db/constants.py` | `SCHEMA_VERSION`, `DEFAULT_ELEMENT_TYPES`, `VALID_STATUSES`, `VALID_LINK_TYPES`, `LINK_TYPE_LABELS`, `JOB_STEP_ROLES`, `JOB_STEP_LABEL_MAP`, `utc_now_iso()` |
+| `app/db/schema.sql` | SQLite DDL defining 24 tables and performance indexes |
+| `app/db/schema_migrations.py` | `SchemaMixin` — idempotent table, column, FTS5, and index migrations (runs once at startup) |
+| `app/db/files_repo.py` | `FilesMixin` — file registration, lookup, statuses, labels, bulk apply, relink, element types, tags |
+| `app/db/groups_links_repo.py` | `GroupsLinksMixin` — groups/jobs CRUD, group items, typed links, note mentions |
+| `app/db/workspaces_repo.py` | `WorkspacesMixin` — workspaces CRUD, batched `list_workspace_items()` (no N+1), screenshots, exports, image marks/crops |
+| `app/db/workflows_repo.py` | `WorkflowsMixin` — workflows, nodes, edges, groups, snapshots, templates |
+| `app/db/search_repo.py` | `SearchMixin` — note name lookup, `@`-mention & rich candidate search, single-transaction `rebuild_search_index()`, `search_files()` |
+| `app/db/label_schema_repo.py` | `LabelSchemaMixin` — dynamic label panel field defs & dropdown/choice lists |
+| `app/db/mentions.py` | `REF_TOKEN_RE` parsing/formatting for `[[ref:<uuid>|<name>]]` and `[[ref:ws:<uuid>|<name>]]` |
 
 ### Services (`app/services/`)
 | File | Lines | Responsibility |
@@ -159,9 +167,9 @@ flowchart LR
 
 ## 5. Monolith Hotspots & Roadmap Alignment
 
-The 7 files above 3,000 lines (`workflow_canvas.py`, `main_window.py`, `workspace_pane.py`, `store.py`, `explorer_pane.py`, `nav_pane.py`, `screenshot_editor.py`) are the primary candidates for incremental decomposition in later roadmap phases.
+The 6 remaining UI files above 3,000 lines (`workflow_canvas.py`, `main_window.py`, `workspace_pane.py`, `explorer_pane.py`, `nav_pane.py`, `screenshot_editor.py`) are the primary candidates for incremental decomposition in later roadmap phases.
 
 **Roadmap status notes:**
-- **Phase 1 — AI & Developer Map:** Completed by `AGENTS.md` + `ARCHITECTURE.md`.
-- **Phase 2 — DB Layer Audit & Modularization:** Note that `store.py` **already enables** `WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and **FTS5** indexing. Future Phase 2 work should focus on splitting `store.py` into focused repositories and auditing slow queries/indexes rather than re-adding WAL/FTS5.
+- **Phase 1 — AI & Developer Map:** Complete (`AGENTS.md` + `ARCHITECTURE.md`).
+- **Phase 2 — DB Layer Audit & Modularization:** Complete. Split `store.py` (4,261 lines) into 7 focused repository mixins + `constants.py` + thin `DataStore` facade; added 11 missing performance indexes (verified by `EXPLAIN QUERY PLAN`); tuned desktop PRAGMAs (`cache_size = -16384`, `temp_store = MEMORY`, `busy_timeout = 15000`); removed DDL from `_hidden_tag_keys()` read path; batched `list_workspace_items()` (2 queries vs N+1) and `rebuild_search_index()` (single transaction, ~23× faster on 500 files).
 - **Later Phases (3–10):** Service/UI decomposition of the remaining monoliths, performance profiling on large folders & SMB shares, domain-agnostic schema templates/presets, plugin-style file-type handlers, unified icon-first design audit, and end-to-end sync/regression automation.

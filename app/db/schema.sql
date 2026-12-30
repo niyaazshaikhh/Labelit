@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS files (
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+CREATE INDEX IF NOT EXISTS idx_files_updated_at ON files(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_files_status_updated ON files(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);
 CREATE INDEX IF NOT EXISTS idx_files_size ON files(size_bytes);
 CREATE INDEX IF NOT EXISTS idx_files_ext ON files(ext);
@@ -92,6 +94,8 @@ CREATE TABLE IF NOT EXISTS file_tags (
     PRIMARY KEY (file_id, tag_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_id);
+
 CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -113,6 +117,8 @@ CREATE TABLE IF NOT EXISTS group_items (
     added_at TEXT NOT NULL,
     PRIMARY KEY (group_id, entity_type, entity_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_group_items_entity ON group_items(entity_type, entity_id);
 
 -- Phase 2: persistent @-mentions extracted from notes (survive rename/move via UUID)
 CREATE TABLE IF NOT EXISTS note_mentions (
@@ -161,6 +167,8 @@ CREATE TABLE IF NOT EXISTS workspace_items (
     UNIQUE (workspace_id, item_type, item_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_workspace_items_item ON workspace_items(item_type, item_id);
+
 CREATE TABLE IF NOT EXISTS links (
     id TEXT PRIMARY KEY,
     source_type TEXT NOT NULL CHECK (source_type IN ('file', 'page', 'object', 'screenshot')),
@@ -198,6 +206,8 @@ CREATE TABLE IF NOT EXISTS screenshots (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_screenshots_file ON screenshots(file_id);
+
 CREATE TABLE IF NOT EXISTS annotations (
     id TEXT PRIMARY KEY,
     screenshot_id TEXT NOT NULL REFERENCES screenshots(id) ON DELETE CASCADE,
@@ -213,6 +223,8 @@ CREATE TABLE IF NOT EXISTS annotations (
     z_order INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_annotations_shot ON annotations(screenshot_id);
 
 -- Phase 5: CDR page, layer, and object indexing
 CREATE TABLE IF NOT EXISTS cdr_indexes (
@@ -252,6 +264,8 @@ CREATE TABLE IF NOT EXISTS cdr_layers (
     editable INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE INDEX IF NOT EXISTS idx_cdr_layers_page ON cdr_layers(page_id);
+
 CREATE TABLE IF NOT EXISTS cdr_objects (
     id TEXT PRIMARY KEY,
     file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
@@ -290,6 +304,8 @@ CREATE TABLE IF NOT EXISTS index_jobs (
     error_code TEXT,
     error_message TEXT NOT NULL DEFAULT ''
 );
+
+CREATE INDEX IF NOT EXISTS idx_index_jobs_file ON index_jobs(file_id);
 
 -- Workflow Canvas (mapping only — never executes or modifies real files)
 CREATE TABLE IF NOT EXISTS workflows (
