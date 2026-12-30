@@ -9,8 +9,8 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QKeyEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from app.config import AppConfig, ensure_data_layout
@@ -231,6 +231,107 @@ def test_fallback_badges_protected_paths_and_clean_shutdown(tmp_path: Path) -> N
         app.processEvents()
         exp.shutdown()
         slow_gate.set()
+    finally:
+        win.close()
+        app.processEvents()
+        store.close()
+
+
+def test_smooth_wheel_scroll_and_unified_search_scope_chip(tmp_path: Path) -> None:
+    lib = tmp_path / "Skydive"
+    lib.mkdir()
+    for i in range(60):
+        (lib / f"item_{i:02d}.txt").write_text("x", encoding="utf-8")
+
+    app, win, store = _make_win(tmp_path, lib, view_mode="grid")
+    try:
+        exp = win.explorer
+        assert exp.wait_for_load(2500) is True
+        exp.grid.doItemsLayout()
+        app.processEvents()
+
+        # 1) Unified search group hosts both search_edit and steady-width scope chip
+        assert exp.search_group.isAncestorOf(exp.search_edit)
+        assert exp.search_group.isAncestorOf(exp.search_scope_btn)
+        assert exp.search_scope_btn.text() == "+ Subfolders"
+        w_sub = exp.search_scope_btn.width()
+        exp.set_search_scope("this")
+        app.processEvents()
+        assert exp.search_scope_btn.text() == "This folder"
+        assert exp.search_scope_btn.width() == w_sub
+        exp.set_search_scope("subfolders")
+        app.processEvents()
+        assert "includes all subfolders" in exp.search_scope_btn.toolTip().lower()
+
+        # 2) Notched mouse wheel glides smoothly (incremental, not instant jump)
+        grid = exp.grid
+        sb = grid.verticalScrollBar()
+        assert sb.maximum() > 100
+        sb.setValue(0)
+        ev = QWheelEvent(
+            QPointF(40, 40),
+            QPointF(40, 40),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        grid.wheelEvent(ev)
+        assert grid._smooth_scroll._timer.isActive() is True
+        assert sb.value() == 0
+        # Advance ticks -> moves smoothly toward 68px target
+        grid._smooth_scroll._tick()
+        first = sb.value()
+        assert 0 < first < 68
+        for _ in range(40):
+            if not grid._smooth_scroll._timer.isActive():
+                break
+            grid._smooth_scroll._tick()
+        assert sb.value() == 68
+        assert grid._smooth_scroll._timer.isActive() is False
+
+        # 3) High-res trackpad pixelDelta applies 1:1 immediately
+        ev_tp = QWheelEvent(
+            QPointF(40, 40),
+            QPointF(40, 40),
+            QPoint(0, -25),
+            QPoint(0, -25),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        grid.wheelEvent(ev_tp)
+        assert sb.value() == 93
+        assert grid._smooth_scroll._timer.isActive() is False
+
+        # 4) Ctrl+Wheel passes through (does not start smooth scroll)
+        ev_ctrl = QWheelEvent(
+            QPointF(40, 40),
+            QPointF(40, 40),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.ControlModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        assert grid._smooth_scroll.handle_wheel(ev_ctrl) is False
+
+        # 5) Table view also supports smooth wheel scrolling and cleans up on shutdown
+        exp.set_view_mode("list")
+        app.processEvents()
+        tbl = exp.table
+        tsb = tbl.verticalScrollBar()
+        assert tsb.maximum() > 50
+        tsb.setValue(0)
+        tbl.wheelEvent(ev)
+        assert tbl._smooth_scroll._timer.isActive() is True
+        exp.shutdown()
+        assert tbl._smooth_scroll._timer.isActive() is False
+        assert grid._smooth_scroll._timer.isActive() is False
     finally:
         win.close()
         app.processEvents()

@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileSystemModel,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -566,12 +567,94 @@ class _BrowserRenameEdit(QLineEdit):
         super().focusOutEvent(event)
 
 
+class _SmoothScroller(QObject):
+    """Smooth eased wheel scrolling for QAbstractItemView (keeps Ctrl+Wheel zoom & trackpad 1:1)."""
+
+    def __init__(self, view: QAbstractItemView, step_px: int = 68) -> None:
+        super().__init__(view)
+        self._view = view
+        self._step_px = step_px
+        self._target: float | None = None
+        self._pos: float = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+        sb = view.verticalScrollBar()
+        sb.sliderPressed.connect(self.stop)
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._target = None
+
+    def handle_wheel(self, event) -> bool:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return False
+        pd = event.pixelDelta()
+        ad = event.angleDelta()
+        # Leave horizontal-only gestures to the view / back-forward swipe filter
+        if abs(pd.x()) > abs(pd.y()) or (pd.isNull() and abs(ad.x()) > abs(ad.y())):
+            return False
+        sb = self._view.verticalScrollBar()
+        if sb.maximum() <= sb.minimum():
+            return False
+        # High-resolution trackpad / precision wheel: apply 1:1 immediately
+        if not pd.isNull() and pd.y() != 0:
+            self.stop()
+            nv = max(sb.minimum(), min(sb.maximum(), sb.value() - pd.y()))
+            sb.setValue(nv)
+            event.accept()
+            return True
+        if ad.y() == 0:
+            return False
+        delta_px = -(ad.y() / 120.0) * self._step_px
+        if self._target is None or not self._timer.isActive():
+            self._pos = float(sb.value())
+            self._target = self._pos
+        else:
+            # If user flipped scroll direction mid-glide, pivot from current position
+            cur_dir = self._target - self._pos
+            if (cur_dir > 0 and delta_px < 0) or (cur_dir < 0 and delta_px > 0):
+                self._pos = float(sb.value())
+                self._target = self._pos
+        self._target = max(float(sb.minimum()), min(float(sb.maximum()), self._target + delta_px))
+        if not self._timer.isActive():
+            self._timer.start()
+        event.accept()
+        return True
+
+    def _tick(self) -> None:
+        if self._target is None:
+            self._timer.stop()
+            return
+        sb = self._view.verticalScrollBar()
+        diff = self._target - self._pos
+        if abs(diff) < 0.75:
+            sb.setValue(int(round(self._target)))
+            self.stop()
+            return
+        self._pos += diff * 0.28
+        sb.setValue(int(round(self._pos)))
+
+
 class _DraggableTable(QTableWidget):
     """QTableWidget supporting reliable real-mouse drags into Workspace."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._drag_start_pos = None
+        self._smooth_scroll = _SmoothScroller(self, step_px=56)
+
+    def stop_smooth_scroll(self) -> None:
+        self._smooth_scroll.stop()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self._smooth_scroll.handle_wheel(event):
+            return
+        super().wheelEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._smooth_scroll.stop()
+        super().hideEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -656,6 +739,15 @@ class _DraggableList(QListWidget):
         self._marquee_autoscroll_timer.setInterval(30)
         self._marquee_autoscroll_timer.timeout.connect(self._tick_marquee_autoscroll)
         self._on_marquee_selection_cb = None
+        self._smooth_scroll = _SmoothScroller(self, step_px=68)
+
+    def stop_smooth_scroll(self) -> None:
+        self._smooth_scroll.stop()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self._smooth_scroll.handle_wheel(event):
+            return
+        super().wheelEvent(event)
 
     def set_marquee_accent(self, color_hex: str) -> None:
         self._marquee_accent_hex = color_hex or "#0078D4"
@@ -833,6 +925,7 @@ class _DraggableList(QListWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._drag_start_pos = None
+        self._smooth_scroll.stop()
         self.stop_marquee()
         super().hideEvent(event)
 
@@ -1179,28 +1272,44 @@ class ExplorerPane(QWidget):
         self.addr_stack.addWidget(self.path_edit)
         nav_bar.addWidget(self.addr_stack, 1)
 
-        # Windows Explorer-style "Search <folder name>" box with scope toggle chip
+        # Unified Windows Explorer / VS Code-style "Search <folder>" box with inline scope toggle chip
+        self.search_group = QFrame()
+        self.search_group.setObjectName("browserSearchGroup")
+        self.search_group.setFixedHeight(28)
+        sg_lay = QHBoxLayout(self.search_group)
+        sg_lay.setContentsMargins(0, 0, 2, 0)
+        sg_lay.setSpacing(0)
+
         self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("browserSearchInput")
         self.search_edit.setPlaceholderText("Search folder")
         self.search_edit.setToolTip("Search current folder (Ctrl+F · Esc clears)")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(112)
-        self.search_edit.setMaximumWidth(185)
-        self.search_edit.setFixedHeight(28)
+        self.search_edit.setMinimumWidth(104)
+        self.search_edit.setMaximumWidth(178)
+        self.search_edit.setFixedHeight(26)
         self._search_icon_action = QAction(lucide_icon("search", size=13, color="#8B8B8B"), "", self.search_edit)
         self.search_edit.addAction(self._search_icon_action, QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.textChanged.connect(self._on_search_text_changed)
         self.search_edit.installEventFilter(self)
-        nav_bar.addWidget(self.search_edit)
+        sg_lay.addWidget(self.search_edit, 1)
 
-        self.search_scope_btn = QPushButton("Subfolders")
-        self.search_scope_btn.setObjectName("iconBtn")
+        self.search_divider = QFrame()
+        self.search_divider.setObjectName("browserSearchDivider")
+        self.search_divider.setFixedWidth(1)
+        self.search_divider.setFixedHeight(16)
+        sg_lay.addWidget(self.search_divider)
+
+        self.search_scope_btn = QPushButton("+ Subfolders")
+        self.search_scope_btn.setObjectName("browserSearchScopeBtn")
         self.search_scope_btn.setCheckable(True)
         self.search_scope_btn.setChecked(True)
-        self.search_scope_btn.setFixedHeight(26)
-        self.search_scope_btn.setStyleSheet("padding: 0 5px; font-size: 7.5pt; border-radius: 4px;")
+        self.search_scope_btn.setFixedHeight(22)
+        self.search_scope_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.search_scope_btn.clicked.connect(self._toggle_search_scope)
-        nav_bar.addWidget(self.search_scope_btn)
+        sg_lay.addWidget(self.search_scope_btn)
+        nav_bar.addWidget(self.search_group)
+        self._apply_search_group_style()
         self._sync_search_scope_btn()
 
         self.sort_combo = QComboBox()
@@ -1298,6 +1407,8 @@ class ExplorerPane(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.verticalScrollBar().setSingleStep(20)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.setIconSize(QSize(24, 24))
@@ -1332,6 +1443,7 @@ class ExplorerPane(QWidget):
         self.grid.setBatchSize(40)
         self.grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.grid.verticalScrollBar().setSingleStep(24)
         self.grid.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.grid.setMouseTracking(True)
         self.grid_delegate = _BrowserGridDelegate(self)
@@ -1811,6 +1923,8 @@ class ExplorerPane(QWidget):
         self._colors = dict(theme_colors(effective))
         if hasattr(self, "grid"):
             self.grid.set_marquee_accent(self._colors["browser_card_sel_border"])
+        self._apply_search_group_style()
+        self._sync_search_scope_btn()
         self._update_nav_buttons()
         self._update_sort_btn_tooltip()
         self.grid.viewport().update()
@@ -1853,6 +1967,9 @@ class ExplorerPane(QWidget):
         self._search_spinner_timer.stop()
         if hasattr(self, "grid"):
             self.grid.stop_marquee()
+            self.grid.stop_smooth_scroll()
+        if hasattr(self, "table"):
+            self.table.stop_smooth_scroll()
         self._typeahead_timer.stop()
         if hasattr(self, "_visible_thumb_timer"):
             self._visible_thumb_timer.stop()
@@ -1912,17 +2029,60 @@ class ExplorerPane(QWidget):
         if self.search_edit.text().strip():
             self._start_subfolder_search()
 
+    def _apply_search_group_style(self) -> None:
+        if not hasattr(self, "search_group"):
+            return
+        c = self._colors
+        self.search_group.setStyleSheet(
+            f"QFrame#browserSearchGroup {{ background-color: {c['input_bg']}; "
+            f"border: 1px solid {c['border']}; border-radius: 5px; }}"
+        )
+        self.search_edit.setStyleSheet(
+            f"QLineEdit#browserSearchInput {{ background: transparent; border: none; "
+            f"color: {c['text']}; padding: 0 4px 0 2px; }}"
+        )
+        self.search_divider.setStyleSheet(
+            f"QFrame#browserSearchDivider {{ background-color: {c['border']}; border: none; }}"
+        )
+
     def _sync_search_scope_btn(self) -> None:
         if not hasattr(self, "search_scope_btn"):
             return
         is_sub = self._search_scope == "subfolders"
+        c = self._colors
         self.search_scope_btn.setChecked(is_sub)
-        self.search_scope_btn.setText("Subfolders" if is_sub else "This folder")
-        self.search_scope_btn.setToolTip(
-            "Search scope: Subfolders (recursive, capped for safety) — click to switch to This folder"
-            if is_sub
-            else "Search scope: This folder only — click to include Subfolders"
+        self.search_scope_btn.setText("+ Subfolders" if is_sub else "This folder")
+        self.search_scope_btn.setAccessibleName(
+            "Search scope: include subfolders" if is_sub else "Search scope: this folder only"
         )
+        self.search_scope_btn.setToolTip(
+            "Search scope: includes all subfolders inside this folder.\n"
+            "Click to search this folder only."
+            if is_sub
+            else "Search scope: checks this folder only.\n"
+            "Click to include subfolders."
+        )
+        if is_sub:
+            self.search_scope_btn.setStyleSheet(
+                f"QPushButton#browserSearchScopeBtn {{ background-color: {c['insp_chip_bg']}; "
+                f"color: {c['insp_chip_fg']}; border: 1px solid {c['insp_chip_border']}; border-radius: 4px; "
+                f"padding: 0 6px; margin: 0 1px 0 3px; font-size: 7.5pt; font-weight: 500; }}"
+                f"QPushButton#browserSearchScopeBtn:hover {{ border-color: {c['primary']}; }}"
+            )
+        else:
+            self.search_scope_btn.setStyleSheet(
+                f"QPushButton#browserSearchScopeBtn {{ background-color: transparent; "
+                f"color: {c['muted']}; border: 1px solid transparent; border-radius: 4px; "
+                f"padding: 0 6px; margin: 0 1px 0 3px; font-size: 7.5pt; font-weight: 400; }}"
+                f"QPushButton#browserSearchScopeBtn:hover {{ background-color: {c['hover_bg']}; color: {c['text']}; }}"
+            )
+        fm = self.search_scope_btn.fontMetrics()
+        steady_w = max(
+            78,
+            fm.horizontalAdvance("+ Subfolders") + 18,
+            fm.horizontalAdvance("This folder") + 18,
+        )
+        self.search_scope_btn.setFixedWidth(steady_w)
 
     def _tick_search_spinner(self) -> None:
         if not self._search_active:
@@ -2429,6 +2589,9 @@ class ExplorerPane(QWidget):
         self.clear_typeahead()
         if hasattr(self, "grid"):
             self.grid.stop_marquee()
+            self.grid.stop_smooth_scroll()
+        if hasattr(self, "table"):
+            self.table.stop_smooth_scroll()
         if push_history:
             self._history = self._history[: self._history_idx + 1]
             self._history.append(resolved)
