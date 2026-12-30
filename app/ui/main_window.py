@@ -460,7 +460,7 @@ class _ExportCheckTask(QRunnable):
 
 _EXPLORER_MIN_WIDTH = 180
 _EXPLORER_MAX_WIDTH = 480
-_EXPLORER_DEFAULT_WIDTH = 215
+_EXPLORER_DEFAULT_WIDTH = 188
 _EXPLORER_MAX_RATIO = 0.40
 
 
@@ -916,6 +916,18 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 3)
         self.splitter.setStretchFactor(2, 1)
         self.splitter.setSizes(self._sanitize_splitter_sizes(config.splitter_sizes))
+        QTimer.singleShot(
+            0,
+            lambda: (
+                self.splitter.setSizes(self._sanitize_splitter_sizes(self.config.splitter_sizes)),
+                self.mid_splitter.setSizes(self._sanitize_mid_sizes(self.config.mid_splitter_sizes)),
+            )
+            if self.center_stack.currentIndex() == 0
+            and not self.left_panel.isHidden()
+            and not self.right_panel.isHidden()
+            and not self.workspace.isHidden()
+            else None,
+        )
         self.splitter.splitterMoved.connect(self._on_main_splitter_moved)
         self.splitter.handle_double_clicked.connect(self._on_splitter_handle_double_clicked)
         self.mid_splitter.splitterMoved.connect(lambda _p, _i: cancel_animation(self.mid_splitter, "splitter"))
@@ -2760,7 +2772,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _sanitize_splitter_sizes(sizes: list[int] | None) -> list[int]:
-        default = [_EXPLORER_DEFAULT_WIDTH, 835, 370]
+        default = [_EXPLORER_DEFAULT_WIDTH, 861, 391]
         if not sizes or len(sizes) != 3:
             return default
         left, mid, right = int(sizes[0]), int(sizes[1]), int(sizes[2])
@@ -2774,7 +2786,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _sanitize_mid_sizes(sizes: list[int] | None) -> list[int]:
-        default = [310, 420]
+        default = [486, 314]
         if not sizes or len(sizes) != 2:
             return default
         top, bot = int(sizes[0]), int(sizes[1])
@@ -3112,22 +3124,22 @@ class MainWindow(QMainWindow):
         self._pre_editor_state = None
         self.left_panel.setVisible(True)
         self.workspace.setVisible(True)
-        self.workspace.set_sidebar_visible(False)
-        self.workspace.set_sidebar_width(215)
+        self.workspace.set_sidebar_visible(True)
+        self.workspace.set_sidebar_width(200)
         self.right_panel.setVisible(True)
-        self.splitter.setSizes([215, 835, 370])
-        self.mid_splitter.setSizes([310, 420])
+        self.splitter.setSizes([188, 861, 391])
+        self.mid_splitter.setSizes([486, 314])
         self.resize(1440, 860)
         self.config.window_width = 1440
         self.config.window_height = 860
         self.config.window_maximized = False
-        self.config.splitter_sizes = [215, 835, 370]
-        self.config.mid_splitter_sizes = [310, 420]
+        self.config.splitter_sizes = [188, 861, 391]
+        self.config.mid_splitter_sizes = [486, 314]
         self.config.left_panel_visible = True
         self.config.workspace_panel_visible = True
         self.config.right_panel_visible = True
-        self.config.ws_list_visible = False
-        self.config.ws_list_width = 215
+        self.config.ws_list_visible = True
+        self.config.ws_list_width = 200
         self.config.editor_side_visible = True
         self.config.editor_side_width = 256
         self.config.ui_zoom = 1.0

@@ -63,8 +63,8 @@ class AppConfig:
     active_center_tab: int = 0
     active_right_tab: int = 0
     active_workspace_id: str = ""
-    ws_list_width: int = 215
-    ws_list_visible: bool = False
+    ws_list_width: int = 200
+    ws_list_visible: bool = True
     left_panel_visible: bool = True
     explorer_expanded_keys: list[str] = field(default_factory=list)
     explorer_qa_order: list[str] = field(default_factory=list)
