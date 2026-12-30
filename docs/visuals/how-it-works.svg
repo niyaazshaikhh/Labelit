@@ -1,0 +1,423 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="760" viewBox="0 0 1600 760" role="img" aria-labelledby="name desc">
+<title id="name">How Labelit works</title>
+<desc id="desc">Collect original files read-only. Label items and link notes in a workspace. Annotate images, pages, lines and timestamps. Map review steps and export a structured bundle offline.</desc>
+<!-- ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE. -->
+<defs>
+<linearGradient id="slate" x2="1" y2="0.5"><stop stop-color="#0d1117"/><stop offset="1" stop-color="#141922"/></linearGradient>
+<radialGradient id="goldLight"><stop stop-color="#ffbb2e"/><stop offset="1" stop-color="#ffbb2e" stop-opacity="0"/></radialGradient>
+<radialGradient id="blueLight"><stop stop-color="#0078d4"/><stop offset="1" stop-color="#0078d4" stop-opacity="0"/></radialGradient>
+<radialGradient id="shade"><stop stop-color="#020509"/><stop offset="1" stop-color="#020509" stop-opacity="0"/></radialGradient>
+<linearGradient id="fileFace" x2="0.22" y2="1"><stop stop-color="#2b3441"/><stop offset="1" stop-color="#1b222c"/></linearGradient>
+<linearGradient id="folderFace" x2="0.1" y2="1"><stop stop-color="#ffe18b"/><stop offset="1" stop-color="#ffab1c"/></linearGradient>
+<linearGradient id="folderBack" x2="0.6" y2="1"><stop stop-color="#f5ab24"/><stop offset="1" stop-color="#c26207"/></linearGradient>
+<linearGradient id="artwork" x2="1" y2="0.2"><stop stop-color="#0078d4"/><stop offset="1" stop-color="#08558f"/></linearGradient>
+<linearGradient id="panel" x2="0.55" y2="1"><stop stop-color="#202934"/><stop offset="1" stop-color="#161b22"/></linearGradient>
+
+    <linearGradient id="rim" x2="0.35" y2="1">
+      <stop stop-color="#60646e"/>
+      <stop offset=".55" stop-color="#34353b"/>
+      <stop offset="1" stop-color="#303037"/>
+    </linearGradient>
+    <linearGradient id="base" x2="0.55" y2="1">
+      <stop stop-color="#303138"/>
+      <stop offset=".55" stop-color="#191a20"/>
+      <stop offset="1" stop-color="#0b0b10"/>
+    </linearGradient>
+    <linearGradient id="face" x1=".2" y1=".08" x2=".45" y2="1">
+      <stop stop-color="#fff29c"/>
+      <stop offset=".36" stop-color="#ffe169"/>
+      <stop offset="1" stop-color="#ff9900"/>
+    </linearGradient>
+    <linearGradient id="foot" gradientUnits="userSpaceOnUse" x1="87" y1="149" x2="147" y2="230">
+      <stop stop-color="#911f00"/>
+      <stop offset=".29" stop-color="#b53d02"/>
+      <stop offset=".56" stop-color="#fb8300"/>
+      <stop offset="1" stop-color="#ffc22c"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0" y1=".5" x2=".9" y2=".33">
+      <stop stop-color="#ffcb00" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#ffc31b" stop-opacity=".2"/>
+      <stop offset="1" stop-color="#ffe779"/>
+    </linearGradient>
+    <linearGradient id="lip" x2=".25" y2="1">
+      <stop stop-color="#ac4e00"/>
+      <stop offset=".55" stop-color="#ffce47"/>
+      <stop offset="1" stop-color="#ffffc7"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="0" y1="42" x2="0" y2="174">
+      <stop stop-color="#ffffd4"/>
+      <stop offset=".64" stop-color="#fff396" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#ffcb4a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="roll" gradientUnits="userSpaceOnUse" x1="87" y1="149" x2="110" y2="180">
+      <stop stop-color="#ffb700" stop-opacity="0"/>
+      <stop offset=".17" stop-color="#ffb700" stop-opacity="0"/>
+      <stop offset=".64" stop-color="#ffdf54" stop-opacity=".24"/>
+      <stop offset=".82" stop-color="#ff9400" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#e95600" stop-opacity=".92"/>
+    </linearGradient>
+    <!-- The two sides of the folded label share the lower left curve. -->
+    <path id="ribbon" d="M62 144H226Q232 144 228 150L208 172Q204 176 207 181L222 202Q226 208 220 208H99Q62 208 62 174Z"/>
+    <path id="tag" d="M62 174V75Q62 69 66 65L86 44Q90 40 96 40H114Q120 40 124 45L140 65Q144 70 144 76V130Q144 144 131 153L92 182C76 194 84 208 99 208Q62 208 62 174Z"/>
+
+</defs>
+<rect x="0" y="0" width="1600" height="760" rx="0" fill="url(#slate)" stroke="none" stroke-width="1" />
+<ellipse cx="445" cy="275" rx="675" ry="440" fill="url(#goldLight)" opacity="0.115"/>
+<ellipse cx="1265" cy="374" rx="645" ry="488" fill="url(#blueLight)" opacity="0.235"/>
+<path d="M16 16h.01 M44 16h.01 M72 16h.01 M100 16h.01 M128 16h.01 M156 16h.01 M184 16h.01 M212 16h.01 M240 16h.01 M268 16h.01 M296 16h.01 M324 16h.01 M352 16h.01 M380 16h.01 M408 16h.01 M436 16h.01 M464 16h.01 M492 16h.01 M520 16h.01 M548 16h.01 M576 16h.01 M604 16h.01 M632 16h.01 M660 16h.01 M688 16h.01 M716 16h.01 M744 16h.01 M772 16h.01 M800 16h.01 M828 16h.01 M856 16h.01 M884 16h.01 M912 16h.01 M940 16h.01 M968 16h.01 M996 16h.01 M1024 16h.01 M1052 16h.01 M1080 16h.01 M1108 16h.01 M1136 16h.01 M1164 16h.01 M1192 16h.01 M1220 16h.01 M1248 16h.01 M1276 16h.01 M1304 16h.01 M1332 16h.01 M1360 16h.01 M1388 16h.01 M1416 16h.01 M1444 16h.01 M1472 16h.01 M1500 16h.01 M1528 16h.01 M1556 16h.01 M1584 16h.01 M16 44h.01 M44 44h.01 M72 44h.01 M100 44h.01 M128 44h.01 M156 44h.01 M184 44h.01 M212 44h.01 M240 44h.01 M268 44h.01 M296 44h.01 M324 44h.01 M352 44h.01 M380 44h.01 M408 44h.01 M436 44h.01 M464 44h.01 M492 44h.01 M520 44h.01 M548 44h.01 M576 44h.01 M604 44h.01 M632 44h.01 M660 44h.01 M688 44h.01 M716 44h.01 M744 44h.01 M772 44h.01 M800 44h.01 M828 44h.01 M856 44h.01 M884 44h.01 M912 44h.01 M940 44h.01 M968 44h.01 M996 44h.01 M1024 44h.01 M1052 44h.01 M1080 44h.01 M1108 44h.01 M1136 44h.01 M1164 44h.01 M1192 44h.01 M1220 44h.01 M1248 44h.01 M1276 44h.01 M1304 44h.01 M1332 44h.01 M1360 44h.01 M1388 44h.01 M1416 44h.01 M1444 44h.01 M1472 44h.01 M1500 44h.01 M1528 44h.01 M1556 44h.01 M1584 44h.01 M16 72h.01 M44 72h.01 M72 72h.01 M100 72h.01 M128 72h.01 M156 72h.01 M184 72h.01 M212 72h.01 M240 72h.01 M268 72h.01 M296 72h.01 M324 72h.01 M352 72h.01 M380 72h.01 M408 72h.01 M436 72h.01 M464 72h.01 M492 72h.01 M520 72h.01 M548 72h.01 M576 72h.01 M604 72h.01 M632 72h.01 M660 72h.01 M688 72h.01 M716 72h.01 M744 72h.01 M772 72h.01 M800 72h.01 M828 72h.01 M856 72h.01 M884 72h.01 M912 72h.01 M940 72h.01 M968 72h.01 M996 72h.01 M1024 72h.01 M1052 72h.01 M1080 72h.01 M1108 72h.01 M1136 72h.01 M1164 72h.01 M1192 72h.01 M1220 72h.01 M1248 72h.01 M1276 72h.01 M1304 72h.01 M1332 72h.01 M1360 72h.01 M1388 72h.01 M1416 72h.01 M1444 72h.01 M1472 72h.01 M1500 72h.01 M1528 72h.01 M1556 72h.01 M1584 72h.01 M16 100h.01 M44 100h.01 M72 100h.01 M100 100h.01 M128 100h.01 M156 100h.01 M184 100h.01 M212 100h.01 M240 100h.01 M268 100h.01 M296 100h.01 M324 100h.01 M352 100h.01 M380 100h.01 M408 100h.01 M436 100h.01 M464 100h.01 M492 100h.01 M520 100h.01 M548 100h.01 M576 100h.01 M604 100h.01 M632 100h.01 M660 100h.01 M688 100h.01 M716 100h.01 M744 100h.01 M772 100h.01 M800 100h.01 M828 100h.01 M856 100h.01 M884 100h.01 M912 100h.01 M940 100h.01 M968 100h.01 M996 100h.01 M1024 100h.01 M1052 100h.01 M1080 100h.01 M1108 100h.01 M1136 100h.01 M1164 100h.01 M1192 100h.01 M1220 100h.01 M1248 100h.01 M1276 100h.01 M1304 100h.01 M1332 100h.01 M1360 100h.01 M1388 100h.01 M1416 100h.01 M1444 100h.01 M1472 100h.01 M1500 100h.01 M1528 100h.01 M1556 100h.01 M1584 100h.01 M16 128h.01 M44 128h.01 M72 128h.01 M100 128h.01 M128 128h.01 M156 128h.01 M184 128h.01 M212 128h.01 M240 128h.01 M268 128h.01 M296 128h.01 M324 128h.01 M352 128h.01 M380 128h.01 M408 128h.01 M436 128h.01 M464 128h.01 M492 128h.01 M520 128h.01 M548 128h.01 M576 128h.01 M604 128h.01 M632 128h.01 M660 128h.01 M688 128h.01 M716 128h.01 M744 128h.01 M772 128h.01 M800 128h.01 M828 128h.01 M856 128h.01 M884 128h.01 M912 128h.01 M940 128h.01 M968 128h.01 M996 128h.01 M1024 128h.01 M1052 128h.01 M1080 128h.01 M1108 128h.01 M1136 128h.01 M1164 128h.01 M1192 128h.01 M1220 128h.01 M1248 128h.01 M1276 128h.01 M1304 128h.01 M1332 128h.01 M1360 128h.01 M1388 128h.01 M1416 128h.01 M1444 128h.01 M1472 128h.01 M1500 128h.01 M1528 128h.01 M1556 128h.01 M1584 128h.01 M16 156h.01 M44 156h.01 M72 156h.01 M100 156h.01 M128 156h.01 M156 156h.01 M184 156h.01 M212 156h.01 M240 156h.01 M268 156h.01 M296 156h.01 M324 156h.01 M352 156h.01 M380 156h.01 M408 156h.01 M436 156h.01 M464 156h.01 M492 156h.01 M520 156h.01 M548 156h.01 M576 156h.01 M604 156h.01 M632 156h.01 M660 156h.01 M688 156h.01 M716 156h.01 M744 156h.01 M772 156h.01 M800 156h.01 M828 156h.01 M856 156h.01 M884 156h.01 M912 156h.01 M940 156h.01 M968 156h.01 M996 156h.01 M1024 156h.01 M1052 156h.01 M1080 156h.01 M1108 156h.01 M1136 156h.01 M1164 156h.01 M1192 156h.01 M1220 156h.01 M1248 156h.01 M1276 156h.01 M1304 156h.01 M1332 156h.01 M1360 156h.01 M1388 156h.01 M1416 156h.01 M1444 156h.01 M1472 156h.01 M1500 156h.01 M1528 156h.01 M1556 156h.01 M1584 156h.01 M16 184h.01 M44 184h.01 M72 184h.01 M100 184h.01 M128 184h.01 M156 184h.01 M184 184h.01 M212 184h.01 M240 184h.01 M268 184h.01 M296 184h.01 M324 184h.01 M352 184h.01 M380 184h.01 M408 184h.01 M436 184h.01 M464 184h.01 M492 184h.01 M520 184h.01 M548 184h.01 M576 184h.01 M604 184h.01 M632 184h.01 M660 184h.01 M688 184h.01 M716 184h.01 M744 184h.01 M772 184h.01 M800 184h.01 M828 184h.01 M856 184h.01 M884 184h.01 M912 184h.01 M940 184h.01 M968 184h.01 M996 184h.01 M1024 184h.01 M1052 184h.01 M1080 184h.01 M1108 184h.01 M1136 184h.01 M1164 184h.01 M1192 184h.01 M1220 184h.01 M1248 184h.01 M1276 184h.01 M1304 184h.01 M1332 184h.01 M1360 184h.01 M1388 184h.01 M1416 184h.01 M1444 184h.01 M1472 184h.01 M1500 184h.01 M1528 184h.01 M1556 184h.01 M1584 184h.01 M16 212h.01 M44 212h.01 M72 212h.01 M100 212h.01 M128 212h.01 M156 212h.01 M184 212h.01 M212 212h.01 M240 212h.01 M268 212h.01 M296 212h.01 M324 212h.01 M352 212h.01 M380 212h.01 M408 212h.01 M436 212h.01 M464 212h.01 M492 212h.01 M520 212h.01 M548 212h.01 M576 212h.01 M604 212h.01 M632 212h.01 M660 212h.01 M688 212h.01 M716 212h.01 M744 212h.01 M772 212h.01 M800 212h.01 M828 212h.01 M856 212h.01 M884 212h.01 M912 212h.01 M940 212h.01 M968 212h.01 M996 212h.01 M1024 212h.01 M1052 212h.01 M1080 212h.01 M1108 212h.01 M1136 212h.01 M1164 212h.01 M1192 212h.01 M1220 212h.01 M1248 212h.01 M1276 212h.01 M1304 212h.01 M1332 212h.01 M1360 212h.01 M1388 212h.01 M1416 212h.01 M1444 212h.01 M1472 212h.01 M1500 212h.01 M1528 212h.01 M1556 212h.01 M1584 212h.01 M16 240h.01 M44 240h.01 M72 240h.01 M100 240h.01 M128 240h.01 M156 240h.01 M184 240h.01 M212 240h.01 M240 240h.01 M268 240h.01 M296 240h.01 M324 240h.01 M352 240h.01 M380 240h.01 M408 240h.01 M436 240h.01 M464 240h.01 M492 240h.01 M520 240h.01 M548 240h.01 M576 240h.01 M604 240h.01 M632 240h.01 M660 240h.01 M688 240h.01 M716 240h.01 M744 240h.01 M772 240h.01 M800 240h.01 M828 240h.01 M856 240h.01 M884 240h.01 M912 240h.01 M940 240h.01 M968 240h.01 M996 240h.01 M1024 240h.01 M1052 240h.01 M1080 240h.01 M1108 240h.01 M1136 240h.01 M1164 240h.01 M1192 240h.01 M1220 240h.01 M1248 240h.01 M1276 240h.01 M1304 240h.01 M1332 240h.01 M1360 240h.01 M1388 240h.01 M1416 240h.01 M1444 240h.01 M1472 240h.01 M1500 240h.01 M1528 240h.01 M1556 240h.01 M1584 240h.01 M16 268h.01 M44 268h.01 M72 268h.01 M100 268h.01 M128 268h.01 M156 268h.01 M184 268h.01 M212 268h.01 M240 268h.01 M268 268h.01 M296 268h.01 M324 268h.01 M352 268h.01 M380 268h.01 M408 268h.01 M436 268h.01 M464 268h.01 M492 268h.01 M520 268h.01 M548 268h.01 M576 268h.01 M604 268h.01 M632 268h.01 M660 268h.01 M688 268h.01 M716 268h.01 M744 268h.01 M772 268h.01 M800 268h.01 M828 268h.01 M856 268h.01 M884 268h.01 M912 268h.01 M940 268h.01 M968 268h.01 M996 268h.01 M1024 268h.01 M1052 268h.01 M1080 268h.01 M1108 268h.01 M1136 268h.01 M1164 268h.01 M1192 268h.01 M1220 268h.01 M1248 268h.01 M1276 268h.01 M1304 268h.01 M1332 268h.01 M1360 268h.01 M1388 268h.01 M1416 268h.01 M1444 268h.01 M1472 268h.01 M1500 268h.01 M1528 268h.01 M1556 268h.01 M1584 268h.01 M16 296h.01 M44 296h.01 M72 296h.01 M100 296h.01 M128 296h.01 M156 296h.01 M184 296h.01 M212 296h.01 M240 296h.01 M268 296h.01 M296 296h.01 M324 296h.01 M352 296h.01 M380 296h.01 M408 296h.01 M436 296h.01 M464 296h.01 M492 296h.01 M520 296h.01 M548 296h.01 M576 296h.01 M604 296h.01 M632 296h.01 M660 296h.01 M688 296h.01 M716 296h.01 M744 296h.01 M772 296h.01 M800 296h.01 M828 296h.01 M856 296h.01 M884 296h.01 M912 296h.01 M940 296h.01 M968 296h.01 M996 296h.01 M1024 296h.01 M1052 296h.01 M1080 296h.01 M1108 296h.01 M1136 296h.01 M1164 296h.01 M1192 296h.01 M1220 296h.01 M1248 296h.01 M1276 296h.01 M1304 296h.01 M1332 296h.01 M1360 296h.01 M1388 296h.01 M1416 296h.01 M1444 296h.01 M1472 296h.01 M1500 296h.01 M1528 296h.01 M1556 296h.01 M1584 296h.01 M16 324h.01 M44 324h.01 M72 324h.01 M100 324h.01 M128 324h.01 M156 324h.01 M184 324h.01 M212 324h.01 M240 324h.01 M268 324h.01 M296 324h.01 M324 324h.01 M352 324h.01 M380 324h.01 M408 324h.01 M436 324h.01 M464 324h.01 M492 324h.01 M520 324h.01 M548 324h.01 M576 324h.01 M604 324h.01 M632 324h.01 M660 324h.01 M688 324h.01 M716 324h.01 M744 324h.01 M772 324h.01 M800 324h.01 M828 324h.01 M856 324h.01 M884 324h.01 M912 324h.01 M940 324h.01 M968 324h.01 M996 324h.01 M1024 324h.01 M1052 324h.01 M1080 324h.01 M1108 324h.01 M1136 324h.01 M1164 324h.01 M1192 324h.01 M1220 324h.01 M1248 324h.01 M1276 324h.01 M1304 324h.01 M1332 324h.01 M1360 324h.01 M1388 324h.01 M1416 324h.01 M1444 324h.01 M1472 324h.01 M1500 324h.01 M1528 324h.01 M1556 324h.01 M1584 324h.01 M16 352h.01 M44 352h.01 M72 352h.01 M100 352h.01 M128 352h.01 M156 352h.01 M184 352h.01 M212 352h.01 M240 352h.01 M268 352h.01 M296 352h.01 M324 352h.01 M352 352h.01 M380 352h.01 M408 352h.01 M436 352h.01 M464 352h.01 M492 352h.01 M520 352h.01 M548 352h.01 M576 352h.01 M604 352h.01 M632 352h.01 M660 352h.01 M688 352h.01 M716 352h.01 M744 352h.01 M772 352h.01 M800 352h.01 M828 352h.01 M856 352h.01 M884 352h.01 M912 352h.01 M940 352h.01 M968 352h.01 M996 352h.01 M1024 352h.01 M1052 352h.01 M1080 352h.01 M1108 352h.01 M1136 352h.01 M1164 352h.01 M1192 352h.01 M1220 352h.01 M1248 352h.01 M1276 352h.01 M1304 352h.01 M1332 352h.01 M1360 352h.01 M1388 352h.01 M1416 352h.01 M1444 352h.01 M1472 352h.01 M1500 352h.01 M1528 352h.01 M1556 352h.01 M1584 352h.01 M16 380h.01 M44 380h.01 M72 380h.01 M100 380h.01 M128 380h.01 M156 380h.01 M184 380h.01 M212 380h.01 M240 380h.01 M268 380h.01 M296 380h.01 M324 380h.01 M352 380h.01 M380 380h.01 M408 380h.01 M436 380h.01 M464 380h.01 M492 380h.01 M520 380h.01 M548 380h.01 M576 380h.01 M604 380h.01 M632 380h.01 M660 380h.01 M688 380h.01 M716 380h.01 M744 380h.01 M772 380h.01 M800 380h.01 M828 380h.01 M856 380h.01 M884 380h.01 M912 380h.01 M940 380h.01 M968 380h.01 M996 380h.01 M1024 380h.01 M1052 380h.01 M1080 380h.01 M1108 380h.01 M1136 380h.01 M1164 380h.01 M1192 380h.01 M1220 380h.01 M1248 380h.01 M1276 380h.01 M1304 380h.01 M1332 380h.01 M1360 380h.01 M1388 380h.01 M1416 380h.01 M1444 380h.01 M1472 380h.01 M1500 380h.01 M1528 380h.01 M1556 380h.01 M1584 380h.01 M16 408h.01 M44 408h.01 M72 408h.01 M100 408h.01 M128 408h.01 M156 408h.01 M184 408h.01 M212 408h.01 M240 408h.01 M268 408h.01 M296 408h.01 M324 408h.01 M352 408h.01 M380 408h.01 M408 408h.01 M436 408h.01 M464 408h.01 M492 408h.01 M520 408h.01 M548 408h.01 M576 408h.01 M604 408h.01 M632 408h.01 M660 408h.01 M688 408h.01 M716 408h.01 M744 408h.01 M772 408h.01 M800 408h.01 M828 408h.01 M856 408h.01 M884 408h.01 M912 408h.01 M940 408h.01 M968 408h.01 M996 408h.01 M1024 408h.01 M1052 408h.01 M1080 408h.01 M1108 408h.01 M1136 408h.01 M1164 408h.01 M1192 408h.01 M1220 408h.01 M1248 408h.01 M1276 408h.01 M1304 408h.01 M1332 408h.01 M1360 408h.01 M1388 408h.01 M1416 408h.01 M1444 408h.01 M1472 408h.01 M1500 408h.01 M1528 408h.01 M1556 408h.01 M1584 408h.01 M16 436h.01 M44 436h.01 M72 436h.01 M100 436h.01 M128 436h.01 M156 436h.01 M184 436h.01 M212 436h.01 M240 436h.01 M268 436h.01 M296 436h.01 M324 436h.01 M352 436h.01 M380 436h.01 M408 436h.01 M436 436h.01 M464 436h.01 M492 436h.01 M520 436h.01 M548 436h.01 M576 436h.01 M604 436h.01 M632 436h.01 M660 436h.01 M688 436h.01 M716 436h.01 M744 436h.01 M772 436h.01 M800 436h.01 M828 436h.01 M856 436h.01 M884 436h.01 M912 436h.01 M940 436h.01 M968 436h.01 M996 436h.01 M1024 436h.01 M1052 436h.01 M1080 436h.01 M1108 436h.01 M1136 436h.01 M1164 436h.01 M1192 436h.01 M1220 436h.01 M1248 436h.01 M1276 436h.01 M1304 436h.01 M1332 436h.01 M1360 436h.01 M1388 436h.01 M1416 436h.01 M1444 436h.01 M1472 436h.01 M1500 436h.01 M1528 436h.01 M1556 436h.01 M1584 436h.01 M16 464h.01 M44 464h.01 M72 464h.01 M100 464h.01 M128 464h.01 M156 464h.01 M184 464h.01 M212 464h.01 M240 464h.01 M268 464h.01 M296 464h.01 M324 464h.01 M352 464h.01 M380 464h.01 M408 464h.01 M436 464h.01 M464 464h.01 M492 464h.01 M520 464h.01 M548 464h.01 M576 464h.01 M604 464h.01 M632 464h.01 M660 464h.01 M688 464h.01 M716 464h.01 M744 464h.01 M772 464h.01 M800 464h.01 M828 464h.01 M856 464h.01 M884 464h.01 M912 464h.01 M940 464h.01 M968 464h.01 M996 464h.01 M1024 464h.01 M1052 464h.01 M1080 464h.01 M1108 464h.01 M1136 464h.01 M1164 464h.01 M1192 464h.01 M1220 464h.01 M1248 464h.01 M1276 464h.01 M1304 464h.01 M1332 464h.01 M1360 464h.01 M1388 464h.01 M1416 464h.01 M1444 464h.01 M1472 464h.01 M1500 464h.01 M1528 464h.01 M1556 464h.01 M1584 464h.01 M16 492h.01 M44 492h.01 M72 492h.01 M100 492h.01 M128 492h.01 M156 492h.01 M184 492h.01 M212 492h.01 M240 492h.01 M268 492h.01 M296 492h.01 M324 492h.01 M352 492h.01 M380 492h.01 M408 492h.01 M436 492h.01 M464 492h.01 M492 492h.01 M520 492h.01 M548 492h.01 M576 492h.01 M604 492h.01 M632 492h.01 M660 492h.01 M688 492h.01 M716 492h.01 M744 492h.01 M772 492h.01 M800 492h.01 M828 492h.01 M856 492h.01 M884 492h.01 M912 492h.01 M940 492h.01 M968 492h.01 M996 492h.01 M1024 492h.01 M1052 492h.01 M1080 492h.01 M1108 492h.01 M1136 492h.01 M1164 492h.01 M1192 492h.01 M1220 492h.01 M1248 492h.01 M1276 492h.01 M1304 492h.01 M1332 492h.01 M1360 492h.01 M1388 492h.01 M1416 492h.01 M1444 492h.01 M1472 492h.01 M1500 492h.01 M1528 492h.01 M1556 492h.01 M1584 492h.01 M16 520h.01 M44 520h.01 M72 520h.01 M100 520h.01 M128 520h.01 M156 520h.01 M184 520h.01 M212 520h.01 M240 520h.01 M268 520h.01 M296 520h.01 M324 520h.01 M352 520h.01 M380 520h.01 M408 520h.01 M436 520h.01 M464 520h.01 M492 520h.01 M520 520h.01 M548 520h.01 M576 520h.01 M604 520h.01 M632 520h.01 M660 520h.01 M688 520h.01 M716 520h.01 M744 520h.01 M772 520h.01 M800 520h.01 M828 520h.01 M856 520h.01 M884 520h.01 M912 520h.01 M940 520h.01 M968 520h.01 M996 520h.01 M1024 520h.01 M1052 520h.01 M1080 520h.01 M1108 520h.01 M1136 520h.01 M1164 520h.01 M1192 520h.01 M1220 520h.01 M1248 520h.01 M1276 520h.01 M1304 520h.01 M1332 520h.01 M1360 520h.01 M1388 520h.01 M1416 520h.01 M1444 520h.01 M1472 520h.01 M1500 520h.01 M1528 520h.01 M1556 520h.01 M1584 520h.01 M16 548h.01 M44 548h.01 M72 548h.01 M100 548h.01 M128 548h.01 M156 548h.01 M184 548h.01 M212 548h.01 M240 548h.01 M268 548h.01 M296 548h.01 M324 548h.01 M352 548h.01 M380 548h.01 M408 548h.01 M436 548h.01 M464 548h.01 M492 548h.01 M520 548h.01 M548 548h.01 M576 548h.01 M604 548h.01 M632 548h.01 M660 548h.01 M688 548h.01 M716 548h.01 M744 548h.01 M772 548h.01 M800 548h.01 M828 548h.01 M856 548h.01 M884 548h.01 M912 548h.01 M940 548h.01 M968 548h.01 M996 548h.01 M1024 548h.01 M1052 548h.01 M1080 548h.01 M1108 548h.01 M1136 548h.01 M1164 548h.01 M1192 548h.01 M1220 548h.01 M1248 548h.01 M1276 548h.01 M1304 548h.01 M1332 548h.01 M1360 548h.01 M1388 548h.01 M1416 548h.01 M1444 548h.01 M1472 548h.01 M1500 548h.01 M1528 548h.01 M1556 548h.01 M1584 548h.01 M16 576h.01 M44 576h.01 M72 576h.01 M100 576h.01 M128 576h.01 M156 576h.01 M184 576h.01 M212 576h.01 M240 576h.01 M268 576h.01 M296 576h.01 M324 576h.01 M352 576h.01 M380 576h.01 M408 576h.01 M436 576h.01 M464 576h.01 M492 576h.01 M520 576h.01 M548 576h.01 M576 576h.01 M604 576h.01 M632 576h.01 M660 576h.01 M688 576h.01 M716 576h.01 M744 576h.01 M772 576h.01 M800 576h.01 M828 576h.01 M856 576h.01 M884 576h.01 M912 576h.01 M940 576h.01 M968 576h.01 M996 576h.01 M1024 576h.01 M1052 576h.01 M1080 576h.01 M1108 576h.01 M1136 576h.01 M1164 576h.01 M1192 576h.01 M1220 576h.01 M1248 576h.01 M1276 576h.01 M1304 576h.01 M1332 576h.01 M1360 576h.01 M1388 576h.01 M1416 576h.01 M1444 576h.01 M1472 576h.01 M1500 576h.01 M1528 576h.01 M1556 576h.01 M1584 576h.01 M16 604h.01 M44 604h.01 M72 604h.01 M100 604h.01 M128 604h.01 M156 604h.01 M184 604h.01 M212 604h.01 M240 604h.01 M268 604h.01 M296 604h.01 M324 604h.01 M352 604h.01 M380 604h.01 M408 604h.01 M436 604h.01 M464 604h.01 M492 604h.01 M520 604h.01 M548 604h.01 M576 604h.01 M604 604h.01 M632 604h.01 M660 604h.01 M688 604h.01 M716 604h.01 M744 604h.01 M772 604h.01 M800 604h.01 M828 604h.01 M856 604h.01 M884 604h.01 M912 604h.01 M940 604h.01 M968 604h.01 M996 604h.01 M1024 604h.01 M1052 604h.01 M1080 604h.01 M1108 604h.01 M1136 604h.01 M1164 604h.01 M1192 604h.01 M1220 604h.01 M1248 604h.01 M1276 604h.01 M1304 604h.01 M1332 604h.01 M1360 604h.01 M1388 604h.01 M1416 604h.01 M1444 604h.01 M1472 604h.01 M1500 604h.01 M1528 604h.01 M1556 604h.01 M1584 604h.01 M16 632h.01 M44 632h.01 M72 632h.01 M100 632h.01 M128 632h.01 M156 632h.01 M184 632h.01 M212 632h.01 M240 632h.01 M268 632h.01 M296 632h.01 M324 632h.01 M352 632h.01 M380 632h.01 M408 632h.01 M436 632h.01 M464 632h.01 M492 632h.01 M520 632h.01 M548 632h.01 M576 632h.01 M604 632h.01 M632 632h.01 M660 632h.01 M688 632h.01 M716 632h.01 M744 632h.01 M772 632h.01 M800 632h.01 M828 632h.01 M856 632h.01 M884 632h.01 M912 632h.01 M940 632h.01 M968 632h.01 M996 632h.01 M1024 632h.01 M1052 632h.01 M1080 632h.01 M1108 632h.01 M1136 632h.01 M1164 632h.01 M1192 632h.01 M1220 632h.01 M1248 632h.01 M1276 632h.01 M1304 632h.01 M1332 632h.01 M1360 632h.01 M1388 632h.01 M1416 632h.01 M1444 632h.01 M1472 632h.01 M1500 632h.01 M1528 632h.01 M1556 632h.01 M1584 632h.01 M16 660h.01 M44 660h.01 M72 660h.01 M100 660h.01 M128 660h.01 M156 660h.01 M184 660h.01 M212 660h.01 M240 660h.01 M268 660h.01 M296 660h.01 M324 660h.01 M352 660h.01 M380 660h.01 M408 660h.01 M436 660h.01 M464 660h.01 M492 660h.01 M520 660h.01 M548 660h.01 M576 660h.01 M604 660h.01 M632 660h.01 M660 660h.01 M688 660h.01 M716 660h.01 M744 660h.01 M772 660h.01 M800 660h.01 M828 660h.01 M856 660h.01 M884 660h.01 M912 660h.01 M940 660h.01 M968 660h.01 M996 660h.01 M1024 660h.01 M1052 660h.01 M1080 660h.01 M1108 660h.01 M1136 660h.01 M1164 660h.01 M1192 660h.01 M1220 660h.01 M1248 660h.01 M1276 660h.01 M1304 660h.01 M1332 660h.01 M1360 660h.01 M1388 660h.01 M1416 660h.01 M1444 660h.01 M1472 660h.01 M1500 660h.01 M1528 660h.01 M1556 660h.01 M1584 660h.01" stroke="#303a42" stroke-width="2.1" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<!-- 01 COLLECT -->
+<g transform="translate(26 0)" >
+<rect x="0" y="39" width="316" height="608" rx="22" fill="#080c13" stroke="none" stroke-width="1" opacity=".6"/>
+<rect x="0" y="32" width="316" height="608" rx="22" fill="#161b22" stroke="#30363d" stroke-width="1" />
+<ellipse cx="50" cy="85" rx="48" ry="51" fill="url(#goldLight)" opacity="0.095"/>
+<rect x="22" y="60" width="45" height="34" rx="11" fill="#332919" stroke="#725428" stroke-width="1.35" /><text x="44.5" y="84.0" font-family="Consolas, Courier New, monospace" textLength="24.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="700" fill="#ffbb2e" text-anchor="middle">01</text>
+<text x="80" y="86" font-family="Segoe UI, Arial, sans-serif" textLength="105.00" lengthAdjust="spacingAndGlyphs" font-size="25" font-weight="700" fill="#f4f7fb" text-anchor="start">COLLECT</text>
+<text x="23" y="132" font-family="Segoe UI, Arial, sans-serif" textLength="223.00" lengthAdjust="spacingAndGlyphs" font-size="22" font-weight="400" fill="#b8c4d2" text-anchor="start">Any format · Read-only</text>
+<path d="M22 157h272" stroke="#30363d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<ellipse cx="142" cy="300" rx="158" ry="160" fill="url(#goldLight)" opacity="0.085"/>
+<g transform="translate(66 249) rotate(-8)" >
+<rect x="-43" y="-45" width="86" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-43" y="-51" width="86" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#ffbb2e" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><circle cx="12" cy="12" r="10"/><path d="m14.5 7 5.6 10M9.5 7h11M7 12l5.6-10M9.5 17 4 7m10.5 10H3.6M17 12 11.4 22"/></g>
+<rect x="-34" y="7" width="68" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="44.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.png</text>
+</g>
+<g transform="translate(250 249) rotate(8)" >
+<rect x="-43" y="-45" width="86" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-43" y="-51" width="86" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#75ddb1" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="m18 13-.654-4.736a4 4 0 0 0-2.756-3.266l-9.163-2.9a2 2 0 0 0-2.017.493l-.82.819a2 2 0 0 0-.492 2.017l2.9 9.163a4 4 0 0 0 3.266 2.756L13 18" />
+  <path d="M18.648 12.352a1.205 1.205 0 0 1 1.704 0l1.296 1.296a1.205 1.205 0 0 1 0 1.704l-6.296 6.296a1.205 1.205 0 0 1-1.704 0l-1.296-1.296a1.205 1.205 0 0 1 0-1.704z" />
+  <path d="m3 3 6.586 6.586" />
+  <circle cx="11" cy="11" r="2" /></g>
+<rect x="-34" y="7" width="68" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="44.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.cdr</text>
+</g>
+<g transform="translate(158 236) rotate(0)" >
+<rect x="-43" y="-45" width="86" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-43" y="-51" width="86" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#68baff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M3 15C3 0 21 0 21 15M3 5H21"/><rect x="10" y="3" width="4" height="4" fill="#1a2029"/><rect x="1" y="15" width="5" height="5" rx="1"/><rect x="18" y="15" width="5" height="5" rx="1"/></g>
+<rect x="-34" y="7" width="68" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="44.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.svg</text>
+</g>
+<g transform="translate(83 358) rotate(-4)" >
+<rect x="-48" y="-45" width="96" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-48" y="-51" width="96" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#ff948b" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M14 2H5a1 1 0 0 0-1 1v18a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8ZM14 2V8H20M8 17c2-2 5-8 3-8-2 0 1 9 5 7 1-2-7-1-8 1Z"/></g>
+<rect x="-39" y="7" width="78" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="44.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.pdf</text>
+</g>
+<g transform="translate(210 358) rotate(4)" >
+<rect x="-68" y="-45" width="136" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-68" y="-51" width="136" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#68baff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="m7 6-5 6 5 6m10-12 5 6-5 6M14 3 10 21"/></g>
+<rect x="-59" y="7" width="118" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="99.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.py / .md</text>
+</g>
+<g transform="translate(98 474) rotate(-6)" >
+<rect x="-50" y="-45" width="100" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-50" y="-51" width="100" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#75ddb1" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9H22M2 15H22M9 9V21"/></g>
+<rect x="-41" y="7" width="82" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="44.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.csv</text>
+</g>
+<g transform="translate(218 474) rotate(6)" >
+<rect x="-50" y="-45" width="100" height="102" rx="14" fill="#090e15" stroke="none" stroke-width="1" opacity=".75"/>
+<rect x="-50" y="-51" width="100" height="102" rx="14" fill="url(#fileFace)" stroke="#43505e" stroke-width="1.3" />
+<g transform="translate(-18 -39) scale(1.50000)" stroke="#ffbb2e" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="2" y="5" width="14" height="14" rx="2"/><path d="m16 10 6-4v12l-6-4"/></g>
+<rect x="-41" y="7" width="82" height="32" rx="9" fill="#131a23" stroke="#313f4c" stroke-width="1.35" /><text x="0.0" y="29.0" font-family="Consolas, Courier New, monospace" textLength="44.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#f4f7fb" text-anchor="middle">.mp4</text>
+</g>
+<rect x="15" y="562" width="286" height="48" rx="16" fill="#102b28" stroke="#275247" stroke-width="1" />
+<g transform="translate(26 575) scale(0.87500)" stroke="#75ddb1" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></g>
+<text x="55" y="592" font-family="Segoe UI, Arial, sans-serif" textLength="225.00" lengthAdjust="spacingAndGlyphs" font-size="16" font-weight="600" fill="#75ddb1" text-anchor="start">READ-ONLY · NEVER MODIFIED</text>
+</g>
+<!-- 02 ORGANIZE &amp; LABEL -->
+<g transform="translate(390 0)" >
+<rect x="0" y="39" width="350" height="608" rx="22" fill="#080c13" stroke="none" stroke-width="1" opacity=".6"/>
+<rect x="0" y="32" width="350" height="608" rx="22" fill="#161b22" stroke="#30363d" stroke-width="1" />
+<ellipse cx="50" cy="85" rx="48" ry="51" fill="url(#goldLight)" opacity="0.095"/>
+<rect x="22" y="60" width="45" height="34" rx="11" fill="#332919" stroke="#725428" stroke-width="1.35" /><text x="44.5" y="84.0" font-family="Consolas, Courier New, monospace" textLength="24.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="700" fill="#ffbb2e" text-anchor="middle">02</text>
+<text x="80" y="86" font-family="Segoe UI, Arial, sans-serif" textLength="236.00" lengthAdjust="spacingAndGlyphs" font-size="25" font-weight="700" fill="#f4f7fb" text-anchor="start">ORGANIZE &amp; LABEL</text>
+<text x="23" y="132" font-family="Segoe UI, Arial, sans-serif" textLength="228.00" lengthAdjust="spacingAndGlyphs" font-size="22" font-weight="400" fill="#b8c4d2" text-anchor="start">Domain packs &amp; @links</text>
+<path d="M22 157h306" stroke="#30363d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(23 184) scale(0.91667)" stroke="#b8c4d2" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></g>
+<text x="55" y="202" font-family="Segoe UI, Arial, sans-serif" textLength="124.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">Domain Pack</text>
+<rect x="23" y="221" width="124" height="40" rx="9" fill="#0078d4" stroke="#3b9de6" stroke-width="1.35" /><text x="85.0" y="247.0" font-family="Segoe UI, Arial, sans-serif" textLength="87.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="middle">Packaging</text>
+<rect x="155" y="221" width="92" height="40" rx="9" fill="#1c232d" stroke="#35404d" stroke-width="1.35" /><text x="201.0" y="247.0" font-family="Segoe UI, Arial, sans-serif" textLength="52.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#c7d1dd" text-anchor="middle">UI/UX</text>
+<rect x="255" y="221" width="72" height="40" rx="9" fill="#1c232d" stroke="#35404d" stroke-width="1.35" /><text x="291.0" y="247.0" font-family="Segoe UI, Arial, sans-serif" textLength="27.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#c7d1dd" text-anchor="middle">QA</text>
+<rect x="23" y="271" width="128" height="40" rx="9" fill="#1c232d" stroke="#35404d" stroke-width="1.35" /><text x="87.0" y="297.0" font-family="Segoe UI, Arial, sans-serif" textLength="108.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#c7d1dd" text-anchor="middle">Photo/Video</text>
+<rect x="159" y="271" width="65" height="40" rx="9" fill="#1c232d" stroke="#35404d" stroke-width="1.35" /><text x="191.5" y="297.0" font-family="Segoe UI, Arial, sans-serif" textLength="42.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#c7d1dd" text-anchor="middle">Docs</text>
+<rect x="232" y="271" width="95" height="40" rx="9" fill="#1c232d" stroke="#35404d" stroke-width="1.35" /><text x="279.5" y="297.0" font-family="Segoe UI, Arial, sans-serif" textLength="66.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#c7d1dd" text-anchor="middle">General</text>
+<path d="M23 336h304" stroke="#30363d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(23 364) scale(0.91667)" stroke="#b8c4d2" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
+  <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" /></g>
+<text x="55" y="382" font-family="Segoe UI, Arial, sans-serif" textLength="94.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">Style Tags</text>
+<rect x="204" y="354" width="123" height="36" rx="9" fill="#202732" stroke="#3a4653" stroke-width="1.35" /><text x="265.5" y="378.0" font-family="Consolas, Courier New, monospace" textLength="90.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#b8c4d2" text-anchor="middle">Ctrl+1..9</text>
+<rect x="23" y="406" width="104" height="39" rx="18" fill="#112738" stroke="#216ba3" stroke-width="1.35" /><text x="75.0" y="432.5" font-family="Segoe UI, Arial, sans-serif" textLength="71.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#b0daff" text-anchor="middle">autumn</text>
+<rect x="136" y="406" width="104" height="39" rx="18" fill="#112738" stroke="#216ba3" stroke-width="1.35" /><text x="188.0" y="432.5" font-family="Segoe UI, Arial, sans-serif" textLength="73.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#b0daff" text-anchor="middle">minimal</text>
+<rect x="249" y="406" width="78" height="39" rx="18" fill="#112738" stroke="#216ba3" stroke-width="1.35" /><text x="288.0" y="432.5" font-family="Segoe UI, Arial, sans-serif" textLength="43.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="600" fill="#b0daff" text-anchor="middle">print</text>
+<circle cx="34" cy="480" r="7.5" fill="#ffbb2e" stroke="none" stroke-width="1"/>
+<text x="55" y="487" font-family="Segoe UI, Arial, sans-serif" textLength="107.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">In Progress</text>
+<path d="M23 512h304" stroke="#30363d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="22" y="535" width="306" height="79" rx="11" fill="#0e141b" stroke="#384450" stroke-width="1" />
+<g transform="translate(36 549) scale(0.87500)" stroke="#b8c4d2" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></g>
+<text x="69" y="566" font-family="Segoe UI, Arial, sans-serif" textLength="175.00" lengthAdjust="spacingAndGlyphs" font-size="20" font-weight="400" fill="#f4f7fb" text-anchor="start">Match the palette in</text>
+<ellipse cx="168" cy="590" rx="140" ry="30" fill="url(#blueLight)" opacity="0.16"/>
+<rect x="62" y="574" width="205" height="31" rx="6" fill="#0f304a" stroke="none" stroke-width="1" />
+<text x="69" y="596" font-family="Consolas, Courier New, monospace" textLength="192.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="700" fill="#79c6ff" text-anchor="start">@hero-banner.png</text>
+<path d="M69 600h185" stroke="#4b9cdb" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+</g>
+<!-- 03 ANNOTATE &amp; MAP -->
+<g transform="translate(788 0)" >
+<rect x="0" y="39" width="400" height="608" rx="22" fill="#080c13" stroke="none" stroke-width="1" opacity=".6"/>
+<rect x="0" y="32" width="400" height="608" rx="22" fill="#161b22" stroke="#30363d" stroke-width="1" />
+<ellipse cx="50" cy="85" rx="48" ry="51" fill="url(#blueLight)" opacity="0.095"/>
+<rect x="22" y="60" width="45" height="34" rx="11" fill="#102d47" stroke="#16578a" stroke-width="1.35" /><text x="44.5" y="84.0" font-family="Consolas, Courier New, monospace" textLength="24.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="700" fill="#68baff" text-anchor="middle">03</text>
+<text x="80" y="86" font-family="Segoe UI, Arial, sans-serif" textLength="225.00" lengthAdjust="spacingAndGlyphs" font-size="25" font-weight="700" fill="#f4f7fb" text-anchor="start">ANNOTATE &amp; MAP</text>
+<text x="23" y="132" font-family="Segoe UI, Arial, sans-serif" textLength="252.00" lengthAdjust="spacingAndGlyphs" font-size="22" font-weight="400" fill="#b8c4d2" text-anchor="start">Marks, spans &amp; workflows</text>
+<path d="M22 157h356" stroke="#30363d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<ellipse cx="197" cy="356" rx="195" ry="220" fill="url(#blueLight)" opacity="0.12"/>
+<rect x="19" y="181" width="337" height="257" rx="15" fill="#10151d" stroke="#414e5f" stroke-width="1.5" />
+<rect x="40" y="204" width="274" height="46" rx="4" fill="url(#artwork)" stroke="#05ceee" stroke-width="2" />
+<text x="62" y="235" font-family="Segoe UI, Arial, sans-serif" textLength="144.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">HERO BANNER</text>
+<rect x="264" y="191" width="77" height="37" rx="10" fill="#1e2936" stroke="#435a72" stroke-width="1.5" />
+<g transform="translate(275 199) scale(0.87500)" stroke="#f4f7fb" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M6 2v14a2 2 0 0 0 2 2h14" />
+  <path d="M18 22V8a2 2 0 0 0-2-2H2" /></g>
+<g transform="translate(308 199) scale(0.87500)" stroke="#f4f7fb" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M7 16.3c2.2 0 4-1.83 4-4.05 0-1.16-.57-2.26-1.71-3.19S7.29 6.75 7 5.3c-.29 1.45-1.14 2.84-2.29 3.76S3 11.1 3 12.25c0 2.22 1.8 4.05 4 4.05" />
+  <path d="M12.56 6.6A11 11 0 0 0 14 3.02c.5 2.5 2 4.9 4 6.5s3 3.5 3 5.5a6.98 6.98 0 0 1-11.91 4.97" /></g>
+<rect x="40" y="271" width="157" height="70" rx="3" fill="#282e3b" stroke="#75ddb1" stroke-width="2.5" />
+<rect x="61" y="292" width="115" height="7" rx="3" fill="#bbc7d5" stroke="none" stroke-width="1" />
+<rect x="61" y="311" width="82" height="7" rx="3" fill="#7d8da4" stroke="none" stroke-width="1" />
+<rect x="212" y="271" width="111" height="33" rx="7" fill="#0078d4" stroke="none" stroke-width="1" />
+<rect x="212" y="313" width="111" height="28" rx="7" fill="#303643" stroke="none" stroke-width="1" />
+<path d="M313 334L261 294" stroke="#ffbb2e" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M254 288L274 294L264 305Z" stroke="none" stroke-width="0" fill="#ffbb2e" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="40" cy="204" r="14" fill="#0078d4" stroke="#f4f7fb" stroke-width="2"/>
+<text x="40" y="210" font-family="Segoe UI, Arial, sans-serif" textLength="10.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="700" fill="#f4f7fb" text-anchor="middle">1</text>
+<circle cx="248" cy="285" r="14" fill="#ffbb2e" stroke="#ffde8a" stroke-width="2"/>
+<text x="248" y="291" font-family="Segoe UI, Arial, sans-serif" textLength="10.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="700" fill="#0d1117" text-anchor="middle">2</text>
+<circle cx="40" cy="271" r="14" fill="#0078d4" stroke="#f4f7fb" stroke-width="2"/>
+<text x="40" y="277" font-family="Segoe UI, Arial, sans-serif" textLength="10.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="700" fill="#f4f7fb" text-anchor="middle">3</text>
+<rect x="33" y="361" width="83" height="38" rx="9" fill="#202a36" stroke="#384657" stroke-width="1" />
+<g transform="translate(43 370) scale(0.83333)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+  <path d="M14 2v5a1 1 0 0 0 1 1h5" />
+  <path d="M10 9H8" />
+  <path d="M16 13H8" />
+  <path d="M16 17H8" /></g>
+<text x="69" y="386" font-family="Consolas, Courier New, monospace" textLength="30.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="600" fill="#f4f7fb" text-anchor="start">p.3</text>
+<rect x="124" y="361" width="101" height="38" rx="9" fill="#202a36" stroke="#384657" stroke-width="1" />
+<g transform="translate(134 370) scale(0.83333)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="m7 6-5 6 5 6m10-12 5 6-5 6M14 3 10 21"/></g>
+<text x="160" y="386" font-family="Consolas, Courier New, monospace" textLength="60.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="600" fill="#f4f7fb" text-anchor="start">L12–28</text>
+<rect x="233" y="361" width="109" height="38" rx="9" fill="#202a36" stroke="#384657" stroke-width="1" />
+<g transform="translate(243 370) scale(0.83333)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><circle cx="12" cy="12" r="10" />
+  <path d="M12 6v6l4 2" /></g>
+<text x="269" y="386" font-family="Consolas, Courier New, monospace" textLength="50.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="600" fill="#f4f7fb" text-anchor="start">01:24</text>
+<g transform="translate(40 416)" >
+<rect x="0" y="5" width="341" height="198" rx="15" fill="#080e14" stroke="none" stroke-width="1" />
+<rect x="0" y="0" width="341" height="198" rx="15" fill="#101720" stroke="#425367" stroke-width="1.5" />
+<path d="M11 10h.01 M27 10h.01 M43 10h.01 M59 10h.01 M75 10h.01 M91 10h.01 M107 10h.01 M123 10h.01 M139 10h.01 M155 10h.01 M171 10h.01 M187 10h.01 M203 10h.01 M219 10h.01 M235 10h.01 M251 10h.01 M267 10h.01 M283 10h.01 M299 10h.01 M315 10h.01 M331 10h.01 M11 26h.01 M27 26h.01 M43 26h.01 M59 26h.01 M75 26h.01 M91 26h.01 M107 26h.01 M123 26h.01 M139 26h.01 M155 26h.01 M171 26h.01 M187 26h.01 M203 26h.01 M219 26h.01 M235 26h.01 M251 26h.01 M267 26h.01 M283 26h.01 M299 26h.01 M315 26h.01 M331 26h.01 M11 42h.01 M27 42h.01 M43 42h.01 M59 42h.01 M75 42h.01 M91 42h.01 M107 42h.01 M123 42h.01 M139 42h.01 M155 42h.01 M171 42h.01 M187 42h.01 M203 42h.01 M219 42h.01 M235 42h.01 M251 42h.01 M267 42h.01 M283 42h.01 M299 42h.01 M315 42h.01 M331 42h.01 M11 58h.01 M27 58h.01 M43 58h.01 M59 58h.01 M75 58h.01 M91 58h.01 M107 58h.01 M123 58h.01 M139 58h.01 M155 58h.01 M171 58h.01 M187 58h.01 M203 58h.01 M219 58h.01 M235 58h.01 M251 58h.01 M267 58h.01 M283 58h.01 M299 58h.01 M315 58h.01 M331 58h.01 M11 74h.01 M27 74h.01 M43 74h.01 M59 74h.01 M75 74h.01 M91 74h.01 M107 74h.01 M123 74h.01 M139 74h.01 M155 74h.01 M171 74h.01 M187 74h.01 M203 74h.01 M219 74h.01 M235 74h.01 M251 74h.01 M267 74h.01 M283 74h.01 M299 74h.01 M315 74h.01 M331 74h.01 M11 90h.01 M27 90h.01 M43 90h.01 M59 90h.01 M75 90h.01 M91 90h.01 M107 90h.01 M123 90h.01 M139 90h.01 M155 90h.01 M171 90h.01 M187 90h.01 M203 90h.01 M219 90h.01 M235 90h.01 M251 90h.01 M267 90h.01 M283 90h.01 M299 90h.01 M315 90h.01 M331 90h.01 M11 106h.01 M27 106h.01 M43 106h.01 M59 106h.01 M75 106h.01 M91 106h.01 M107 106h.01 M123 106h.01 M139 106h.01 M155 106h.01 M171 106h.01 M187 106h.01 M203 106h.01 M219 106h.01 M235 106h.01 M251 106h.01 M267 106h.01 M283 106h.01 M299 106h.01 M315 106h.01 M331 106h.01 M11 122h.01 M27 122h.01 M43 122h.01 M59 122h.01 M75 122h.01 M91 122h.01 M107 122h.01 M123 122h.01 M139 122h.01 M155 122h.01 M171 122h.01 M187 122h.01 M203 122h.01 M219 122h.01 M235 122h.01 M251 122h.01 M267 122h.01 M283 122h.01 M299 122h.01 M315 122h.01 M331 122h.01 M11 138h.01 M27 138h.01 M43 138h.01 M59 138h.01 M75 138h.01 M91 138h.01 M107 138h.01 M123 138h.01 M139 138h.01 M155 138h.01 M171 138h.01 M187 138h.01 M203 138h.01 M219 138h.01 M235 138h.01 M251 138h.01 M267 138h.01 M283 138h.01 M299 138h.01 M315 138h.01 M331 138h.01 M11 154h.01 M27 154h.01 M43 154h.01 M59 154h.01 M75 154h.01 M91 154h.01 M107 154h.01 M123 154h.01 M139 154h.01 M155 154h.01 M171 154h.01 M187 154h.01 M203 154h.01 M219 154h.01 M235 154h.01 M251 154h.01 M267 154h.01 M283 154h.01 M299 154h.01 M315 154h.01 M331 154h.01 M11 170h.01 M27 170h.01 M43 170h.01 M59 170h.01 M75 170h.01 M91 170h.01 M107 170h.01 M123 170h.01 M139 170h.01 M155 170h.01 M171 170h.01 M187 170h.01 M203 170h.01 M219 170h.01 M235 170h.01 M251 170h.01 M267 170h.01 M283 170h.01 M299 170h.01 M315 170h.01 M331 170h.01 M11 186h.01 M27 186h.01 M43 186h.01 M59 186h.01 M75 186h.01 M91 186h.01 M107 186h.01 M123 186h.01 M139 186h.01 M155 186h.01 M171 186h.01 M187 186h.01 M203 186h.01 M219 186h.01 M235 186h.01 M251 186h.01 M267 186h.01 M283 186h.01 M299 186h.01 M315 186h.01 M331 186h.01" stroke="#293442" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="14" y="13" width="311" height="65" rx="11" fill="#11253a" stroke="#259ced" stroke-width="1.6" stroke-dasharray="6 5"/>
+<path d="M105 47H225M273 68V114M237 138H116" stroke="#98afc2" stroke-width="2.25" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M219 42L226 47L219 52M268 108L273 114L278 108M123 133L116 138L123 143" stroke="#98afc2" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="26" y="26" width="83" height="42" rx="7" fill="#202731" stroke="#46566b" stroke-width="1.4" />
+<path d="M32 27h71" stroke="#68baff" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(35 37) scale(0.83333)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
+  <path d="m15 5 4 4" /></g>
+<text x="60" y="53" font-family="Segoe UI, Arial, sans-serif" textLength="35.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="start">Brief</text>
+<rect x="227" y="26" width="87" height="42" rx="7" fill="#202731" stroke="#46566b" stroke-width="1.4" />
+<path d="M233 27h75" stroke="#75ddb1" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(236 37) scale(0.83333)" stroke="#75ddb1" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
+  <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
+  <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></g>
+<text x="261" y="53" font-family="Segoe UI, Arial, sans-serif" textLength="23.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="start">Art</text>
+<rect x="236" y="117" width="74" height="42" rx="7" fill="#202731" stroke="#46566b" stroke-width="1.4" />
+<path d="M242 118h62" stroke="#ffbb2e" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(245 128) scale(0.83333)" stroke="#ffbb2e" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="m16 9-5.5 5.5L8 12" /></g>
+<text x="270" y="144" font-family="Segoe UI, Arial, sans-serif" textLength="24.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="start">QA</text>
+<rect x="20" y="117" width="94" height="42" rx="7" fill="#202731" stroke="#46566b" stroke-width="1.4" />
+<path d="M26 118h82" stroke="#68baff" stroke-width="3.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(29 128) scale(0.83333)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
+  <circle cx="7.5" cy="7.5" r=".5" fill="currentColor" /></g>
+<text x="54" y="144" font-family="Segoe UI, Arial, sans-serif" textLength="50.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="start">Export</text>
+<circle cx="109" cy="47" r="4" fill="#0d1117" stroke="#b8c4d2" stroke-width="1.6"/>
+<circle cx="227" cy="47" r="4" fill="#0d1117" stroke="#b8c4d2" stroke-width="1.6"/>
+<circle cx="273" cy="68" r="4" fill="#0d1117" stroke="#b8c4d2" stroke-width="1.6"/>
+<circle cx="236" cy="138" r="4" fill="#0d1117" stroke="#b8c4d2" stroke-width="1.6"/>
+<circle cx="114" cy="138" r="4" fill="#0d1117" stroke="#b8c4d2" stroke-width="1.6"/>
+<rect x="134" y="32" width="69" height="30" rx="14" fill="#0d1117" stroke="#435366" stroke-width="1.35" /><text x="168.5" y="53.0" font-family="Segoe UI, Arial, sans-serif" textLength="41.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="middle">specs</text>
+<rect x="234" y="81" width="78" height="26" rx="13" fill="#0d1117" stroke="#435366" stroke-width="1.35" /><text x="273.0" y="100.0" font-family="Segoe UI, Arial, sans-serif" textLength="52.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="middle">submit</text>
+<rect x="128" y="123" width="94" height="30" rx="14" fill="#0d1117" stroke="#435366" stroke-width="1.35" /><text x="175.0" y="144.0" font-family="Segoe UI, Arial, sans-serif" textLength="73.00" lengthAdjust="spacingAndGlyphs" font-size="17" font-weight="600" fill="#f4f7fb" text-anchor="middle">approved</text>
+<rect x="269" y="165" width="60" height="26" rx="4" fill="#172433" stroke="#476b8d" stroke-width="1" />
+<rect x="275" y="169" width="48" height="18" rx="2" fill="#0c1620" stroke="#68baff" stroke-width="1" />
+<rect x="279" y="172" width="12" height="4" rx="1" fill="#68baff" stroke="none" stroke-width="1" />
+<rect x="306" y="172" width="12" height="4" rx="1" fill="#75ddb1" stroke="none" stroke-width="1" />
+<rect x="306" y="180" width="12" height="4" rx="1" fill="#ffbb2e" stroke="none" stroke-width="1" />
+<rect x="279" y="180" width="12" height="4" rx="1" fill="#68baff" stroke="none" stroke-width="1" />
+</g>
+</g>
+<!-- 04 EXPORT -->
+<g transform="translate(1236 0)" >
+<rect x="0" y="39" width="338" height="608" rx="22" fill="#080c13" stroke="none" stroke-width="1" opacity=".6"/>
+<rect x="0" y="32" width="338" height="608" rx="22" fill="#161b22" stroke="#30363d" stroke-width="1" />
+<ellipse cx="50" cy="85" rx="48" ry="51" fill="url(#blueLight)" opacity="0.095"/>
+<rect x="22" y="60" width="45" height="34" rx="11" fill="#102d47" stroke="#16578a" stroke-width="1.35" /><text x="44.5" y="84.0" font-family="Consolas, Courier New, monospace" textLength="24.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="700" fill="#68baff" text-anchor="middle">04</text>
+<text x="80" y="86" font-family="Segoe UI, Arial, sans-serif" textLength="95.00" lengthAdjust="spacingAndGlyphs" font-size="25" font-weight="700" fill="#f4f7fb" text-anchor="start">EXPORT</text>
+<text x="23" y="132" font-family="Segoe UI, Arial, sans-serif" textLength="177.00" lengthAdjust="spacingAndGlyphs" font-size="22" font-weight="400" fill="#b8c4d2" text-anchor="start">LLM-ready bundle</text>
+<path d="M22 157h294" stroke="#30363d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(25 25) scale(.85)" >
+<ellipse cx="170" cy="249" rx="165" ry="100" fill="url(#blueLight)" opacity="0.38"/>
+<path d="M95 266V196Q95 185 106 185H144L161 199H230Q242 199 242 210V266Z" stroke="#4aaeff" stroke-width="1.7" fill="#125591" stroke-linecap="round" stroke-linejoin="round" />
+<rect x="105" y="205" width="126" height="44" rx="5" fill="#c1deef" stroke="none" stroke-width="1" />
+<path d="M94 268L87 225Q86 216 96 216H242Q252 216 250 225L244 268Q243 276 234 276H104Q95 276 94 268Z" stroke="#5aaeff" stroke-width="1.6" fill="url(#artwork)" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(131 208) scale(.30)" >
+<g transform="translate(17 0) skewX(-10)">
+    <g transform="translate(0 5)" opacity=".45" fill="#050509">
+      <use xlink:href="#ribbon"/>
+      <use xlink:href="#tag"/>
+    </g>
+    <use xlink:href="#ribbon" fill="url(#foot)"/>
+    <use xlink:href="#ribbon" fill="url(#light)"/>
+    <use xlink:href="#tag" fill="url(#face)"/>
+    <use xlink:href="#tag" fill="url(#roll)"/>
+    <path d="M63.5 174V75Q63.5 69.6 67.1 66L87.1 45Q90.6 41.5 96 41.5H114
+             Q119.3 41.5 122.8 45.9L138.8 65.9Q142.5 70.5 142.5 76V130
+             Q142.5 143.2 130.1 151.8L91.1 180.8"
+          fill="none" stroke="url(#edge)" stroke-width="3"/>
+    <!-- Keep the punch circular across the slanted stem. -->
+    <g transform="translate(103 81) skewX(10)">
+      <circle r="16.5" fill="url(#lip)"/>
+      <circle r="13.5" fill="#17181e"/>
+    </g>
+  </g>
+
+</g>
+</g>
+<path d="M169 260V263Q169 270 161 270H43Q30 270 30 283V491Q30 503 42 503H55" stroke="#467cac" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<path d="M30 308h24" stroke="#467cac" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="30" cy="308" r="4" fill="#15273a" stroke="#68baff" stroke-width="1.5"/>
+<rect x="49" y="280" width="268" height="57" rx="11" fill="url(#panel)" stroke="#394a5b" stroke-width="1.2" />
+<g transform="translate(60 288) scale(0.87500)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M9 3H7Q5 3 5 6V9Q5 12 2 12Q5 12 5 15V18Q5 21 9 21M15 3H17Q19 3 19 6V9Q19 12 22 12Q19 12 19 15V18Q19 21 15 21"/></g>
+<text x="90" y="304" font-family="Consolas, Courier New, monospace" textLength="156.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">manifest.json</text>
+<text x="90" y="327" font-family="Segoe UI, Arial, sans-serif" textLength="169.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="400" fill="#b8c4d2" text-anchor="start">Structure &amp; metadata</text>
+<path d="M30 373h24" stroke="#467cac" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="30" cy="373" r="4" fill="#15273a" stroke="#68baff" stroke-width="1.5"/>
+<rect x="49" y="345" width="268" height="57" rx="11" fill="url(#panel)" stroke="#394a5b" stroke-width="1.2" />
+<g transform="translate(60 353) scale(0.87500)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+  <path d="M14 2v5a1 1 0 0 0 1 1h5" />
+  <path d="M10 9H8" />
+  <path d="M16 13H8" />
+  <path d="M16 17H8" /></g>
+<text x="90" y="369" font-family="Consolas, Courier New, monospace" textLength="108.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">prompt.md</text>
+<text x="90" y="392" font-family="Segoe UI, Arial, sans-serif" textLength="136.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="400" fill="#b8c4d2" text-anchor="start">Linked @ context</text>
+<path d="M30 438h24" stroke="#467cac" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="30" cy="438" r="4" fill="#15273a" stroke="#68baff" stroke-width="1.5"/>
+<rect x="49" y="410" width="268" height="57" rx="11" fill="url(#panel)" stroke="#394a5b" stroke-width="1.2" />
+<g transform="translate(60 418) scale(0.87500)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="m7 6-5 6 5 6m10-12 5 6-5 6M14 3 10 21"/></g>
+<text x="90" y="434" font-family="Consolas, Courier New, monospace" textLength="144.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">labels.jsonl</text>
+<text x="90" y="457" font-family="Segoe UI, Arial, sans-serif" textLength="167.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="400" fill="#b8c4d2" text-anchor="start">Annotations &amp; spans</text>
+<path d="M30 503h24" stroke="#467cac" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="30" cy="503" r="4" fill="#15273a" stroke="#68baff" stroke-width="1.5"/>
+<rect x="49" y="475" width="268" height="57" rx="11" fill="url(#panel)" stroke="#394a5b" stroke-width="1.2" />
+<g transform="translate(60 483) scale(0.87500)" stroke="#68baff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="3" y="4" width="6" height="6" rx="1.5" />
+  <rect x="15" y="4" width="6" height="6" rx="1.5" />
+  <rect x="15" y="14" width="6" height="6" rx="1.5" />
+  <path d="M9 7h6" />
+  <path d="M12 7v8a2 2 0 0 0 2 2h1" /></g>
+<text x="90" y="499" font-family="Consolas, Courier New, monospace" textLength="168.00" lengthAdjust="spacingAndGlyphs" font-size="21" font-weight="600" fill="#f4f7fb" text-anchor="start">workflow.json*</text>
+<text x="90" y="522" font-family="Segoe UI, Arial, sans-serif" textLength="144.00" lengthAdjust="spacingAndGlyphs" font-size="18" font-weight="400" fill="#b8c4d2" text-anchor="start">*only if populated</text>
+<rect x="21" y="564" width="296" height="46" rx="10" fill="#111820" stroke="#445163" stroke-width="1.3" />
+<rect x="170" y="566" width="145" height="42" rx="8" fill="#0078d4" stroke="none" stroke-width="1" />
+<text x="97" y="594" font-family="Segoe UI, Arial, sans-serif" textLength="94.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#d2dde9" text-anchor="middle">References</text>
+<text x="242" y="594" font-family="Segoe UI, Arial, sans-serif" textLength="86.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="middle">Resources</text>
+</g>
+<ellipse cx="366" cy="343.0" rx="55" ry="70" fill="url(#goldLight)" opacity="0.16"/>
+<path d="M342 330c22 0 20 26 43 26" stroke="#ffbb2e" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round" opacity=".10"/>
+<path d="M342 330c22 0 20 26 43 26" stroke="#ffbb2e" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="342" cy="330" r="4" fill="#161b22" stroke="#ffbb2e" stroke-width="2"/>
+<ellipse cx="382" cy="356" rx="18" ry="18" fill="url(#goldLight)" opacity="0.43"/>
+<path d="M375 349l10 7-10 7" stroke="#ffbb2e" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<ellipse cx="764" cy="343.0" rx="55" ry="70" fill="url(#goldLight)" opacity="0.16"/>
+<path d="M740 356c22 0 20 -26 43 -26" stroke="#ffbb2e" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round" opacity=".10"/>
+<path d="M740 356c22 0 20 -26 43 -26" stroke="#ffbb2e" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="740" cy="356" r="4" fill="#161b22" stroke="#ffbb2e" stroke-width="2"/>
+<ellipse cx="780" cy="330" rx="18" ry="18" fill="url(#goldLight)" opacity="0.43"/>
+<path d="M773 323l10 7-10 7" stroke="#ffbb2e" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<ellipse cx="1212" cy="343.0" rx="55" ry="70" fill="url(#blueLight)" opacity="0.16"/>
+<path d="M1188 330c22 0 20 26 43 26" stroke="#68baff" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round" opacity=".10"/>
+<path d="M1188 330c22 0 20 26 43 26" stroke="#68baff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<circle cx="1188" cy="330" r="4" fill="#161b22" stroke="#68baff" stroke-width="2"/>
+<ellipse cx="1228" cy="356" rx="18" ry="18" fill="url(#blueLight)" opacity="0.43"/>
+<path d="M1221 349l10 7-10 7" stroke="#68baff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<!-- Local desktop -->
+<rect x="0" y="672" width="1600" height="88" rx="0" fill="#0d1117" stroke="none" stroke-width="1" />
+<path d="M0 672h1600" stroke="#21262d" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(57 701) scale(1.29167)" stroke="#ffbb2e" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12 20h.01"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M2 8.82a15 15 0 0 1 4.177-2.643"/><path d="M22 8.82a15 15 0 0 0-11.288-3.764"/><path d="m2 2 20 20"/></g>
+<text x="104" y="711" font-family="Segoe UI, Arial, sans-serif" textLength="110.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="start">100% Offline</text>
+<text x="104" y="737" font-family="Segoe UI, Arial, sans-serif" textLength="130.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="400" fill="#b8c4d2" text-anchor="start">Windows 10/11</text>
+<path d="M315 697v39" stroke="#28313a" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(342 701) scale(1.29167)" stroke="#68baff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 4 18 4 18 0V5M3 12c0 4 18 4 18 0"/></g>
+<text x="389" y="711" font-family="Segoe UI, Arial, sans-serif" textLength="55.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="start">SQLite</text>
+<text x="389" y="737" font-family="Segoe UI, Arial, sans-serif" textLength="100.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="400" fill="#b8c4d2" text-anchor="start">WAL + FTS5</text>
+<path d="M567 697v39" stroke="#28313a" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(594 701) scale(1.29167)" stroke="#ffbb2e" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M12 2v2" />
+  <path d="M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715" />
+  <path d="M16 12a4 4 0 0 0-4-4" />
+  <path d="m19 5-1.256 1.256" />
+  <path d="M20 12h2" /></g>
+<text x="641" y="711" font-family="Segoe UI, Arial, sans-serif" textLength="108.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="start">Dark &amp; Light</text>
+<text x="641" y="737" font-family="Segoe UI, Arial, sans-serif" textLength="65.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="400" fill="#b8c4d2" text-anchor="start">Themes</text>
+<path d="M819 697v39" stroke="#28313a" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(846 701) scale(1.29167)" stroke="#68baff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="M10 8h.01" />
+  <path d="M12 12h.01" />
+  <path d="M14 8h.01" />
+  <path d="M16 12h.01" />
+  <path d="M18 8h.01" />
+  <path d="M6 8h.01" />
+  <path d="M7 16h10" />
+  <path d="M8 12h.01" />
+  <rect width="20" height="16" x="2" y="4" rx="2" /></g>
+<text x="893" y="711" font-family="Segoe UI, Arial, sans-serif" textLength="127.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="start">Keyboard-First</text>
+<text x="893" y="737" font-family="Consolas, Courier New, monospace" textLength="120.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="400" fill="#b8c4d2" text-anchor="start">Ctrl+Shift+P</text>
+<path d="M1119 697v39" stroke="#28313a" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+<g transform="translate(1146 701) scale(1.29167)" stroke="#68baff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /></g>
+<text x="1193" y="711" font-family="Segoe UI, Arial, sans-serif" textLength="62.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="600" fill="#f4f7fb" text-anchor="start">Data in</text>
+<text x="1193" y="737" font-family="Consolas, Courier New, monospace" textLength="230.00" lengthAdjust="spacingAndGlyphs" font-size="19" font-weight="400" fill="#b8c4d2" text-anchor="start">%LOCALAPPDATA%\Labelit\</text>
+</svg>

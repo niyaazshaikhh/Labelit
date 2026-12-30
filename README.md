@@ -16,9 +16,9 @@
 
 ## How it works
 
-![Choose a landscape, point to the sun with an arrow, then export a review that says “Move the sun a little higher.”](docs/visuals/how-it-works.png)
+[![Collect files read-only, organize them with domain packs and @links, mark images or specific pages, lines and timestamps, map the review workflow, then export a structured bundle.](docs/visuals/how-it-works.png)](docs/visuals/how-it-works.svg)
 
-Labelit saves the arrow and note with your review. **Your original image stays unchanged.**
+Link a packaging design to `@hero-banner.png` so a reviewer can see which colors to match. Labelit saves your notes and marks separately. **Your originals stay untouched.**
 
 ## First review
 
