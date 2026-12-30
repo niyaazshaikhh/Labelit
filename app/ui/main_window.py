@@ -4046,6 +4046,7 @@ class MainWindow(QMainWindow):
             self.thumbnails.shutdown()
         QThreadPool.globalInstance().waitForDone(500)
         if hasattr(self, "inspector") and self.inspector is not None:
+            self.inspector.shutdown()
             self.inspector.close()
         self.store.checkpoint()
 

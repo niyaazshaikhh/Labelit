@@ -6532,6 +6532,8 @@ class WorkflowCanvasPane(QWidget):
         self.search_bar.setVisible(False)
         self.label_popup.setVisible(False)
         self._dismiss_mention_popups()
+        if self.file_inspector is not None:
+            self.file_inspector.shutdown()
         for pool in (self._health_local_pool, self._health_net_pool, self._reloc_pool, self._export_pool):
             pool.waitForDone(450)
 

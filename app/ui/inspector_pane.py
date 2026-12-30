@@ -7,8 +7,9 @@ from datetime import datetime
 import logging
 import os
 from pathlib import Path
+import threading
 
-from PySide6.QtCore import QEvent, QPoint, QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRunnable, QSize, QStringListModel, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QCursor, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -37,7 +38,8 @@ from app.db.mentions import extract_ref_ids, note_plain_display
 from app.db.store import DataStore
 from app.services.corel_preview import CorelPreviewService
 from app.services.filesystem import format_size, open_in_coreldraw, open_in_default_app
-from app.services.thumbnails import ThumbnailService
+from app.services.thumbnails import ThumbnailService, load_or_generate_thumbnail
+from app.services.win_nav import get_network_drive_roots, is_network_or_unc_path
 from app.ui.icons import lucide_icon
 from app.ui.note_editor import HoverPreviewCard, RichNoteEditor
 from app.ui.preview_overlay import InteractivePreviewLabel, LargePreviewOverlay
@@ -53,6 +55,162 @@ from app.ui.workspace_inspector import (
 
 _log = logging.getLogger(__name__)
 _MORE_DETAILS_TITLE = "More details (product, type, tags)"
+_MULTI_LOCAL_TIMEOUT_MS = 3000
+_MULTI_NET_TIMEOUT_MS = 6000
+_PREVIEW_NET_TIMEOUT_MS = 6000
+
+
+class _InspectorAsyncBridge(QObject):
+    """Thread-safe signal bridge for off-UI-thread size and preview probes."""
+
+    multi_size_ready = Signal(int, int, int, int, bool)  # (gen, total_bytes, ok_cnt, skipped_cnt, had_offline)
+    preview_probe_ready = Signal(int, str, bool, str, object, object)  # (gen, path_str, ok, err, fmt, png_bytes)
+
+
+class _MultiSizeTask(QRunnable):
+    """Sum file sizes off the UI thread with cancel & per-item error tolerance."""
+
+    def __init__(
+        self,
+        gen: int,
+        paths: list[Path],
+        cancel_event: threading.Event,
+        net_roots: set[str],
+        bridge: _InspectorAsyncBridge,
+        partial: dict,
+    ):
+        super().__init__()
+        self._gen = gen
+        self._paths = paths
+        self._cancel = cancel_event
+        self._net_roots = net_roots
+        self._bridge = bridge
+        self._partial = partial
+
+    def run(self) -> None:
+        total_bytes = 0
+        ok_cnt = 0
+        skipped_cnt = 0
+        had_offline = False
+        for p in self._paths:
+            if self._cancel.is_set():
+                return
+            is_net = is_network_or_unc_path(str(p), self._net_roots)
+            try:
+                if p.is_file():
+                    sz = int(p.stat().st_size)
+                    total_bytes += max(0, sz)
+                    ok_cnt += 1
+                else:
+                    skipped_cnt += 1
+                    if is_net:
+                        had_offline = True
+            except OSError:
+                skipped_cnt += 1
+                if is_net:
+                    had_offline = True
+            self._partial["total_bytes"] = total_bytes
+            self._partial["ok_cnt"] = ok_cnt
+            self._partial["skipped_cnt"] = skipped_cnt
+            self._partial["had_offline"] = had_offline
+        if self._cancel.is_set():
+            return
+        try:
+            self._bridge.multi_size_ready.emit(self._gen, total_bytes, ok_cnt, skipped_cnt, had_offline)
+        except RuntimeError:
+            pass
+
+
+class _PreviewProbeTask(QRunnable):
+    """Probe reachability and load thumbnail PNG bytes for a single network path off the UI thread."""
+
+    def __init__(
+        self,
+        gen: int,
+        target: Path,
+        cache_dir: Path,
+        max_px: int,
+        cancel_event: threading.Event,
+        bridge: _InspectorAsyncBridge,
+    ):
+        super().__init__()
+        self._gen = gen
+        self._target = target
+        self._cache_dir = cache_dir
+        self._max_px = max_px
+        self._cancel = cancel_event
+        self._bridge = bridge
+
+    def run(self) -> None:
+        if self._cancel.is_set():
+            return
+        try:
+            reachable = self._target.is_file()
+        except OSError as exc:
+            if self._cancel.is_set():
+                return
+            try:
+                self._bridge.preview_probe_ready.emit(
+                    self._gen,
+                    str(self._target),
+                    False,
+                    str(exc) or "Offline / unreachable network path",
+                    None,
+                    None,
+                )
+            except RuntimeError:
+                pass
+            return
+        if not reachable:
+            if self._cancel.is_set():
+                return
+            try:
+                self._bridge.preview_probe_ready.emit(
+                    self._gen,
+                    str(self._target),
+                    False,
+                    "Offline / unreachable network path",
+                    None,
+                    None,
+                )
+            except RuntimeError:
+                pass
+            return
+        if self._cancel.is_set():
+            return
+        fmt: str | None = None
+        png_bytes: bytes | None = None
+        try:
+            fmt, png_bytes = load_or_generate_thumbnail(self._target, self._cache_dir, size=self._max_px)
+        except Exception as exc:
+            _log.warning("Network preview load failed for %s: %s", self._target, exc)
+            if self._cancel.is_set():
+                return
+            try:
+                self._bridge.preview_probe_ready.emit(
+                    self._gen,
+                    str(self._target),
+                    False,
+                    "Offline / unreachable network path",
+                    None,
+                    None,
+                )
+            except RuntimeError:
+                pass
+            return
+        if self._cancel.is_set():
+            return
+        try:
+            self._bridge.preview_probe_ready.emit(
+                self._gen,
+                str(self._target),
+                True,
+                "",
+                fmt,
+                png_bytes,
+            )
+        except RuntimeError:
+            pass
 
 PRODUCT_SUGGESTIONS = ["", "Notebook", "Catalog", "Calendar", "Journal"]
 DESIGN_TYPE_SUGGESTIONS = ["", "Cover", "Banner", "Poster", "Logo"]
@@ -129,6 +287,39 @@ class InspectorPane(QWidget):
         self._colors: dict[str, str] = dict(theme_colors("dark"))
         self._undo_stack: list[dict] = []  # snapshots of single-file label state
         self._last_snapshot: dict | None = None
+        self._shutting_down: bool = False
+        self._net_roots: set[str] = {os.path.normcase(r) for r in get_network_drive_roots()}
+        self._offline_target: Path | None = None
+        self._multi_gen: int = 0
+        self._multi_cancel: threading.Event = threading.Event()
+        self._multi_partial: dict = {}
+        self._multi_total_count: int = 0
+        self._multi_local_timeout_ms: int = _MULTI_LOCAL_TIMEOUT_MS
+        self._multi_net_timeout_ms: int = _MULTI_NET_TIMEOUT_MS
+        self._preview_gen: int = 0
+        self._preview_cancel: threading.Event = threading.Event()
+        self._preview_target: Path | None = None
+        self._preview_net_timeout_ms: int = _PREVIEW_NET_TIMEOUT_MS
+        self._preview_is_offline: bool = False
+
+        self._async_bridge = _InspectorAsyncBridge(self)
+        self._async_bridge.multi_size_ready.connect(
+            self._on_multi_size_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._async_bridge.preview_probe_ready.connect(
+            self._on_preview_probe_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._multi_pool = QThreadPool(self)
+        self._multi_pool.setMaxThreadCount(2)
+        self._preview_pool = QThreadPool(self)
+        self._preview_pool.setMaxThreadCount(2)
+
+        self._multi_timeout_timer = QTimer(self)
+        self._multi_timeout_timer.setSingleShot(True)
+        self._multi_timeout_timer.timeout.connect(self._on_multi_size_timeout)
+        self._preview_timeout_timer = QTimer(self)
+        self._preview_timeout_timer.setSingleShot(True)
+        self._preview_timeout_timer.timeout.connect(self._on_preview_probe_timeout)
 
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -254,6 +445,49 @@ class InspectorPane(QWidget):
             if self._file_save_state == "error" or self._dirty:
                 self.flush_save()
 
+    def shutdown(self) -> None:
+        """Stop timers, cancel in-flight size/preview probes, close popups, and wait briefly on pools."""
+        self._shutting_down = True
+        self._autosave_timer.stop()
+        self._multi_timeout_timer.stop()
+        self._preview_timeout_timer.stop()
+        self._multi_gen += 1
+        self._preview_gen += 1
+        self._multi_cancel.set()
+        self._preview_cancel.set()
+        self._close_all_popups()
+        if hasattr(self, "_large_overlay"):
+            self._large_overlay.close_overlay()
+        self._multi_pool.waitForDone(400)
+        self._preview_pool.waitForDone(400)
+
+    def _apply_preview_hint_style(self, *, offline: bool = False) -> None:
+        c = self._colors
+        if not hasattr(self, "preview_hint_label"):
+            return
+        if offline:
+            self.preview_hint_label.setStyleSheet(
+                f"font-size: 7.5pt; font-weight: 600; color: {c['dlg_warn_fg']}; "
+                f"background-color: {c['dlg_warn_bg']}; border: 1px solid {c['dlg_warn_border']}; "
+                "border-radius: 4px; padding: 2px 6px;"
+            )
+        else:
+            self.preview_hint_label.setStyleSheet(
+                f"font-size: 7.5pt; color: {c['muted']}; background: transparent; border: none; padding: 0px;"
+            )
+
+    def _apply_preview_retry_style(self) -> None:
+        c = self._colors
+        if not hasattr(self, "preview_retry_btn"):
+            return
+        self.preview_retry_btn.setIcon(lucide_icon("rotate-cw", color=c["dlg_warn_fg"], size=12))
+        self.preview_retry_btn.setStyleSheet(
+            f"QPushButton {{ font-size: 7.5pt; font-weight: 600; color: {c['dlg_warn_fg']}; "
+            f"background-color: {c['dlg_warn_bg']}; border: 1px solid {c['dlg_warn_border']}; "
+            "border-radius: 4px; padding: 2px 8px; }}"
+            f"QPushButton:hover {{ background-color: {c['hover_bg']}; color: {c['text_strong']}; }}"
+        )
+
     def apply_theme(self, eff: str) -> None:
         self._eff_theme = "light" if eff == "light" else "dark"
         self._colors = dict(theme_colors(self._eff_theme))
@@ -299,6 +533,12 @@ class InspectorPane(QWidget):
             self.note_char_count.setStyleSheet(
                 f"font-size: 7.2pt; color: {c['muted']}; padding-right: 2px;"
             )
+        if hasattr(self, "multi_status_label"):
+            self.multi_status_label.setStyleSheet(
+                f"font-size: 7.5pt; color: {c['dlg_warn_fg']};"
+            )
+        self._apply_preview_hint_style(offline=self._preview_is_offline)
+        self._apply_preview_retry_style()
         if hasattr(self, "tags_edit"):
             self.tags_edit._rebuild_chips()
         for ftype, cw in self._custom_widgets.values():
@@ -395,11 +635,23 @@ class InspectorPane(QWidget):
         self.preview_label.hold_ended.connect(self._large_overlay.close_overlay)
         pb_lay.addWidget(self.preview_label, 1)
 
+        hint_row = QHBoxLayout()
+        hint_row.setContentsMargins(0, 0, 0, 0)
+        hint_row.setSpacing(4)
         self.preview_hint_label = QLabel("")
         self.preview_hint_label.setObjectName("mutedLabel")
         self.preview_hint_label.setStyleSheet("font-size: 7.5pt;")
+        self.preview_hint_label.setWordWrap(True)
         self.preview_hint_label.setVisible(False)
-        pb_lay.addWidget(self.preview_hint_label)
+        hint_row.addWidget(self.preview_hint_label, 1)
+        self.preview_retry_btn = QPushButton("Retry")
+        self.preview_retry_btn.setObjectName("previewRetryBtn")
+        self.preview_retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_retry_btn.setToolTip("Retry loading this network file")
+        self.preview_retry_btn.setVisible(False)
+        self.preview_retry_btn.clicked.connect(self.retry_offline_preview)
+        hint_row.addWidget(self.preview_retry_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        pb_lay.addLayout(hint_row)
         self.preview_splitter.addWidget(self.preview_box)
 
         scroll = QScrollArea()
@@ -776,6 +1028,16 @@ class InspectorPane(QWidget):
         self.apply_multi_btn.clicked.connect(self._apply_multi)
         bl.addWidget(self.apply_multi_btn)
 
+        self.multi_status_label = QLabel("")
+        self.multi_status_label.setObjectName("multiStatusLabel")
+        self.multi_status_label.setWordWrap(True)
+        self.multi_status_label.setVisible(False)
+        bl.addWidget(self.multi_status_label)
+
+        for chk, _w in pairs:
+            chk.toggled.connect(lambda _c=False: self.multi_status_label.setVisible(False))
+        self.m_note_chk.toggled.connect(lambda _c=False: self.multi_status_label.setVisible(False))
+
         lay.addWidget(box)
         lay.addStretch(1)
         page.setWidget(body)
@@ -805,11 +1067,13 @@ class InspectorPane(QWidget):
             kwargs["append_note"] = self.m_note_edit.toPlainText()
 
         if not kwargs:
-            from app.ui.dialog_base import show_info
-
-            show_info(self, "Nothing Ticked", "Tick at least one field to apply.")
+            msg = "Choose at least one field to apply"
+            self.multi_status_label.setText(msg)
+            self.multi_status_label.setVisible(True)
+            self.status_message.emit(msg)
             return
 
+        self.multi_status_label.setVisible(False)
         updated = self.store.apply_labels_to_many(self._multi_paths, **kwargs)
         self.refresh_tag_suggestions()
         self.bulk_updated.emit(updated)
@@ -1417,10 +1681,211 @@ class InspectorPane(QWidget):
         QApplication.clipboard().setText(note_plain_display(raw, lookup))
         self.status_message.emit(f"Copied note from {rec['name']}")
 
+    def _cancel_multi_size_job(self) -> None:
+        self._multi_timeout_timer.stop()
+        self._multi_gen += 1
+        self._multi_cancel.set()
+        self._multi_cancel = threading.Event()
+
+    def _cancel_preview_probe(self) -> None:
+        self._preview_timeout_timer.stop()
+        self._preview_gen += 1
+        self._preview_cancel.set()
+        self._preview_cancel = threading.Event()
+
+    def _show_offline_preview(self, target: Path, message: str) -> None:
+        self._offline_target = target
+        self._preview_is_offline = True
+        msg = (message or "Offline / unreachable network path").strip()
+        self._preview_status_text = msg
+        self.preview_label.clear_full_pixmap(f"Offline / unreachable network path\n{target.name}")
+        self._apply_preview_hint_style(offline=True)
+        self.preview_hint_label.setText(msg)
+        self.preview_hint_label.setToolTip(f"{msg}\n{target}")
+        self.preview_hint_label.setVisible(True)
+        self.preview_retry_btn.setVisible(True)
+        if not self._current_file_id:
+            self.meta_label.setText("Offline / unreachable network path")
+
+    def retry_offline_preview(self) -> None:
+        target = self._offline_target or self._preview_target or self._current_path
+        if target is None:
+            return
+        self.show_selection([target])
+
+    def _start_multi_size_job(self, paths: list[Path]) -> None:
+        self._cancel_multi_size_job()
+        gen = self._multi_gen
+        cancel_ev = self._multi_cancel
+        self._multi_total_count = len(paths)
+        self._multi_partial = {"total_bytes": 0, "ok_cnt": 0, "skipped_cnt": 0, "had_offline": False}
+        has_net = any(is_network_or_unc_path(str(p), self._net_roots) for p in paths)
+        timeout_ms = self._multi_net_timeout_ms if has_net else self._multi_local_timeout_ms
+        self.multi_meta.setText("Calculating total size…")
+        self.multi_meta.setToolTip(
+            f"{len(paths)} selected files — calculating total size in background…"
+        )
+        self._multi_timeout_timer.start(timeout_ms)
+        task = _MultiSizeTask(
+            gen,
+            list(paths),
+            cancel_ev,
+            set(self._net_roots),
+            self._async_bridge,
+            self._multi_partial,
+        )
+        self._multi_pool.start(task)
+
+    def _on_multi_size_timeout(self) -> None:
+        if self._shutting_down:
+            return
+        partial = dict(self._multi_partial)
+        total_bytes = int(partial.get("total_bytes") or 0)
+        ok_cnt = int(partial.get("ok_cnt") or 0)
+        skipped_cnt = max(0, self._multi_total_count - ok_cnt)
+        self._cancel_multi_size_job()
+        if ok_cnt > 0:
+            self.multi_meta.setText(
+                f"Total size: {format_size(total_bytes)} (+{skipped_cnt} offline/skipped)"
+            )
+            self.multi_meta.setToolTip(
+                f"{self._multi_total_count} files selected · {ok_cnt} read ({total_bytes:,} bytes) · "
+                f"{skipped_cnt} timed out, offline, or skipped."
+            )
+        else:
+            self.multi_meta.setText(
+                f"Total size: unavailable ({skipped_cnt} offline/skipped)"
+            )
+            self.multi_meta.setToolTip(
+                f"{self._multi_total_count} files selected · size check timed out."
+            )
+
+    def _on_multi_size_ready(
+        self,
+        gen: int,
+        total_bytes: int,
+        ok_cnt: int,
+        skipped_cnt: int,
+        had_offline: bool,
+    ) -> None:
+        if self._shutting_down or gen != self._multi_gen:
+            return
+        self._multi_timeout_timer.stop()
+        if skipped_cnt > 0:
+            label = "offline/skipped" if had_offline else "missing/skipped"
+            self.multi_meta.setText(
+                f"Total size: {format_size(total_bytes)} (+{skipped_cnt} {label})"
+            )
+            self.multi_meta.setToolTip(
+                f"{self._multi_total_count} files selected · {ok_cnt} readable ({total_bytes:,} bytes) · "
+                f"{skipped_cnt} {label}."
+            )
+        else:
+            self.multi_meta.setText(f"Total size: {format_size(total_bytes)}")
+            self.multi_meta.setToolTip(
+                f"{self._multi_total_count} files selected · {ok_cnt} readable ({total_bytes:,} bytes)."
+            )
+
+    def _start_network_preview_probe(self, target: Path) -> None:
+        self._cancel_preview_probe()
+        gen = self._preview_gen
+        cancel_ev = self._preview_cancel
+        self._preview_target = target
+        self._offline_target = None
+        self._preview_is_offline = False
+        self._apply_preview_hint_style(offline=False)
+        self.preview_hint_label.setVisible(False)
+        self.preview_retry_btn.setVisible(False)
+        self.preview_label.clear_full_pixmap(f"Checking network path…\n{target.name}")
+        self._preview_timeout_timer.start(self._preview_net_timeout_ms)
+        task = _PreviewProbeTask(
+            gen,
+            target,
+            self.thumbnails.cache_dir,
+            900,
+            cancel_ev,
+            self._async_bridge,
+        )
+        self._preview_pool.start(task)
+
+    def _on_preview_probe_timeout(self) -> None:
+        if self._shutting_down or self._preview_target is None:
+            return
+        target = self._preview_target
+        self._cancel_preview_probe()
+        self._show_offline_preview(target, "Offline / unreachable network path (timed out)")
+
+    def _on_preview_probe_ready(
+        self,
+        gen: int,
+        path_str: str,
+        ok: bool,
+        err_msg: str,
+        fmt: object,
+        png_bytes: object,
+    ) -> None:
+        if self._shutting_down or gen != self._preview_gen:
+            return
+        self._preview_timeout_timer.stop()
+        target = Path(path_str)
+        if not ok:
+            self._show_offline_preview(target, err_msg or "Offline / unreachable network path")
+            return
+        self._offline_target = None
+        self._preview_is_offline = False
+        self._apply_preview_hint_style(offline=False)
+        self.preview_hint_label.setVisible(False)
+        self.preview_retry_btn.setVisible(False)
+
+        if self._current_file_id is None:
+            existing = self.store.get_file_by_path(target)
+            if existing is None:
+                matches = self.store.find_moved_matches(target)
+                if matches:
+                    chosen = self._confirm_relink(target, matches[0])
+                    if chosen is not None:
+                        rec = self.store.relink_file_path(chosen["id"], target)
+                        self._load_record(target, rec, skip_preview=True)
+                        self.saved.emit(
+                            str(target),
+                            rec.get("status") or "unlabeled",
+                            datetime.now().strftime("%H:%M:%S"),
+                        )
+                        self.status_message.emit(
+                            f"Reattached label from {chosen['rel_path']} to {target.name}"
+                        )
+                        existing = rec
+            if existing is None:
+                existing = self.store.get_or_register_file(target)
+            self._load_record(target, existing, skip_preview=True)
+
+        pix = QPixmap()
+        if isinstance(png_bytes, (bytes, bytearray)) and png_bytes:
+            if pix.loadFromData(bytes(png_bytes), "PNG"):
+                pix = pix.scaled(
+                    QSize(900, 900),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+        if pix.isNull():
+            pix = self.thumbnails.win_icons.file_type_pixmap(target.suffix.lower(), size=256)
+        self.preview_label.set_full_pixmap(pix)
+        if fmt and self._current_file_id:
+            cur_rec = self.store.get_file_record(self._current_file_id)
+            if cur_rec is not None and fmt != cur_rec.get("cdr_format"):
+                self.store.set_cdr_format(self._current_file_id, str(fmt))
+        if self.corel_preview is not None and target.suffix.lower() == ".cdr":
+            self.corel_preview.request_preview(target)
+
     def show_selection(self, paths: list[Path]) -> None:
         self.flush_save()
         self._close_all_popups()
         if not paths:
+            self._cancel_multi_size_job()
+            self._cancel_preview_probe()
+            self._offline_target = None
+            self._preview_target = None
+            self._preview_is_offline = False
             self._current_file_id = None
             self._current_path = None
             self._multi_paths = []
@@ -1428,7 +1893,9 @@ class InspectorPane(QWidget):
             self.file_title.setText("Select a file")
             self.meta_label.setText("")
             self.preview_label.clear_full_pixmap("Select a file to preview and label.")
+            self._apply_preview_hint_style(offline=False)
             self.preview_hint_label.setVisible(False)
+            self.preview_retry_btn.setVisible(False)
             self._preview_status_text = ""
             self._set_file_save_state("idle", "", emit_signal=False)
             self.note_edit.set_current_file_id(None)
@@ -1441,20 +1908,47 @@ class InspectorPane(QWidget):
             return
 
         if len(paths) > 1:
+            self._cancel_preview_probe()
+            self._offline_target = None
+            self._preview_target = None
+            self._preview_is_offline = False
+            self.preview_retry_btn.setVisible(False)
             self._current_file_id = None
             self._current_path = paths[0]
             self._multi_paths = list(paths)
-            total_bytes = sum(p.stat().st_size for p in paths if p.is_file())
             self.multi_title.setText(f"{len(paths)} files selected")
-            self.multi_meta.setText(f"Total size: {format_size(total_bytes)}")
+            self.multi_status_label.setVisible(False)
             self.apply_multi_btn.setText(f"Apply to {len(paths)} Selected Files")
             self.stack.setCurrentIndex(1)
             self.file_id_changed.emit("")
+            self._start_multi_size_job(paths)
             return
 
+        self._cancel_multi_size_job()
+        self._cancel_preview_probe()
+        self._offline_target = None
+        self._preview_is_offline = False
+        self._apply_preview_hint_style(offline=False)
+        self.preview_retry_btn.setVisible(False)
         self.stack.setCurrentIndex(0)
         self._multi_paths = []
         target = paths[0]
+
+        if is_network_or_unc_path(str(target), self._net_roots):
+            existing = self.store.get_file_by_path(target)
+            if existing is not None:
+                self._load_record(target, existing, skip_preview=True)
+            else:
+                self._current_file_id = None
+                self._current_path = target
+                self.file_title.setText(target.name)
+                self.meta_label.setText("Checking network path…")
+                self._set_file_save_state("idle", "", emit_signal=False)
+                self._set_enabled_fields(False)
+                self.file_id_changed.emit("")
+            self._start_network_preview_probe(target)
+            return
+
         existing = self.store.get_file_by_path(target)
         if existing is None:
             matches = self.store.find_moved_matches(target)
@@ -1548,7 +2042,7 @@ class InspectorPane(QWidget):
         if self._large_overlay.isVisible():
             self._large_overlay.set_status(self._preview_status_text)
 
-    def _load_record(self, target: Path, rec: dict) -> None:
+    def _load_record(self, target: Path, rec: dict, *, skip_preview: bool = False) -> None:
         self._loading = True
         self._dirty = False
         self._current_file_id = rec["id"]
@@ -1556,22 +2050,26 @@ class InspectorPane(QWidget):
 
         self.file_title.setText(target.name)
         self._preview_status_text = ""
+        self._preview_is_offline = False
+        self._apply_preview_hint_style(offline=False)
         self.preview_hint_label.setVisible(False)
-        sharp_png = self.corel_preview.get_cached_preview(target) if (self.corel_preview and target.suffix.lower() == ".cdr") else None
-        if sharp_png is not None:
-            pix = QPixmap(str(sharp_png))
-            self.preview_label.set_full_pixmap(pix)
-            self._preview_status_text = "Sharp CorelDRAW preview (cached)"
-            self.preview_hint_label.setText(self._preview_status_text)
-            self.preview_hint_label.setVisible(True)
-        else:
-            fmt, pix = self.thumbnails.load_preview_pixmap(target, QSize(900, 900))
-            if fmt and fmt != rec.get("cdr_format"):
-                self.store.set_cdr_format(rec["id"], fmt)
-                rec["cdr_format"] = fmt
-            self.preview_label.set_full_pixmap(pix)
-            if self.corel_preview is not None and target.suffix.lower() == ".cdr":
-                self.corel_preview.request_preview(target)
+        self.preview_retry_btn.setVisible(False)
+        if not skip_preview:
+            sharp_png = self.corel_preview.get_cached_preview(target) if (self.corel_preview and target.suffix.lower() == ".cdr") else None
+            if sharp_png is not None:
+                pix = QPixmap(str(sharp_png))
+                self.preview_label.set_full_pixmap(pix)
+                self._preview_status_text = "Sharp CorelDRAW preview (cached)"
+                self.preview_hint_label.setText(self._preview_status_text)
+                self.preview_hint_label.setVisible(True)
+            else:
+                fmt, pix = self.thumbnails.load_preview_pixmap(target, QSize(900, 900))
+                if fmt and fmt != rec.get("cdr_format"):
+                    self.store.set_cdr_format(rec["id"], fmt)
+                    rec["cdr_format"] = fmt
+                self.preview_label.set_full_pixmap(pix)
+                if self.corel_preview is not None and target.suffix.lower() == ".cdr":
+                    self.corel_preview.request_preview(target)
 
         kind_txt = "relative" if rec["path_kind"] == "library_relative" else "external"
         fmt_txt = f"  |  {rec['cdr_format']}" if rec.get("cdr_format") else ""
