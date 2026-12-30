@@ -3791,6 +3791,9 @@ class MainWindow(QMainWindow):
         dlg = QuickOpenDialog(self.store, self.explorer.current_folder, parent=self)
         if not dlg.exec():
             return
+        if getattr(dlg, "switch_to_commands", False):
+            self._open_command_palette()
+            return
         if dlg.selected_kind == "workspace" and dlg.selected_value:
             self.return_to_files()
             self.workspace.switch_workspace(dlg.selected_value)
