@@ -308,6 +308,22 @@ CREATE TABLE IF NOT EXISTS index_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_index_jobs_file ON index_jobs(file_id);
 
+-- Domain-agnostic multi-format annotations (PDF pages, text line spans, media timestamps)
+CREATE TABLE IF NOT EXISTS file_annotations (
+    id TEXT PRIMARY KEY,
+    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('pdf_page', 'text_span', 'media_timestamp')),
+    anchor_json TEXT NOT NULL DEFAULT '{}',
+    label TEXT NOT NULL DEFAULT '',
+    tag TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_annotations_file ON file_annotations(file_id, kind);
+
 -- Workflow Canvas (mapping only — never executes or modifies real files)
 CREATE TABLE IF NOT EXISTS workflows (
     id TEXT PRIMARY KEY,

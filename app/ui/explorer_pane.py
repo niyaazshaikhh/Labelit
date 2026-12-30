@@ -3875,3 +3875,46 @@ class ExplorerPane(QWidget):
                     self.grid.scrollToItem(item)
                     break
             self.grid.blockSignals(False)
+
+    def select_next_file(self) -> Path | None:
+        """Advance selection to the next file item (for Keyboard-First Review Mode)."""
+        sel = self.selected_file_paths()
+        cur_key = _norm_key(sel[0]) if sel else None
+        ordered: list[tuple[Path, object]] = []
+        if self._view_mode == "list":
+            for r in range(self.table.rowCount()):
+                item = self.table.item(r, 0)
+                raw = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+                if raw:
+                    p = Path(str(raw))
+                    if p.suffix or not p.is_dir():
+                        ordered.append((p, (r, item)))
+        else:
+            for i in range(self.grid.count()):
+                item = self.grid.item(i)
+                raw = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+                if raw:
+                    p = Path(str(raw))
+                    if p.suffix or not p.is_dir():
+                        ordered.append((p, (i, item)))
+        if not ordered:
+            return None
+        next_idx = 0
+        if cur_key is not None:
+            for idx, (p, _ref) in enumerate(ordered):
+                if _norm_key(p) == cur_key:
+                    next_idx = idx + 1
+                    break
+        if next_idx >= len(ordered):
+            return None
+        target_path, (pos, item) = ordered[next_idx]
+        if self._view_mode == "list":
+            self.table.clearSelection()
+            self.table.selectRow(pos)
+            self.table.scrollToItem(item)
+        else:
+            self.grid.clearSelection()
+            item.setSelected(True)
+            self.grid.setCurrentItem(item)
+            self.grid.scrollToItem(item)
+        return target_path

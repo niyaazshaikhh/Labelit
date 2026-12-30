@@ -2425,6 +2425,13 @@ class MainWindow(QMainWindow):
                 self,
                 activated=lambda idx=_ws_idx: self._on_alt_workspace_shortcut(idx),
             )
+        self.review_mode_enabled: bool = False
+        for _preset_slot in range(1, 10):
+            QShortcut(
+                QKeySequence(f"Ctrl+{_preset_slot}"),
+                self,
+                activated=lambda slot=_preset_slot: self._on_ctrl_preset_shortcut(slot),
+            )
         self.apply_shortcuts()
 
     def _build_status_bar(self) -> None:
@@ -4189,6 +4196,88 @@ class MainWindow(QMainWindow):
             if hasattr(self, "explorer"):
                 self.explorer.set_active_workspace_name(ws_name)
         self._sync_window_title()
+
+    def _on_ctrl_preset_shortcut(self, slot: int) -> None:
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return
+        if self.is_editor_active() or self.is_workflow_active():
+            return
+        self.apply_label_preset(slot)
+
+    def toggle_review_mode(self, enabled: bool | None = None) -> bool:
+        """Toggle Keyboard-First Review Mode (auto-advances to next item after stamping)."""
+        self.review_mode_enabled = (not self.review_mode_enabled) if enabled is None else bool(enabled)
+        state = "ON" if self.review_mode_enabled else "OFF"
+        self._show_temp_message(f"Review Mode: {state}")
+        return self.review_mode_enabled
+
+    def apply_label_preset(self, slot: int) -> bool:
+        """Apply LabelPreset ``slot`` (1..9) non-destructively to selected files (or active workspace)."""
+        from app.services.labeling_workbench import load_label_presets
+
+        ws_id = self.workspace.active_workspace_id()
+        domain_id = self.store.get_workspace_domain(ws_id) if ws_id else "graphic_packaging"
+        presets_path = self.data_paths["root"] / "label_presets.json"
+        preset = load_label_presets(presets_path, domain_id=domain_id).get(int(slot))
+        if preset is None:
+            return False
+
+        sel = self.explorer.selected_file_paths()
+        if sel:
+            for p in sel:
+                rec = self.store.get_or_register_file(p)
+                cur_tags = self.store.parse_tags(rec.get("style_tags_raw") or "")
+                low = {t.lower() for t in cur_tags}
+                for t in preset.tags:
+                    if t.lower() not in low:
+                        cur_tags.append(t)
+                        low.add(t.lower())
+                kwargs: dict[str, object] = {}
+                if preset.status:
+                    kwargs["status"] = preset.status
+                if preset.tags:
+                    kwargs["style_tags_raw"] = ", ".join(cur_tags)
+                for fk, fv in preset.fields.items():
+                    if fk in ("client_brand", "product", "design_type", "production_type", "approval_status", "note"):
+                        kwargs[fk] = str(fv)
+                if kwargs:
+                    self.store.save_file_labels(rec["id"], **kwargs)
+                    self.explorer.update_file_status_badge(str(p), preset.status or rec.get("status", "unlabeled"))
+            self.bus.publish(EntityChanged(kind="labels", entity_id="", origin="preset"))
+            if preset.tags:
+                self.bus.publish(EntityChanged(kind="tags", entity_id="", origin="preset"))
+            self._show_temp_message(f"Preset {preset.slot}: {preset.name} ({len(sel)} item(s))")
+            if self.review_mode_enabled:
+                nxt = self.explorer.select_next_file()
+                if nxt is not None:
+                    self.inspector.show_selection([nxt])
+            return True
+
+        # No file selected: apply to active workspace metadata cleanly
+        if ws_id:
+            ws = self.store.get_workspace(ws_id) or {}
+            cur_tags = self.store.parse_tags(ws.get("style_tags_raw") or "")
+            low = {t.lower() for t in cur_tags}
+            for t in preset.tags:
+                if t.lower() not in low:
+                    cur_tags.append(t)
+                    low.add(t.lower())
+            ws_kwargs: dict[str, object] = {}
+            if preset.status:
+                ws_kwargs["status"] = preset.status
+            if preset.tags:
+                ws_kwargs["style_tags_raw"] = ", ".join(cur_tags)
+            for fk, fv in preset.fields.items():
+                if fk in ("client_brand", "product", "design_type", "production_type", "approval_status", "note"):
+                    ws_kwargs[fk] = str(fv)
+            if ws_kwargs:
+                self.store.save_workspace_labels(ws_id, **ws_kwargs)
+                self.workspace_inspector.load_workspace(ws_id)
+                self.bus.publish(WorkspaceChanged(action="updated", workspace_id=ws_id, origin="preset"))
+                self._show_temp_message(f"Preset {preset.slot}: {preset.name} (workspace)")
+                return True
+        return False
 
     def _on_workspace_domain_selected(self, domain_id: str) -> None:
         from app.services.domain_packs import get_domain_pack

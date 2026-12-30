@@ -600,3 +600,72 @@ class FilesMixin:
             )
             updated.append(self.get_file_record(rec["id"]))  # type: ignore[arg-type]
         return updated
+
+    # ------------------------------------------------------------------
+    # Multi-format file annotations (PDF pages, text line spans, timestamps)
+    # ------------------------------------------------------------------
+
+    def list_file_annotations(self, file_id: str, *, kind: str = "") -> list[dict[str, Any]]:
+        if kind:
+            rows = self.conn.execute(
+                "SELECT * FROM file_annotations WHERE file_id = ? AND kind = ? "
+                "ORDER BY created_at, id",
+                (file_id, kind),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM file_annotations WHERE file_id = ? ORDER BY created_at, id",
+                (file_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["anchor"] = json.loads(d.get("anchor_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                d["anchor"] = {}
+            out.append(d)
+        return out
+
+    def add_file_annotation(
+        self,
+        file_id: str,
+        kind: str,
+        anchor: dict[str, Any],
+        *,
+        label: str = "",
+        tag: str = "",
+        note: str = "",
+        color: str = "",
+    ) -> dict[str, Any]:
+        if kind not in ("pdf_page", "text_span", "media_timestamp"):
+            raise ValueError(f"Unsupported annotation kind: {kind}")
+        aid = str(uuid.uuid4())
+        now = utc_now_iso()
+        self.conn.execute(
+            "INSERT INTO file_annotations("
+            "id, file_id, kind, anchor_json, label, tag, note, color, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                aid,
+                file_id,
+                kind,
+                json.dumps(anchor or {}),
+                label.strip(),
+                tag.strip(),
+                note.strip(),
+                color.strip(),
+                now,
+                now,
+            ),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM file_annotations WHERE id = ?", (aid,)).fetchone()
+        d = dict(row)
+        d["anchor"] = dict(anchor or {})
+        return d
+
+    def delete_file_annotation(self, annotation_id: str) -> bool:
+        cur = self.conn.execute("DELETE FROM file_annotations WHERE id = ?", (annotation_id,))
+        self.conn.commit()
+        return cur.rowcount > 0

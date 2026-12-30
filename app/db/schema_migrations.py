@@ -60,6 +60,7 @@ class SchemaMixin:
             "CREATE INDEX IF NOT EXISTS idx_annotations_shot ON annotations(screenshot_id)",
             "CREATE INDEX IF NOT EXISTS idx_cdr_layers_page ON cdr_layers(page_id)",
             "CREATE INDEX IF NOT EXISTS idx_index_jobs_file ON index_jobs(file_id)",
+            "CREATE INDEX IF NOT EXISTS idx_file_annotations_file ON file_annotations(file_id, kind)",
         ):
             self.conn.execute(idx_sql)
         # FTS5 full-text index (gracefully skipped if SQLite lacks FTS5)
