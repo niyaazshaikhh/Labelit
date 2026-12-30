@@ -19,10 +19,10 @@ class QuickGuideDialog(StyledDialog):
         )
 
         steps = [
-            ("folder-open", "1. Browse", "Open folders in Files and switch between List and Thumbnails."),
+            ("folder-open", "1. Browse", "Open folders in Files, switch between List and Thumbnails, and press Space for Quick Preview."),
             ("tag", "2. Label", "Click a file or workspace to add status, brand, and notes — everything autosaves."),
             ("layers", "3. Workspaces & Jobs", "Drop files or paste screenshots (Ctrl+V) into a workspace, or group sets as a Job."),
-            ("link", "4. Link with @", "Type @ inside a note to link items in this workspace. Hover to peek, click to open."),
+            ("link", "4. Link with @", "Type @ inside a note to link active workspace items, other workspaces, or recent files. Hover to peek, Ctrl+Click or click to open."),
         ]
         for ic_name, heading, desc in steps:
             sec, sl = make_section(ic_name, heading)
@@ -32,9 +32,9 @@ class QuickGuideDialog(StyledDialog):
             sl.addWidget(lbl)
             self.body_layout.addWidget(sec)
 
-        self.set_footer_hint("Ctrl+Shift+P Commands · Ctrl+P Quick Open · F5 Refresh", "keyboard")
+        self.set_footer_hint("Space Preview · Ctrl+Shift+P Commands · Ctrl+P Quick Open · F5 Refresh", "keyboard")
         self.footer_layout.addStretch(1)
-        ok_btn = make_action_button("Got It", "check", primary=True, default=True)
-        ok_btn.clicked.connect(self.accept)
-        self.footer_layout.addWidget(ok_btn)
-        self.set_preferred_size(500, None)
+        self.ok_btn = make_action_button("Got It", "check", primary=True, default=True)
+        self.ok_btn.clicked.connect(self.accept)
+        self.footer_layout.addWidget(self.ok_btn)
+        self.set_preferred_size(520, None)
