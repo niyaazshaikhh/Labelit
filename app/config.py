@@ -8,15 +8,6 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "Labelit"
-DEFAULT_LIBRARY_ROOT = r"D:\Projects"
-DEFAULT_BACKUP_DIR = r"D:\Labelit-Backups"
-DEFAULT_EXPORT_DIR = r"D:\Labelit\output"
-DEFAULT_BACKUP_RETENTION = 10
-DEFAULT_BACKUP_DAILY_DAYS = 30
-_LEGACY_BACKUP_DIRS = (
-    r"D:\Labelit-Backups-Legacy",
-    r"D:\Labelit-Backups-Legacy-2",
-)
 
 
 def default_data_dir() -> Path:
@@ -25,6 +16,17 @@ def default_data_dir() -> Path:
     if local:
         return Path(local) / APP_NAME
     return Path.home() / f".{APP_NAME.lower()}"
+
+
+DEFAULT_LIBRARY_ROOT = str(Path.home() / "Documents")
+DEFAULT_BACKUP_DIR = str(default_data_dir() / "backups")
+DEFAULT_EXPORT_DIR = str(default_data_dir() / "exports")
+DEFAULT_BACKUP_RETENTION = 10
+DEFAULT_BACKUP_DAILY_DAYS = 30
+_LEGACY_BACKUP_DIRS = (
+    r"D:\Labelit-Backups-Legacy",
+    r"D:\Labelit-Backups-Legacy-2",
+)
 
 
 @dataclass

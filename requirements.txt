@@ -1,6 +1,9 @@
-# Runtime dependencies
-PySide6>=6.8
-Pillow>=11.0
+# Runtime dependencies (offline Windows desktop app)
+PySide6>=6.8,<7
+Pillow>=11.0,<14
 
-# Testing
-pytest>=8.0
+# Optional: testing / verification
+pytest>=8.0,<10
+
+# Optional: PDF thumbnails & page count previews (uncomment if needed)
+# PyMuPDF>=1.24

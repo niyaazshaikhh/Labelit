@@ -8,7 +8,7 @@ For module layout, schema tables, event signals, and monolith hotspots, see [`AR
 
 ## 1. Run & Test Commands
 
-Run commands from `D:\Labelit\`:
+Run commands from the repository root (`Labelit\`):
 
 ```powershell
 # Launch the desktop app
@@ -22,7 +22,7 @@ $env:QT_QPA_PLATFORM="offscreen"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\verify_all.ps1
 ```
 
-- **Python environment:** `C:\Users\User\AppData\Local\Labelit\.venv\Scripts\python.exe` (system Python does not have `pytest`).
+- **Python environment:** `%LOCALAPPDATA%\Labelit\.venv\Scripts\python.exe` (created by `install.ps1`; system Python may not have `pytest`).
 - **Pytest config:** [`pyproject.toml`](pyproject.toml) (`pythonpath = ["."]`, `testpaths = ["tests"]`, `addopts = "-p no:cacheprovider"`).
 - **Test suite size:** 95 test files under `tests/test_*.py`.
 
@@ -95,7 +95,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\verify_all.ps1
 
 ## 6. Git Scope Rules
 
-- Work and commit from `D:\Labelit\`.
+- Work and commit from the `Labelit\` repository root.
 - Commit only the intended files using paths relative to this repository root.
 - Never stage or modify unrelated files.
 - Do **not** push to remote unless explicitly requested.
