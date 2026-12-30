@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtWidgets import QLayout, QLayoutItem, QSizePolicy, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
+    QLayout,
+    QLayoutItem,
+    QLineEdit,
+    QScrollArea,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from app.ui.animations import anim_duration, animate_height, cancel_animation
 
@@ -180,3 +193,34 @@ class CollapsibleSection(QWidget):
                 ),
             )
         self.toggled.emit(checked)
+
+
+def forward_wheel_to_scroll_area(obj: object, event: QWheelEvent) -> bool:
+    """Stop closed combos/spinboxes/date edits from changing values on wheel; scroll parent QScrollArea instead."""
+    if not isinstance(obj, QWidget) or not isinstance(event, QWheelEvent):
+        return False
+    if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        return False
+    combo: QComboBox | None = None
+    if isinstance(obj, QComboBox):
+        combo = obj
+    elif isinstance(obj, QLineEdit) and isinstance(obj.parentWidget(), QComboBox):
+        combo = obj.parentWidget()
+    if combo is not None:
+        v = combo.view()
+        if v is not None and v.isVisible():
+            return False
+        comp = combo.completer()
+        if comp is not None and comp.popup() is not None and comp.popup().isVisible():
+            return False
+    elif not isinstance(obj, QAbstractSpinBox):
+        return False
+
+    parent = obj.parentWidget()
+    while parent is not None and not isinstance(parent, QScrollArea):
+        parent = parent.parentWidget()
+    if parent is not None:
+        QApplication.sendEvent(parent.viewport(), event)
+        return True
+    event.ignore()
+    return True

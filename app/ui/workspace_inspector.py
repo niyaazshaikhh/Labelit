@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from app.db.store import DataStore
 from app.services.thumbnails import ThumbnailService
-from app.ui.widgets import CollapsibleSection
+from app.ui.widgets import CollapsibleSection, forward_wheel_to_scroll_area
 from app.ui.icons import lucide_icon, lucide_pixmap
 from app.ui.note_editor import RichNoteEditor
 from app.ui.tag_chips import TagChipsEditor
@@ -1045,6 +1045,8 @@ class WorkspaceInspectorPane(QWidget):
 
     def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
         etype = event.type()
+        if etype == QEvent.Type.Wheel and forward_wheel_to_scroll_area(obj, event):
+            return True
         if etype == QEvent.Type.ShortcutOverride:
             key = event.key()
             mods = event.modifiers()

@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -218,6 +218,72 @@ def test_smart_comboboxes_clear_buttons_no_midtype_remember_and_more_summary(tmp
         app.processEvents()
         assert win.workspace.selected_row_ids() == [order[0]]
         assert ws1 != ""
+    finally:
+        win.close()
+        app.processEvents()
+        store.close()
+
+
+def test_wheel_over_closed_combos_scrolls_panel_not_values(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    win, store, _ws1, _ws2, _sample = _make_win(tmp_path)
+    try:
+        win.resize(1280, 560)
+        win.show()
+        wi = win.workspace_inspector
+        wi.more_details.set_expanded(True)
+        app.processEvents()
+        app.processEvents()
+
+        # Populate distinct values so any accidental change is unmistakable
+        wi.status_combo.setCurrentIndex(0)
+        for combo in (wi.product_combo, wi.design_type_combo, wi.prod_type_combo, wi.approval_combo):
+            if combo.count() < 2:
+                combo.addItems(["OptionA", "OptionB"])
+            combo.setCurrentIndex(0)
+
+        sb = wi.fields_scroll.verticalScrollBar()
+        assert sb.maximum() > 0
+
+        def _wheel(dy: int) -> QWheelEvent:
+            return QWheelEvent(
+                QPointF(10, 10),
+                QPointF(10, 10),
+                QPoint(0, 0),
+                QPoint(0, dy),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+
+        # 1) Scrolling over closed Workspace Status & More-fields combos (and inner lineEdits) scrolls panel instead
+        targets = [wi.status_combo, wi.product_combo, wi.product_combo.lineEdit(), wi.design_type_combo, wi.prod_type_combo, wi.approval_combo]
+        for w in targets:
+            sb.setValue(0)
+            before_val = w.currentText() if hasattr(w, "currentText") else wi.product_combo.currentText()
+            app.sendEvent(w, _wheel(-120))
+            app.processEvents()
+            after_val = w.currentText() if hasattr(w, "currentText") else wi.product_combo.currentText()
+            assert after_val == before_val, f"{w} changed value on wheel scroll"
+            assert sb.value() > 0, f"scrolling over {w} failed to scroll fields_scroll"
+
+        # 2) When dropdown popup IS open, event filter does not hijack wheel from the popup
+        wi.product_combo.showPopup()
+        app.processEvents()
+        assert wi.eventFilter(wi.product_combo, _wheel(-120)) is False
+        wi.product_combo.hidePopup()
+
+        # 3) Same guard protects InspectorPane combos (including multi-select m_* combos)
+        ip = win.inspector
+        for combo in (ip.status_combo, ip.product_combo, ip.m_status_combo, ip.m_product_combo):
+            if combo.count() < 2:
+                combo.addItems(["Alpha", "Beta"])
+            combo.setCurrentIndex(0)
+            before = combo.currentText()
+            app.sendEvent(combo, _wheel(-120))
+            app.processEvents()
+            assert combo.currentText() == before
     finally:
         win.close()
         app.processEvents()

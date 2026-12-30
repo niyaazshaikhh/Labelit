@@ -45,7 +45,7 @@ from app.ui.note_editor import HoverPreviewCard, RichNoteEditor
 from app.ui.preview_overlay import InteractivePreviewLabel, LargePreviewOverlay
 from app.ui.tag_chips import TagChipsEditor
 from app.ui.theme import theme_colors
-from app.ui.widgets import CollapsibleSection
+from app.ui.widgets import CollapsibleSection, forward_wheel_to_scroll_area
 from app.ui.workspace_inspector import (
     _ManageTagsDialog,
     _attach_clear_action,
@@ -1294,6 +1294,18 @@ class InspectorPane(QWidget):
             le = combo.lineEdit()
             if le is not None:
                 targets.append(le)
+        for m_attr in (
+            "m_status_combo",
+            "m_product_combo",
+            "m_design_combo",
+            "m_prod_combo",
+            "m_approval_combo",
+        ):
+            mc = getattr(self, m_attr, None)
+            if isinstance(mc, QComboBox):
+                targets.append(mc)
+                if mc.lineEdit() is not None:
+                    targets.append(mc.lineEdit())
         for ftype, cw in self._custom_widgets.values():
             targets.append(cw)
             if isinstance(cw, QComboBox) and cw.lineEdit() is not None:
@@ -1349,6 +1361,8 @@ class InspectorPane(QWidget):
 
     def eventFilter(self, obj, event: QEvent) -> bool:  # noqa: N802
         etype = event.type()
+        if etype == QEvent.Type.Wheel and forward_wheel_to_scroll_area(obj, event):
+            return True
         if etype == QEvent.Type.ShortcutOverride:
             key = event.key()
             mods = event.modifiers()
