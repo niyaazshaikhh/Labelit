@@ -6,6 +6,27 @@
 
 ---
 
+## Screenshots
+
+*(All screenshots use 100% synthetic demo assets and placeholder paths — zero personal data.)*
+
+### Home Workspace — Dark Modern
+![Labelit Home Workspace (Dark Modern)](docs/screenshots/01-home-dark.png)
+
+### Home Workspace — Light Theme
+![Labelit Home Workspace (Light Theme)](docs/screenshots/02-home-light.png)
+
+### Visual Workflow Canvas
+![Labelit Workflow Canvas](docs/screenshots/03-workflow-canvas.png)
+
+### Non-Destructive Image & Screenshot Editor
+![Labelit Image Editor](docs/screenshots/04-image-editor.png)
+
+### Command Palette (`Ctrl+Shift+P`)
+![Labelit Command Palette](docs/screenshots/05-command-palette.png)
+
+---
+
 ## Highlights
 
 - **Explorer & Browser:** Fast thumbnail/list file browser with async previews, subfolder search, marquee selection, drag-and-drop, and safe SMB/network-drive isolation.
@@ -146,6 +167,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 ## Documentation
 
+- **[Complete Usage & Troubleshooting Guidebook (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)**
 - [Contributor & AI Agent Guide](AGENTS.md)
 - [Architecture Map](ARCHITECTURE.md)
 - [Build Plan & Safeguards](docs/PLAN.md)
