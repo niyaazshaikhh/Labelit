@@ -587,6 +587,13 @@ QMenu::item:selected {{
     background-color: {c["sel_bg"]};
     color: {c["sel_text"]};
 }}
+QMenu::item:disabled {{
+    color: {c["insp_btn_disabled_fg"]};
+}}
+QMenu::item:disabled:selected {{
+    background-color: transparent;
+    color: {c["insp_btn_disabled_fg"]};
+}}
 QToolButton, QPushButton {{
     background-color: {c["input_bg"]};
     border: 1px solid {c["chip_border"]};
@@ -1410,6 +1417,13 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {c["sel_bg"]};
     color: {c["sel_text"]};
+}}
+QMenu::item:disabled {{
+    color: {c["insp_btn_disabled_fg"]};
+}}
+QMenu::item:disabled:selected {{
+    background-color: transparent;
+    color: {c["insp_btn_disabled_fg"]};
 }}
 QMenu::separator {{
     height: 1px;

@@ -1175,149 +1175,198 @@ class MainWindow(QMainWindow):
 
         # ---------------- FILE ----------------
         self.menu_file = mb.addMenu("&File")
+        self.menu_file.setToolTipsVisible(True)
         self.act_add_files = self.menu_file.addAction("Add Files to Workspace…")
+        self.act_add_files.setToolTip("Pick files to reference in the active workspace")
         self.act_add_files.triggered.connect(self._browse_add_files_to_workspace)
         self.act_open_corel = self.menu_file.addAction("Open in CorelDRAW")
+        self.act_open_corel.setToolTip("Open the selected .cdr file in CorelDRAW")
         self.act_open_corel.setVisible(False)
         self.act_open_corel.triggered.connect(self._menu_open_corel)
         self.act_open_default = self.menu_file.addAction("Open in Default App")
+        self.act_open_default.setToolTip("Open the selected file")
         self.act_open_default.triggered.connect(self._menu_open_default)
         self.menu_file.addSeparator()
         self.menu_workspace = self.menu_file.addMenu("Workspace")
+        self.menu_workspace.setToolTipsVisible(True)
         self.act_ws_new = self.menu_workspace.addAction("New Workspace…")
+        self.act_ws_new.setToolTip("Create a new named workspace")
         self.act_ws_new.triggered.connect(lambda: self.workspace.create_workspace_dialog(is_temp=False))
         self.act_ws_temp = self.menu_workspace.addAction("New Temporary Workspace")
+        self.act_ws_temp.setToolTip("Create a quick scratch workspace")
         self.act_ws_temp.triggered.connect(self.workspace.create_temporary_workspace)
         self.act_ws_rename = self.menu_workspace.addAction("Rename Workspace…")
+        self.act_ws_rename.setToolTip("Rename the active workspace")
         self.act_ws_rename.triggered.connect(lambda: self.workspace.rename_workspace_dialog())
         self.act_ws_duplicate = self.menu_workspace.addAction("Duplicate Workspace")
+        self.act_ws_duplicate.setToolTip("Copy the active workspace and its references")
         self.act_ws_duplicate.triggered.connect(lambda: self.workspace.duplicate_workspace())
         self.menu_workspace.addSeparator()
         self.act_ws_add_selected = self.menu_workspace.addAction("Add Selected Files")
+        self.act_ws_add_selected.setToolTip("Add selected browser files to the active workspace")
         self.act_ws_add_selected.triggered.connect(self.workspace.add_current_selection)
         self.act_ws_paste_shot = self.menu_workspace.addAction("Paste Files or Screenshot")
+        self.act_ws_paste_shot.setToolTip("Paste clipboard image or file paths into this workspace")
         self.act_ws_paste_shot.triggered.connect(self.workspace.paste_from_clipboard)
         self.act_ws_open_workflow = self.menu_workspace.addAction("Open Workflow Canvas")
+        self.act_ws_open_workflow.setToolTip("Map steps, files, and connections for this workspace")
         self.act_ws_open_workflow.triggered.connect(self._open_workflow_canvas)
         self.menu_workspace.addSeparator()
         self.act_ws_clear = self.menu_workspace.addAction("Clear References…")
+        self.act_ws_clear.setToolTip("Remove all references from this workspace (originals stay safe)")
         self.act_ws_clear.triggered.connect(self.workspace.clear_with_confirm)
         self.menu_workspace.addSeparator()
         self.act_ws_delete = self.menu_workspace.addAction("Delete Workspace…")
+        self.act_ws_delete.setToolTip("Delete the active workspace (originals stay safe)")
         self.act_ws_delete.triggered.connect(lambda: self.workspace.delete_workspace_with_confirm())
         self.act_ws_undo_delete = self.menu_workspace.addAction("Undo Remove / Delete")
+        self.act_ws_undo_delete.setToolTip("Restore the last removed reference or deleted workspace")
         self.act_ws_undo_delete.triggered.connect(self.workspace.undo_last_removal)
         self.menu_workspace.addSeparator()
-        self.act_ws_toggle_list = self.menu_workspace.addAction("Expand Workspace List")
+        self.act_ws_toggle_list = self.menu_workspace.addAction("Expand Workspace Rail")
+        self.act_ws_toggle_list.setToolTip("Show or collapse the workspace switcher rail")
         self.act_ws_toggle_list.setCheckable(True)
         self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_expanded())
         self.act_ws_toggle_list.triggered.connect(self.workspace.set_sidebar_visible)
         self.menu_file.addSeparator()
         self.act_export_refs = self.menu_file.addAction("Export with References…")
+        self.act_export_refs.setToolTip("Export structured prompt referencing original file paths")
         self.act_export_refs.triggered.connect(lambda: self._save_prompt_bundle("references"))
         self.act_export_res = self.menu_file.addAction("Export with Resources…")
+        self.act_export_res.setToolTip("Export structured prompt bundled with copied resource files")
         self.act_export_res.triggered.connect(lambda: self._save_prompt_bundle("resources"))
         self.act_save_prompt = self.menu_file.addAction("Repeat Last Export")
+        self.act_save_prompt.setToolTip("Save current view or repeat the last export (Ctrl+S)")
         self.act_save_prompt.setShortcut(QKeySequence("Ctrl+S"))
         self.act_save_prompt.triggered.connect(self._on_ctrl_s)
         self.act_open_output = self.menu_file.addAction("Open Output Folder")
+        self.act_open_output.setToolTip("Open the folder where exported prompts are saved")
         self.act_open_output.triggered.connect(self._open_output_folder)
         self.menu_file.addSeparator()
         self.act_backup_now = self.menu_file.addAction("Backup Now")
+        self.act_backup_now.setToolTip("Create a local backup of your database and captures")
         self.act_backup_now.triggered.connect(self._backup_now)
         self.act_restore_backup = self.menu_file.addAction("Restore Backup…")
+        self.act_restore_backup.setToolTip("Inspect or restore a saved local backup")
         self.act_restore_backup.triggered.connect(self._open_settings_backups)
         self.menu_file.addSeparator()
         self.act_exit = self.menu_file.addAction("Exit")
+        self.act_exit.setToolTip("Close Labelit (Ctrl+Q)")
         self.act_exit.setShortcut(QKeySequence("Ctrl+Q"))
         self.act_exit.triggered.connect(self.close)
         self.menu_file.aboutToShow.connect(self._update_file_menu_state)
 
         # ---------------- EDIT ----------------
         self.menu_edit = mb.addMenu("&Edit")
+        self.menu_edit.setToolTipsVisible(True)
         self.act_undo = self.menu_edit.addAction("Undo")
+        self.act_undo.setToolTip("Undo the last action in the active panel (Ctrl+Z)")
         self.act_undo.setShortcut(QKeySequence("Ctrl+Z"))
         self.act_undo.triggered.connect(self._undo_last_edit)
         self.act_redo = self.menu_edit.addAction("Redo")
+        self.act_redo.setToolTip("Redo the last undone action (Ctrl+Y)")
         self.act_redo.setShortcut(QKeySequence("Ctrl+Y"))
         self.act_redo.triggered.connect(self._redo_last_edit)
         self.menu_edit.addSeparator()
         self.act_cut = self.menu_edit.addAction("Cut")
+        self.act_cut.setToolTip("Cut selected text or files to the clipboard (Ctrl+X)")
         self.act_cut.setShortcut(QKeySequence("Ctrl+X"))
         self.act_cut.triggered.connect(self._on_cut_action)
         self.act_copy = self.menu_edit.addAction("Copy")
+        self.act_copy.setToolTip("Copy selected text, marks, nodes, or files (Ctrl+C)")
         self.act_copy.setShortcut(QKeySequence("Ctrl+C"))
         self.act_copy.triggered.connect(self._on_copy_shortcut)
         self.act_paste = self.menu_edit.addAction("Paste")
+        self.act_paste.setToolTip("Paste from the clipboard into the active view (Ctrl+V)")
         self.act_paste.setShortcut(QKeySequence("Ctrl+V"))
         self.act_paste.triggered.connect(self._on_paste_shortcut)
         self.act_duplicate = self.menu_edit.addAction("Duplicate")
+        self.act_duplicate.setToolTip("Duplicate the selected mark or workflow item (Ctrl+D)")
         self.act_duplicate.setShortcut(QKeySequence("Ctrl+D"))
         self.act_duplicate.triggered.connect(self._on_duplicate_action)
         self.act_delete = self.menu_edit.addAction("Delete")
+        self.act_delete.setToolTip("Delete the selected mark or workflow item (Delete)")
         self.act_delete.setShortcut(QKeySequence("Delete"))
         self.act_delete.triggered.connect(self._on_delete_action)
         self.menu_edit.addSeparator()
         self.act_select_all = self.menu_edit.addAction("Select All")
+        self.act_select_all.setToolTip("Select everything in the active view (Ctrl+A)")
         self.act_select_all.setShortcut(QKeySequence("Ctrl+A"))
         self.act_select_all.triggered.connect(self._on_select_all_action)
         self.act_find = self.menu_edit.addAction("Find All Files")
+        self.act_find.setToolTip("Search or filter the active view (Ctrl+F)")
         self.act_find.setShortcut(QKeySequence("Ctrl+F"))
         self.act_find.triggered.connect(self._open_search)
         self.menu_edit.addSeparator()
         self.act_edit_label_panel = self.menu_edit.addAction("Customize Fields…")
+        self.act_edit_label_panel.setToolTip("Add, rename, reorder, or pick presets for label fields")
         self.act_edit_label_panel.triggered.connect(self._open_label_panel_editor)
         self.menu_edit.aboutToShow.connect(self._update_edit_menu_state)
 
         # ---------------- VIEW ----------------
         self.menu_view = mb.addMenu("&View")
+        self.menu_view.setToolTipsVisible(True)
         self.act_view_list = self.menu_view.addAction("List")
+        self.act_view_list.setToolTip("Show files in a compact detail table")
         self.act_view_list.setCheckable(True)
         self.act_view_list.triggered.connect(lambda: (self.return_to_files(), self.explorer.set_view_mode("list")))
         self.act_view_thumbs = self.menu_view.addAction("Thumbnails")
+        self.act_view_thumbs.setToolTip("Show files as a visual thumbnail grid")
         self.act_view_thumbs.setCheckable(True)
         self.act_view_thumbs.triggered.connect(lambda: (self.return_to_files(), self.explorer.set_view_mode("grid")))
         self.menu_sort = self.menu_view.addMenu("Sort")
+        self.menu_sort.setToolTipsVisible(True)
         self.explorer.populate_sort_menu(self.menu_sort)
         self.menu_sort.aboutToShow.connect(lambda: self.explorer.populate_sort_menu(self.menu_sort))
         self.act_refresh = self.menu_view.addAction("Refresh")
+        self.act_refresh.setToolTip("Reload the current view from disk (F5)")
         self.act_refresh.setShortcut(QKeySequence("F5"))
         self.act_refresh.triggered.connect(self.explorer.refresh)
         self.act_show_hidden = self.menu_view.addAction("Show Hidden Items")
+        self.act_show_hidden.setToolTip("Show or hide hidden system files in the browser")
         self.act_show_hidden.setCheckable(True)
         self.act_show_hidden.setChecked(self.config.show_hidden_items)
         self.act_show_hidden.toggled.connect(self._toggle_show_hidden_items)
         self.menu_view.addSeparator()
         self.act_zoom_in = self.menu_view.addAction("Zoom In")
+        self.act_zoom_in.setToolTip("Zoom in on the active view (Ctrl++)")
         self.act_zoom_in.setShortcut(QKeySequence("Ctrl++"))
         self.act_zoom_in.triggered.connect(lambda: self.dispatch_zoom("in", use_pointer=False))
         self.act_zoom_out = self.menu_view.addAction("Zoom Out")
+        self.act_zoom_out.setToolTip("Zoom out on the active view (Ctrl+-)")
         self.act_zoom_out.setShortcut(QKeySequence("Ctrl+-"))
         self.act_zoom_out.triggered.connect(lambda: self.dispatch_zoom("out", use_pointer=False))
         self.act_zoom_fit = self.menu_view.addAction("Zoom Reset / Fit")
+        self.act_zoom_fit.setToolTip("Reset zoom to default or fit content (Ctrl+0)")
         self.act_zoom_fit.setShortcut(QKeySequence("Ctrl+0"))
         self.act_zoom_fit.triggered.connect(lambda: self.dispatch_zoom("reset", use_pointer=False))
         self.menu_view.addSeparator()
         self.act_toggle_folders = self.menu_view.addAction("Show Folders Panel")
+        self.act_toggle_folders.setToolTip("Show or hide the left folders sidebar (Ctrl+B)")
         self.act_toggle_folders.setCheckable(True)
         self.act_toggle_folders.setChecked(True)
         self.act_toggle_folders.setShortcut(QKeySequence("Ctrl+B"))
         self.act_toggle_folders.toggled.connect(self._toggle_folders_panel)
         self.act_toggle_workspace = self.menu_view.addAction("Show Workspace Panel")
+        self.act_toggle_workspace.setToolTip("Show or hide the bottom workspace tray")
         self.act_toggle_workspace.setCheckable(True)
         self.act_toggle_workspace.setChecked(True)
         self.act_toggle_workspace.toggled.connect(self._toggle_workspace_panel)
         self.act_toggle_labels = self.menu_view.addAction("Show Labels Panel")
+        self.act_toggle_labels.setToolTip("Show or hide the right inspector panel")
         self.act_toggle_labels.setCheckable(True)
         self.act_toggle_labels.setChecked(True)
         self.act_toggle_labels.toggled.connect(self._toggle_labels_panel)
         self.act_home_layout = self.menu_view.addAction("Home Layout (Show All Panels)")
+        self.act_home_layout.setToolTip("Return to Files and show every panel (Alt+Home)")
         self.act_home_layout.setShortcut(QKeySequence("Alt+Home"))
         self.act_home_layout.triggered.connect(self.go_home_layout)
         self.act_reset_layout = self.menu_view.addAction("Reset Layout")
+        self.act_reset_layout.setToolTip("Restore default panel sizes and visibility")
         self.act_reset_layout.triggered.connect(self.reset_layout)
         self.menu_view.addSeparator()
         self.menu_theme = self.menu_view.addMenu("Theme")
+        self.menu_theme.setToolTipsVisible(True)
         self.theme_actions: dict[str, QAction] = {}
         for mode, lbl in (("dark_modern", "Dark Modern (default)"), ("system", "Follow System"), ("light", "Light")):
             a = self.menu_theme.addAction(lbl)
@@ -1325,6 +1374,7 @@ class MainWindow(QMainWindow):
             a.triggered.connect(lambda _c=False, m=mode: self._set_theme(m))
             self.theme_actions[mode] = a
         self.act_fullscreen = self.menu_view.addAction("Full Screen")
+        self.act_fullscreen.setToolTip("Toggle full screen window (F11)")
         self.act_fullscreen.setCheckable(True)
         self.act_fullscreen.setShortcut(QKeySequence("F11"))
         self.act_fullscreen.triggered.connect(self._toggle_fullscreen)
@@ -1332,35 +1382,50 @@ class MainWindow(QMainWindow):
 
         # ---------------- GO ----------------
         self.menu_go = mb.addMenu("&Go")
+        self.menu_go.setToolTipsVisible(True)
         self.act_go_back = self.menu_go.addAction("Back")
+        self.act_go_back.setToolTip("Return to the previous view or folder (Alt+Left)")
         self.act_go_back.setShortcut(QKeySequence("Alt+Left"))
         self.act_go_back.triggered.connect(self.nav_back)
         self.act_go_fwd = self.menu_go.addAction("Forward")
+        self.act_go_fwd.setToolTip("Go forward in folder history (Alt+Right)")
         self.act_go_fwd.setShortcut(QKeySequence("Alt+Right"))
         self.act_go_fwd.triggered.connect(self.nav_forward)
         self.act_go_up = self.menu_go.addAction("Up One Folder")
+        self.act_go_up.setToolTip("Open the parent folder (Alt+Up)")
         self.act_go_up.setShortcut(QKeySequence("Alt+Up"))
         self.act_go_up.triggered.connect(self.explorer.go_up)
         self.menu_go.addSeparator()
         self.act_go_home = self.menu_go.addAction("Library Home")
+        self.act_go_home.setToolTip("Jump to your configured library root folder")
         self.act_go_home.triggered.connect(self._go_library_root)
         self.act_go_folder = self.menu_go.addAction("Go to Folder…")
+        self.act_go_folder.setToolTip("Focus the address bar to type or paste a folder path (Ctrl+L)")
         self.act_go_folder.setShortcut(QKeySequence("Ctrl+L"))
         self.act_go_folder.triggered.connect(self._go_to_folder_prompt)
+        self.menu_go.addSeparator()
+        self.menu_go_workspaces = self.menu_go.addMenu("Switch Workspace")
+        self.menu_go_workspaces.setToolTipsVisible(True)
+        self.menu_go_workspaces.aboutToShow.connect(self._populate_go_workspaces_menu)
         self.menu_go.aboutToShow.connect(self._update_go_menu_state)
 
         # ---------------- ANNOTATE ----------------
         self.menu_annotate = mb.addMenu("&Annotate")
+        self.menu_annotate.setToolTipsVisible(True)
         from app.ui.screenshot_editor import TOOLS
 
         self.annotate_tool_actions: dict[str, QAction] = {}
+        self._annotate_tool_labels: dict[str, str] = {}
         for key, label in TOOLS:
             a = self.menu_annotate.addAction(label)
             a.setCheckable(True)
+            a.setToolTip(f"Switch to the {label} tool")
             a.triggered.connect(lambda _c=False, k=key: self.shot_editor.set_tool(k))
             self.annotate_tool_actions[key] = a
+            self._annotate_tool_labels[key] = label
         self.menu_annotate.addSeparator()
         self.act_clear_crop = self.menu_annotate.addAction("Clear Crop")
+        self.act_clear_crop.setToolTip("Remove the active crop region")
         self.act_clear_crop.triggered.connect(self.shot_editor.clear_crop)
         self.menu_annotate.aboutToShow.connect(self._update_annotate_menu_state)
         # Show the Annotate menu ONLY while the Screenshot Editor is open
@@ -1398,15 +1463,20 @@ class MainWindow(QMainWindow):
         self.act_settings.setToolTip("Change theme, folders, and manage local backups (Ctrl+,)")
         self.act_settings.setShortcut(QKeySequence("Ctrl+,"))
         self.act_settings.triggered.connect(self._open_settings_backups)
+        self.menu_tools.aboutToShow.connect(self._update_tools_menu_state)
 
         # ---------------- HELP ----------------
         self.menu_help = mb.addMenu("&Help")
+        self.menu_help.setToolTipsVisible(True)
         self.act_guide = self.menu_help.addAction("Quick Guide")
+        self.act_guide.setToolTip("Open the step-by-step getting started guide")
         self.act_guide.triggered.connect(self._show_quick_guide)
         self.act_shortcuts = self.menu_help.addAction("Keyboard Shortcuts")
+        self.act_shortcuts.setToolTip("View and customize keyboard shortcuts")
         self.act_shortcuts.triggered.connect(self._show_shortcuts_dialog)
         self.menu_help.addSeparator()
         self.act_about = self.menu_help.addAction("About")
+        self.act_about.setToolTip("Version and offline privacy details")
         self.act_about.triggered.connect(self._show_about)
 
     def _selected_file_for_menu(self) -> Path | None:
@@ -1415,6 +1485,60 @@ class MainWindow(QMainWindow):
             return sel[0]
         return self.workspace.selected_file_path()
 
+    @staticmethod
+    def _short_nav_label(raw: str, limit: int = 28) -> str:
+        s = str(raw or "").strip()
+        if len(s) <= limit:
+            return s
+        return s[: limit - 1].rstrip() + "…"
+
+    def _history_entry_label(self, entry: dict | None) -> str:
+        if not entry:
+            return ""
+        kind = entry.get("kind")
+        if kind == "folder":
+            raw = str(entry.get("path", "") or "")
+            p = Path(raw)
+            return self._short_nav_label(p.name or raw)
+        if kind == "file":
+            raw = str(entry.get("path", "") or "")
+            if raw:
+                return self._short_nav_label(Path(raw).name)
+            return "File"
+        if kind == "screenshot":
+            return "Screenshot"
+        if kind in ("home", "gallery"):
+            return "Library Home"
+        return ""
+
+    @staticmethod
+    def _text_widget_undo_redo_state(focus: QWidget | None) -> tuple[bool, bool, bool]:
+        """Return (is_editable_text, can_undo, can_redo)."""
+        if isinstance(focus, QLineEdit):
+            if focus.isReadOnly():
+                return (False, False, False)
+            return (True, bool(focus.isUndoAvailable()), bool(focus.isRedoAvailable()))
+        if isinstance(focus, (QTextEdit, QPlainTextEdit)):
+            if focus.isReadOnly():
+                return (False, False, False)
+            doc = focus.document()
+            return (True, bool(doc.isUndoAvailable()), bool(doc.isRedoAvailable()))
+        return (False, False, False)
+
+    def _clipboard_can_paste(self, editing_img: bool, wf_active: bool, in_text_rw: bool) -> bool:
+        cb = QApplication.clipboard()
+        mime = cb.mimeData() if cb is not None else None
+        if in_text_rw:
+            return bool(mime is not None and mime.hasText())
+        if editing_img:
+            return self.shot_editor._clipboard_mark is not None
+        if wf_active:
+            has_wf_clip = bool(getattr(self._workflow_canvas, "_canvas_clipboard", None))
+            return has_wf_clip or bool(mime is not None and mime.hasUrls())
+        if mime is None:
+            return False
+        return bool(mime.hasUrls() or mime.hasImage() or mime.hasText())
+
     def _update_file_menu_state(self) -> None:
         sel = self.explorer.selected_file_paths()
         target_file = self._selected_file_for_menu()
@@ -1422,51 +1546,275 @@ class MainWindow(QMainWindow):
         is_cdr = bool(target_file is not None and target_file.suffix.lower() == ".cdr")
         is_img = bool(target_file is not None and target_file.suffix.lower() in RASTER_PREVIEW_EXTENSIONS)
         ws_id = self.workspace.active_workspace_id()
+        editing_img = self.is_editor_active()
+        wf_active = self.is_workflow_active()
+        on_jobs = not editing_img and not wf_active and self.center_stack.currentIndex() == 1
+
         # Only show CorelDRAW action when a .cdr file is actually selected (domain-agnostic!)
         self.act_open_corel.setVisible(is_cdr)
         self.act_open_corel.setEnabled(is_cdr)
         self.act_open_default.setText("Open in Image Editor" if is_img else "Open in Default App")
+        self.act_open_default.setToolTip(
+            "Select a file to open"
+            if not has_file
+            else (
+                f"Open {target_file.name} in the built-in image editor"
+                if is_img
+                else f"Open {target_file.name} in its default system app"
+            )
+        )
         self.act_open_default.setEnabled(has_file)
+
         self.act_ws_add_selected.setEnabled(len(sel) >= 1)
+        self.act_ws_add_selected.setText(
+            f"Add Selected ({len(sel)})" if len(sel) >= 2 else "Add Selected File"
+        )
         has_ws_items = len(self.store.list_workspace_items(ws_id)) > 0
         has_wf_content = self.store.get_workspace_workflow_summary(ws_id, include_details=False)["has_content"]
         can_export = has_ws_items or has_wf_content
+
+        self.act_ws_open_workflow.setText("Workflow Canvas (active)" if wf_active else "Open Workflow Canvas")
+        self.act_ws_open_workflow.setToolTip(
+            "Already viewing this workspace's workflow canvas"
+            if wf_active
+            else (
+                "Open this workspace's workflow canvas (has content)"
+                if has_wf_content
+                else "Map steps, files, and connections for this workspace"
+            )
+        )
         self.act_ws_clear.setEnabled(has_ws_items)
-        self.act_save_prompt.setEnabled(can_export)
+        self.act_ws_clear.setToolTip(
+            "Remove all references from this workspace (originals stay safe)"
+            if has_ws_items
+            else "Workspace is already empty"
+        )
+
+        # Ctrl+S saves the active editor/workflow/job, or repeats the last export on Files
+        if editing_img:
+            self.act_save_prompt.setText("Save Image Marks")
+            self.act_save_prompt.setToolTip("Save annotations and edits to this image (Ctrl+S)")
+            self.act_save_prompt.setEnabled(True)
+        elif wf_active:
+            self.act_save_prompt.setText("Save Workflow")
+            self.act_save_prompt.setToolTip("Save workflow canvas changes (Ctrl+S)")
+            self.act_save_prompt.setEnabled(True)
+        elif on_jobs:
+            self.act_save_prompt.setText("Save Job")
+            self.act_save_prompt.setToolTip("Save changes to the open job (Ctrl+S)")
+            self.act_save_prompt.setEnabled(True)
+        else:
+            last_mode = "Resources" if self.config.last_export_mode == "resources" else "References"
+            self.act_save_prompt.setText("Repeat Last Export")
+            self.act_save_prompt.setToolTip(
+                f"Export active workspace with {last_mode} (Ctrl+S)"
+                if can_export
+                else "Add files to workspace first"
+            )
+            self.act_save_prompt.setEnabled(can_export)
+
         if hasattr(self, "act_export_refs"):
             self.act_export_refs.setEnabled(can_export)
             self.act_export_res.setEnabled(can_export)
-        self.act_ws_undo_delete.setEnabled(self.workspace.can_undo_delete())
+            refs_tip = (
+                "Export structured prompt referencing original file paths"
+                if can_export
+                else "Add files to workspace first"
+            )
+            res_tip = (
+                "Export structured prompt bundled with copied resource files"
+                if can_export
+                else "Add files to workspace first"
+            )
+            self.act_export_refs.setToolTip(refs_tip)
+            self.act_export_res.setToolTip(res_tip)
+
+        can_undo_ws = self.workspace.can_undo_delete()
+        self.act_ws_undo_delete.setEnabled(can_undo_ws)
+        self.act_ws_undo_delete.setToolTip(
+            "Restore the last removed reference or deleted workspace"
+            if can_undo_ws
+            else "No removed reference or deleted workspace to restore"
+        )
+        rail_vis = self.workspace.is_sidebar_visible()
         self.act_ws_toggle_list.blockSignals(True)
-        self.act_ws_toggle_list.setChecked(self.workspace.is_sidebar_visible())
+        self.act_ws_toggle_list.setChecked(rail_vis)
+        self.act_ws_toggle_list.setText("Collapse Workspace Rail" if rail_vis else "Expand Workspace Rail")
         self.act_ws_toggle_list.blockSignals(False)
 
     def _update_edit_menu_state(self) -> None:
         editing_img = self.is_editor_active()
+        wf_active = self.is_workflow_active()
+        center_idx = self.center_stack.currentIndex()
         focus = QApplication.focusWidget()
         in_text = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit))
+        in_text_rw, text_can_undo, text_can_redo = self._text_widget_undo_redo_state(focus)
         has_mark = editing_img and bool(self.shot_editor.canvas._selected_id)
-        wf_active = self.is_workflow_active()
         has_wf_sel = wf_active and self._workflow_canvas.has_selection()
         has_wf_undo = wf_active and self._workflow_canvas.can_undo()
         has_wf_redo = wf_active and self._workflow_canvas.can_redo()
-        has_files = bool(self.explorer.selected_file_paths()) or (self.workspace.selected_file_path() is not None)
-        self.act_undo.setEnabled(
-            (editing_img and bool(self.shot_editor._undo_stack))
-            or has_wf_undo
-            or (
-                not editing_img
-                and not wf_active
-                and (in_text or bool(self.inspector._undo_stack) or self.workspace.can_undo_delete())
-            )
+        has_explorer_undo = bool(
+            not editing_img
+            and not wf_active
+            and (self.explorer.grid.hasFocus() or self.explorer.table.hasFocus())
+            and getattr(self.explorer, "_undo_stack", None)
         )
-        self.act_redo.setEnabled((editing_img and bool(self.shot_editor._redo_stack)) or has_wf_redo)
-        self.act_cut.setEnabled(in_text or (not editing_img and not wf_active and has_files))
-        self.act_copy.setEnabled(in_text or has_mark or has_wf_sel or (not editing_img and not wf_active and has_files))
-        self.act_paste.setEnabled(in_text or (editing_img and self.shot_editor._clipboard_mark is not None) or True)
-        self.act_duplicate.setEnabled(has_mark or has_wf_sel)
-        self.act_delete.setEnabled(has_mark or has_wf_sel)
-        self.act_select_all.setEnabled(in_text or wf_active or (self.center_stack.currentIndex() == 0))
+        has_insp_undo = bool(not editing_img and not wf_active and self.inspector._undo_stack)
+        has_ws_undo = bool(not editing_img and not wf_active and self.workspace.can_undo_delete())
+        has_files = bool(self.explorer.selected_file_paths()) or (self.workspace.selected_file_path() is not None)
+        in_ws_tray = self.workspace.tray_has_focus()
+        in_browser = bool(
+            not editing_img
+            and not wf_active
+            and center_idx == 0
+            and (focus is self.explorer or (focus is not None and self.explorer.isAncestorOf(focus)))
+        )
+        in_nav = bool(
+            hasattr(self, "nav_pane")
+            and focus is not None
+            and (focus is self.nav_pane or self.nav_pane.isAncestorOf(focus))
+        )
+
+        # Undo
+        if in_text_rw:
+            self.act_undo.setText("Undo Text")
+            self.act_undo.setEnabled(text_can_undo)
+        elif editing_img:
+            self.act_undo.setText("Undo Mark")
+            self.act_undo.setEnabled(bool(self.shot_editor._undo_stack))
+        elif wf_active:
+            self.act_undo.setText("Undo Workflow")
+            self.act_undo.setEnabled(has_wf_undo)
+        elif has_explorer_undo:
+            self.act_undo.setText("Undo File Action")
+            self.act_undo.setEnabled(True)
+        elif in_ws_tray or (getattr(self, "_last_undo_source", "") == "workspace" and has_ws_undo):
+            self.act_undo.setText("Undo Workspace Remove")
+            self.act_undo.setEnabled(has_ws_undo)
+        elif has_insp_undo:
+            self.act_undo.setText("Undo Label Edit")
+            self.act_undo.setEnabled(True)
+        elif has_ws_undo:
+            self.act_undo.setText("Undo Workspace Remove")
+            self.act_undo.setEnabled(True)
+        else:
+            self.act_undo.setText("Undo")
+            self.act_undo.setEnabled(False)
+
+        # Redo
+        if in_text_rw:
+            self.act_redo.setText("Redo Text")
+            self.act_redo.setEnabled(text_can_redo)
+        elif editing_img:
+            self.act_redo.setText("Redo Mark")
+            self.act_redo.setEnabled(bool(self.shot_editor._redo_stack))
+        elif wf_active:
+            self.act_redo.setText("Redo Workflow")
+            self.act_redo.setEnabled(has_wf_redo)
+        else:
+            self.act_redo.setText("Redo")
+            self.act_redo.setEnabled(False)
+
+        # Cut
+        if in_text_rw:
+            self.act_cut.setText("Cut Text")
+            self.act_cut.setEnabled(True)
+        elif not editing_img and not wf_active and has_files:
+            self.act_cut.setText("Cut File(s)")
+            self.act_cut.setEnabled(True)
+        else:
+            self.act_cut.setText("Cut")
+            self.act_cut.setEnabled(False)
+
+        # Copy
+        if in_text:
+            self.act_copy.setText("Copy Text")
+            self.act_copy.setEnabled(True)
+        elif has_mark:
+            self.act_copy.setText("Copy Mark")
+            self.act_copy.setEnabled(True)
+        elif has_wf_sel:
+            self.act_copy.setText("Copy Node(s)")
+            self.act_copy.setEnabled(True)
+        elif not editing_img and not wf_active and has_files:
+            self.act_copy.setText("Copy File(s)")
+            self.act_copy.setEnabled(True)
+        else:
+            self.act_copy.setText("Copy")
+            self.act_copy.setEnabled(False)
+
+        # Paste (genuinely checks clipboard / mark / workflow clipboard)
+        can_paste = self._clipboard_can_paste(editing_img, wf_active, in_text_rw)
+        if in_text_rw:
+            self.act_paste.setText("Paste Text")
+        elif editing_img:
+            self.act_paste.setText("Paste Mark")
+        elif wf_active:
+            self.act_paste.setText("Paste Node(s)")
+        elif in_browser and (self.explorer.grid.hasFocus() or self.explorer.table.hasFocus()):
+            self.act_paste.setText("Paste to Folder")
+        else:
+            self.act_paste.setText("Paste to Workspace")
+        self.act_paste.setEnabled(can_paste)
+        self.act_paste.setToolTip(
+            "Paste from the clipboard into the active view (Ctrl+V)"
+            if can_paste
+            else "Clipboard is empty for this view"
+        )
+
+        # Duplicate & Delete
+        if has_mark:
+            self.act_duplicate.setText("Duplicate Mark")
+            self.act_delete.setText("Delete Mark")
+            self.act_duplicate.setEnabled(True)
+            self.act_delete.setEnabled(True)
+        elif has_wf_sel:
+            self.act_duplicate.setText("Duplicate Node(s)")
+            self.act_delete.setText("Delete Node(s)")
+            self.act_duplicate.setEnabled(True)
+            self.act_delete.setEnabled(True)
+        else:
+            self.act_duplicate.setText("Duplicate")
+            self.act_delete.setText("Delete")
+            self.act_duplicate.setEnabled(False)
+            self.act_delete.setEnabled(False)
+
+        # Select All
+        if in_text:
+            self.act_select_all.setText("Select All Text")
+            self.act_select_all.setEnabled(True)
+        elif editing_img:
+            self.act_select_all.setText("Select All Marks")
+            self.act_select_all.setEnabled(True)
+        elif wf_active:
+            self.act_select_all.setText("Select All Nodes")
+            self.act_select_all.setEnabled(True)
+        elif center_idx == 0 and in_ws_tray:
+            self.act_select_all.setText("Select All Cards")
+            self.act_select_all.setEnabled(True)
+        elif center_idx == 0:
+            self.act_select_all.setText("Select All Files")
+            self.act_select_all.setEnabled(True)
+        else:
+            self.act_select_all.setText("Select All")
+            self.act_select_all.setEnabled(False)
+
+        # Find (matches _open_search routing dynamically)
+        if wf_active:
+            self.act_find.setText("Find in Canvas")
+            self.act_find.setToolTip("Search nodes and labels on this workflow canvas (Ctrl+F)")
+        elif in_nav:
+            self.act_find.setText("Filter Folders")
+            self.act_find.setToolTip("Filter the left folders tree (Ctrl+F)")
+        elif in_browser:
+            self.act_find.setText("Filter This Folder")
+            self.act_find.setToolTip("Filter items in the current folder (Ctrl+F)")
+        elif center_idx == 0 and in_ws_tray:
+            self.act_find.setText("Filter Workspace")
+            self.act_find.setToolTip("Filter cards in the active workspace (Ctrl+F)")
+        else:
+            self.act_find.setText("Find All Files")
+            self.act_find.setToolTip("Search by name, labels, tags, or notes (Ctrl+F)")
 
     def _update_view_menu_state(self) -> None:
         from app.ui.theme import resolve_theme, theme_colors
@@ -1555,24 +1903,139 @@ class MainWindow(QMainWindow):
             lucide_icon("minimize-2" if is_fs else "maximize-2", color=accent if is_fs else muted, size=15)
         )
 
+    def _populate_go_workspaces_menu(self) -> None:
+        from app.ui.theme import resolve_theme, theme_colors
+
+        c = theme_colors(resolve_theme(self.config.theme))
+        accent = c["link_fg"]
+        muted = c["muted"]
+        self.menu_go_workspaces.clear()
+        workspaces = self.store.list_workspaces()
+        active_id = self.workspace.active_workspace_id()
+        for idx, ws in enumerate(workspaces):
+            wid = str(ws.get("id") or "")
+            wname = str(ws.get("name") or "Workspace")
+            count = int(ws.get("item_count") or 0)
+            is_active = wid == active_id
+            prefix = "✓ " if is_active else ""
+            suffix = f"  ({count})" if count else ""
+            act = self.menu_go_workspaces.addAction(f"{prefix}{wname}{suffix}")
+            act.setIcon(lucide_icon("layers", color=accent if is_active else muted, size=14))
+            if idx < 9:
+                act.setToolTip(f"Switch to {wname} (Alt+{idx + 1})")
+            else:
+                act.setToolTip(f"Switch to {wname}")
+            act.triggered.connect(
+                lambda _c=False, target=wid: (self.return_to_files(), self.workspace.switch_workspace(target))
+            )
+
     def _update_go_menu_state(self) -> None:
-        self.act_go_back.setEnabled(
-            self.center_stack.currentIndex() != 0 or self._nav_index > 0
-        )
-        self.act_go_fwd.setEnabled(
-            self.center_stack.currentIndex() == 0
-            and (self._nav_index + 1 < len(self._nav_history))
-        )
+        wf_active = self.is_workflow_active()
+        img_active = self.is_editor_active()
+        editing = wf_active or img_active
+        center_idx = self.center_stack.currentIndex()
+        on_files = not editing and center_idx == 0
+
+        # Back
+        if img_active:
+            self.act_go_back.setText("Back")
+            self.act_go_back.setEnabled(False)
+            self.act_go_back.setToolTip("Close the image editor first to navigate back")
+        elif center_idx != 0:
+            self.act_go_back.setText("Back to Files")
+            self.act_go_back.setEnabled(True)
+            self.act_go_back.setToolTip("Return to the file browser (Alt+Left)")
+        elif self._nav_index > 0:
+            prev_lbl = self._history_entry_label(self._nav_history[self._nav_index - 1])
+            self.act_go_back.setText(f"Back to {prev_lbl}" if prev_lbl else "Back")
+            self.act_go_back.setEnabled(True)
+            self.act_go_back.setToolTip("Return to the previous folder or file (Alt+Left)")
+        else:
+            self.act_go_back.setText("Back")
+            self.act_go_back.setEnabled(False)
+            self.act_go_back.setToolTip("No earlier history")
+
+        # Forward
+        can_fwd = on_files and (self._nav_index + 1 < len(self._nav_history))
+        if can_fwd:
+            nxt_lbl = self._history_entry_label(self._nav_history[self._nav_index + 1])
+            self.act_go_fwd.setText(f"Forward to {nxt_lbl}" if nxt_lbl else "Forward")
+            self.act_go_fwd.setToolTip("Go forward in history (Alt+Right)")
+        else:
+            self.act_go_fwd.setText("Forward")
+            self.act_go_fwd.setToolTip("No forward history")
+        self.act_go_fwd.setEnabled(can_fwd)
+
+        # Up One Folder
         cur = self.explorer.current_folder
-        self.act_go_up.setEnabled(bool(cur and str(Path(cur).parent) != cur))
+        parent = Path(cur).parent if cur else None
+        has_parent = bool(on_files and cur and parent is not None and str(parent) != cur)
+        if has_parent and parent is not None:
+            p_lbl = self._short_nav_label(parent.name or str(parent))
+            self.act_go_up.setText(f"Up to {p_lbl}")
+            self.act_go_up.setToolTip(f"Open parent folder: {parent} (Alt+Up)")
+        else:
+            self.act_go_up.setText("Up One Folder")
+            self.act_go_up.setToolTip(
+                "Switch to Files view to browse up" if not on_files else "Already at top level"
+            )
+        self.act_go_up.setEnabled(has_parent)
+
+        # Library Home
+        lib_raw = (self.config.library_root or "").strip()
+        at_home = False
+        if on_files and cur and lib_raw:
+            at_home = os.path.normcase(os.path.normpath(cur)) == os.path.normcase(os.path.normpath(lib_raw))
+        self.act_go_home.setEnabled(not at_home)
+        if at_home:
+            self.act_go_home.setToolTip("Already at your Library Home folder")
+        elif lib_raw:
+            self.act_go_home.setToolTip(f"Jump to Library Home: {lib_raw}")
+        else:
+            self.act_go_home.setToolTip("Jump to your configured library root folder")
 
     def _update_annotate_menu_state(self) -> None:
+        from app.ui.screenshot_editor import TOOL_ICON_MAP
+        from app.ui.theme import resolve_theme, theme_colors
+
+        c = theme_colors(resolve_theme(self.config.theme))
+        accent = c["link_fg"]
+        muted = c["muted"]
         editing = self.is_editor_active()
         active_tool = self.shot_editor.canvas._active_tool
         for key, act in self.annotate_tool_actions.items():
+            base_lbl = self._annotate_tool_labels.get(key, act.text().lstrip("✓ "))
+            is_act = editing and key == active_tool
             act.setEnabled(editing)
-            act.setChecked(editing and key == active_tool)
-        self.act_clear_crop.setEnabled(editing and self.shot_editor._crop is not None)
+            act.setChecked(is_act)
+            act.setText(f"✓ {base_lbl}" if is_act else base_lbl)
+            act.setIcon(lucide_icon(TOOL_ICON_MAP.get(key, "square"), color=accent if is_act else muted, size=15))
+        has_crop = editing and self.shot_editor._crop is not None
+        self.act_clear_crop.setEnabled(has_crop)
+        self.act_clear_crop.setToolTip(
+            "Remove the active crop region" if has_crop else "No active crop region"
+        )
+
+    def _update_tools_menu_state(self) -> None:
+        from app.ui.theme import resolve_theme, theme_colors
+
+        c = theme_colors(resolve_theme(self.config.theme))
+        accent = c["link_fg"]
+        muted = c["muted"]
+        wf_active = self.is_workflow_active()
+        img_active = self.is_editor_active()
+        editing = wf_active or img_active
+        center_idx = self.center_stack.currentIndex()
+
+        items = (
+            (self.act_tools_workflow, wf_active, "workflow", "Workflow Canvas"),
+            (self.act_jobs, not editing and center_idx == 1, "briefcase", "Jobs && Groups"),
+            (self.act_links, not editing and center_idx == 3, "link", "Links && Mentions"),
+            (self.act_tools_search, not editing and center_idx == 2, "search", "Search All Files"),
+        )
+        for act, is_act, icon_name, label in items:
+            act.setText(f"✓ {label}" if is_act else label)
+            act.setIcon(lucide_icon(icon_name, color=accent if is_act else muted, size=15))
 
     def _browse_add_files_to_workspace(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Add Files to Workspace (Paths Only)")
@@ -1639,6 +2102,10 @@ class MainWindow(QMainWindow):
                     focus.redo()
                 return
             self._workflow_canvas.redo()
+            return
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focus.isReadOnly():
+            focus.redo()
 
     def _focus_in_workspace(self, focus: QWidget | None) -> bool:
         return focus is not None and (focus is self.workspace or self.workspace.isAncestorOf(focus))
@@ -1899,6 +2366,7 @@ class MainWindow(QMainWindow):
             (self.act_go_up, "arrow-up"),
             (self.act_go_home, "house"),
             (self.act_go_folder, "folder-open"),
+            (self.menu_go_workspaces.menuAction(), "layers"),
             (self.act_clear_crop, "x"),
             (self.act_tools_workflow, "workflow"),
             (self.act_jobs, "briefcase"),

@@ -137,3 +137,120 @@ def test_app_icon_assets_and_window_icon_load() -> None:
     assert not ic.isNull()
     assert not ic.pixmap(32, 32).isNull()
     app.processEvents()
+
+
+def test_all_menus_are_dynamic_contextual_and_meaningful(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    lib = tmp_path / "LIB"
+    sub = lib / "Projects"
+    sub.mkdir(parents=True)
+    img = sub / "hero.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    data_paths = ensure_data_layout(tmp_path / "appdata")
+    cfg = AppConfig(
+        library_root=str(lib),
+        auto_backup_on_close=False,
+        last_folder=str(lib),
+        first_run_guide_shown=True,
+    )
+    store = DataStore(data_paths["db_path"], lib)
+    ws2 = store.create_workspace("Design Sprint", is_temp=False)
+    win = MainWindow(cfg, data_paths, store)
+    win.show()
+    app.processEvents()
+
+    # Tooltips enabled across all menus
+    for m in (
+        win.menu_file,
+        win.menu_workspace,
+        win.menu_edit,
+        win.menu_view,
+        win.menu_go,
+        win.menu_go_workspaces,
+        win.menu_annotate,
+        win.menu_tools,
+        win.menu_help,
+    ):
+        assert m.toolTipsVisible() is True
+
+    # File menu rail toggle verb reflects real state
+    win.workspace.set_sidebar_visible(True)
+    win._update_file_menu_state()
+    assert win.act_ws_toggle_list.text() == "Collapse Workspace Rail"
+    win.workspace.set_sidebar_visible(False)
+    win._update_file_menu_state()
+    assert win.act_ws_toggle_list.text() == "Expand Workspace Rail"
+
+    # Edit menu Paste reflects real clipboard state (no longer hardcoded True!)
+    cb = QApplication.clipboard()
+    cb.clear()
+    app.processEvents()
+    win._update_edit_menu_state()
+    assert win.act_paste.isEnabled() is False
+    assert win.act_redo.isEnabled() is False
+    assert win.act_find.text() in ("Find All Files", "Filter This Folder", "Filter Folders", "Filter Workspace")
+
+    # Clipboard text enables Paste
+    cb.setText("hello")
+    app.processEvents()
+    win._update_edit_menu_state()
+    assert win.act_paste.isEnabled() is True
+    cb.clear()
+
+    # Go menu at Library Home disables Home, navigating into subfolder enables Up & Back
+    win.explorer.navigate_to(lib)
+    app.processEvents()
+    win._update_go_menu_state()
+    assert win.act_go_home.isEnabled() is False
+
+    win.explorer.navigate_to(sub)
+    app.processEvents()
+    win._update_go_menu_state()
+    assert win.act_go_home.isEnabled() is True
+    assert win.act_go_up.isEnabled() is True
+    assert win.act_go_up.text() == "Up to LIB"
+    assert win.act_go_back.isEnabled() is True
+    assert "LIB" in win.act_go_back.text()
+
+    # Go > Switch Workspace submenu lists workspaces with active checkmark
+    win._populate_go_workspaces_menu()
+    ws_texts = [a.text() for a in win.menu_go_workspaces.actions()]
+    assert any(t.startswith("✓ ") for t in ws_texts)
+    assert any(ws2["name"] in t for t in ws_texts)
+
+    # Tools menu highlights active view dynamically
+    win._switch_center_view(1)
+    app.processEvents()
+    win._update_tools_menu_state()
+    assert win.act_jobs.text() == "✓ Jobs && Groups"
+    assert win.act_links.text() == "Links && Mentions"
+    win._update_go_menu_state()
+    assert win.act_go_back.isEnabled() is True
+    assert win.act_go_back.text() == "Back to Files"
+    assert win.act_go_up.isEnabled() is False
+    win._update_file_menu_state()
+    assert win.act_save_prompt.text() == "Save Job"
+    assert win.act_save_prompt.isEnabled() is True
+
+    # Workflow Canvas highlights Tools > Workflow Canvas and updates File > Save
+    win._open_workflow_canvas()
+    app.processEvents()
+    win._update_tools_menu_state()
+    assert win.act_tools_workflow.text() == "✓ Workflow Canvas"
+    assert win.act_jobs.text() == "Jobs && Groups"
+    win._update_file_menu_state()
+    assert win.act_save_prompt.text() == "Save Workflow"
+    assert win.act_save_prompt.isEnabled() is True
+    win._update_edit_menu_state()
+    assert win.act_find.text() == "Find in Canvas"
+
+    # Returning to Files restores clean non-prefixed Tools labels
+    win.return_to_files()
+    app.processEvents()
+    win._update_tools_menu_state()
+    assert win.act_tools_workflow.text() == "Workflow Canvas"
+    assert win.act_jobs.text() == "Jobs && Groups"
+
+    win.close()
+    app.processEvents()
