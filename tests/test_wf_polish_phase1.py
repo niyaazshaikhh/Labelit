@@ -252,3 +252,92 @@ def test_canvas_apply_theme_and_save_pill_states(tmp_path: Path):
     finally:
         win.close()
         app.processEvents()
+
+
+def test_workflow_screenshots_clean_toolbar_and_search_dismiss(tmp_path: Path) -> None:
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QColor, QImage, QMouseEvent
+
+    app = QApplication.instance() or QApplication([])
+    lib = tmp_path / "LIB"
+    lib.mkdir()
+    f1 = lib / "card.png"
+    img = QImage(64, 64, QImage.Format.Format_ARGB32)
+    img.fill(QColor("#3B82F6"))
+    img.save(str(f1), "PNG")
+
+    dp = ensure_data_layout(tmp_path / "appdata")
+    cfg = AppConfig(
+        library_root=str(lib),
+        auto_backup_on_close=False,
+        last_folder=str(lib),
+        first_run_guide_shown=True,
+    )
+    store = DataStore(dp["db_path"], lib)
+    store.add_workspace_file(f1)
+    store.add_workspace_screenshot(
+        dp["media_dir"],
+        f1.read_bytes(),
+        title="Pasted Canvas Ref",
+        width_px=64,
+        height_px=64,
+    )
+    win = MainWindow(cfg, dp, store)
+    win.show()
+    app.processEvents()
+    try:
+        win._open_workflow_canvas()
+        app.processEvents()
+        wc = win._workflow_canvas
+
+        # 1. Both file and pasted screenshot appear in Workflow's left Workspace list
+        labels = [wc.ws_source_list.item(i).text() for i in range(wc.ws_source_list.count())]
+        assert "card.png" in labels
+        assert "Pasted Canvas Ref" in labels
+
+        # 2. Clutter removed & icon-first toolbar buttons
+        assert wc.mapping_pill.isHidden() is True
+        assert wc.wf_save_pill.isHidden() is True
+        assert wc.select_btn.text() == ""
+        assert wc.pan_btn.text() == ""
+        assert wc.add_btn.text() == ""
+        assert wc.arrange_btn.text() == ""
+        assert wc.snap_btn.text() == ""
+        assert wc.auto_arrange_btn.text() == ""
+        assert wc.export_btn.text() == ""
+        assert wc.done_btn.text() == "Done"
+
+        # Status bar text no longer includes "Mapping only"
+        hints: list[str] = []
+        wc.status_hint.connect(hints.append)
+        wc._emit_status_hint()
+        assert hints and "mapping only" not in hints[-1].lower()
+
+        # 3. Search button toggles open/closed and clicking outside closes Search bar
+        wc.search_btn.click()
+        app.processEvents()
+        assert wc.search_bar.isVisible() is True
+        assert wc.search_btn.isChecked() is True
+
+        wc.search_btn.click()
+        app.processEvents()
+        assert wc.search_bar.isVisible() is False
+        assert wc.search_btn.isChecked() is False
+
+        wc.search_btn.click()
+        app.processEvents()
+        assert wc.search_bar.isVisible() is True
+        click_ev = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        wc.eventFilter(wc.view.viewport(), click_ev)
+        app.processEvents()
+        assert wc.search_bar.isVisible() is False
+        assert wc.search_btn.isChecked() is False
+    finally:
+        win.close()
+        app.processEvents()

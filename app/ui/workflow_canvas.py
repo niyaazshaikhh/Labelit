@@ -1672,11 +1672,15 @@ class WorkflowCanvasPane(QWidget):
         on_export_dir_used: Callable[[str], None] | None = None,
         open_file_preview: Callable[[Path], None] | None = None,
         minimap_visible: bool = True,
+        media_dir: Path | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.store = store
         self.thumbnails = thumbnails
+        self.media_dir: Path | None = Path(media_dir) if media_dir is not None else (
+            Path(store.db_path).parent.parent / "media" if getattr(store, "db_path", None) else None
+        )
         self._get_current_folder = get_current_folder
         self._get_shortcut_overrides = get_shortcut_overrides
         self._on_open_shortcuts = on_open_shortcuts
@@ -1868,54 +1872,56 @@ class WorkflowCanvasPane(QWidget):
         sep1.setFixedHeight(18)
         tb.addWidget(sep1)
 
-        self.select_btn = QPushButton("Select")
+        self.select_btn = QPushButton()
         self.select_btn.setCheckable(True)
         self.select_btn.setChecked(True)
-        self.select_btn.setFixedHeight(28)
+        self.select_btn.setFixedSize(28, 28)
         self.select_btn.setToolTip("Select & move nodes / connections (V)")
         self.select_btn.clicked.connect(lambda: self._set_tool("select"))
         tb.addWidget(self.select_btn)
 
-        self.pan_btn = QPushButton("Pan")
+        self.pan_btn = QPushButton()
         self.pan_btn.setCheckable(True)
-        self.pan_btn.setFixedHeight(28)
+        self.pan_btn.setFixedSize(28, 28)
         self.pan_btn.setToolTip("Pan tool (H / Space / Middle-drag)")
         self.pan_btn.clicked.connect(lambda: self._set_tool("pan"))
         tb.addWidget(self.pan_btn)
 
-        self.add_btn = QPushButton("Add")
+        self.add_btn = QPushButton()
         self.add_btn.setObjectName("iconBtn")
-        self.add_btn.setFixedHeight(28)
-        self.add_btn.setToolTip("Add a production step (Design, Approval, Dai, Punch, Sheet, Custom) or Sticky Note")
+        self.add_btn.setFixedSize(28, 28)
+        self.add_btn.setToolTip("Add step (Design, Approval, Dai, Punch, Sheet, Custom) or Sticky Note")
         self.add_btn.clicked.connect(self._show_top_add_menu)
         tb.addWidget(self.add_btn)
 
-        self.arrange_btn = QPushButton("Arrange")
+        self.arrange_btn = QPushButton()
         self.arrange_btn.setObjectName("iconBtn")
-        self.arrange_btn.setFixedHeight(28)
+        self.arrange_btn.setFixedSize(28, 28)
         self.arrange_btn.setToolTip("Align, space evenly, or group selected items (Ctrl+G)")
         self.arrange_btn.clicked.connect(self._show_arrange_menu)
         tb.addWidget(self.arrange_btn)
 
-        self.snap_btn = QPushButton("Snap")
+        self.snap_btn = QPushButton()
+        self.snap_btn.setObjectName("iconBtn")
         self.snap_btn.setCheckable(True)
-        self.snap_btn.setFixedHeight(28)
+        self.snap_btn.setFixedSize(28, 28)
         self.snap_btn.setToolTip("Snap moved items to the 24 px grid")
         self.snap_btn.toggled.connect(self._on_snap_toggled)
         tb.addWidget(self.snap_btn)
 
-        self.auto_arrange_btn = QPushButton("Auto-Arrange")
+        self.auto_arrange_btn = QPushButton()
         self.auto_arrange_btn.setObjectName("iconBtn")
-        self.auto_arrange_btn.setFixedHeight(28)
+        self.auto_arrange_btn.setFixedSize(28, 28)
         self.auto_arrange_btn.setToolTip("Auto-Arrange left to right (Ctrl+Shift+L)")
         self.auto_arrange_btn.clicked.connect(self.auto_arrange)
         tb.addWidget(self.auto_arrange_btn)
 
         self.search_btn = QPushButton()
         self.search_btn.setObjectName("iconBtn")
+        self.search_btn.setCheckable(True)
         self.search_btn.setFixedSize(28, 28)
         self.search_btn.setToolTip("Search files, steps, labels, and notes (Ctrl+F)")
-        self.search_btn.clicked.connect(self.open_search)
+        self.search_btn.clicked.connect(self.toggle_search)
         tb.addWidget(self.search_btn)
 
         tb.addStretch(1)
@@ -1931,18 +1937,17 @@ class WorkflowCanvasPane(QWidget):
         self.wf_save_pill.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.wf_save_pill.setToolTip("All workflow changes saved (click to flush save)")
         self.wf_save_pill.clicked.connect(self.flush_save)
+        self.wf_save_pill.setVisible(False)
         tb.addWidget(self.wf_save_pill)
 
         self.mapping_pill = QLabel("Mapping only")
-        self.mapping_pill.setToolTip(
-            "This canvas maps your production process only — it never executes or modifies real files."
-        )
+        self.mapping_pill.setVisible(False)
         tb.addWidget(self.mapping_pill)
 
-        self.export_btn = QPushButton("Export")
+        self.export_btn = QPushButton()
         self.export_btn.setObjectName("iconBtn")
-        self.export_btn.setFixedHeight(28)
-        self.export_btn.setToolTip("Export workflow as PNG, PDF, prompt.md & labels.jsonl (References or Resources)")
+        self.export_btn.setFixedSize(28, 28)
+        self.export_btn.setToolTip("Export workflow as PNG, PDF, workflow.json, prompt.md & labels.jsonl")
         self.export_btn.clicked.connect(self.export_workflow_dialog)
         tb.addWidget(self.export_btn)
 
@@ -2076,24 +2081,21 @@ class WorkflowCanvasPane(QWidget):
 
         self.empty_card = QFrame(self.canvas_host)
         self.empty_card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.empty_card.setFixedWidth(480)
+        self.empty_card.setFixedWidth(340)
         ec_lay = QVBoxLayout(self.empty_card)
-        ec_lay.setContentsMargins(28, 22, 28, 22)
-        ec_lay.setSpacing(8)
+        ec_lay.setContentsMargins(24, 20, 24, 20)
+        ec_lay.setSpacing(6)
         ec_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.empty_icon = QLabel()
         self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ec_lay.addWidget(self.empty_icon)
 
-        self.empty_title = QLabel("Empty workflow canvas")
+        self.empty_title = QLabel("Empty canvas")
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ec_lay.addWidget(self.empty_title)
 
-        self.empty_sub = QLabel(
-            "Drag files from Workspace, Files, or Explorer — or press Ctrl+V\n"
-            "Drag from a node's port to connect · Scroll to zoom"
-        )
+        self.empty_sub = QLabel("Drag items here or press Ctrl+V")
         self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_sub.setWordWrap(True)
         ec_lay.addWidget(self.empty_sub)
@@ -2156,7 +2158,8 @@ class WorkflowCanvasPane(QWidget):
         self.search_bar = WorkflowSearchBar(self.canvas_host)
         self.search_bar.set_search_provider(self.search_items)
         self.search_bar.result_activated.connect(self._on_search_result_activated)
-        self.search_bar.closed.connect(lambda: self.view.setFocus())
+        self.search_bar.closed.connect(self._on_search_bar_closed)
+        self._search_outside_installed = False
 
         body.addWidget(self.canvas_host, 1)
 
@@ -2527,8 +2530,9 @@ class WorkflowCanvasPane(QWidget):
         self.pan_btn.setIcon(lucide_icon("hand", color=text, size=14))
         self.add_btn.setIcon(lucide_icon("plus", color=accent, size=14))
         self.arrange_btn.setIcon(lucide_icon("layout-grid", color=text, size=14))
+        self.snap_btn.setIcon(lucide_icon("hash", color=accent if self._snap_enabled else text, size=14))
         self.auto_arrange_btn.setIcon(lucide_icon("arrow-right", color=accent, size=14))
-        self.search_btn.setIcon(lucide_icon("search", color=text, size=14))
+        self.search_btn.setIcon(lucide_icon("search", color=accent if self.search_bar.isVisible() else text, size=14))
         self.export_btn.setIcon(lucide_icon("folder-output", color=text, size=14))
         self.browse_files_btn.setIcon(lucide_icon("folder-plus", color=text, size=14))
         self.done_btn.setIcon(lucide_icon("arrow-left", color=c["wf_node_badge_text"], size=14))
@@ -2624,6 +2628,7 @@ class WorkflowCanvasPane(QWidget):
                 f"border-radius: 12px; padding: 0 8px; font-size: 7.5pt; font-weight: 600; color: {c['wf_save_saving']}; }}"
                 f"QPushButton#wfSavePill:hover {{ background: {c['hover_bg']}; }}"
             )
+            self.wf_save_pill.setVisible(True)
         elif st == "error":
             self.wf_save_pill.setText("Save failed — Retry")
             tip = "Workflow save failed. Click to retry."
@@ -2635,6 +2640,7 @@ class WorkflowCanvasPane(QWidget):
                 f"border-radius: 12px; padding: 0 8px; font-size: 7.5pt; font-weight: 600; color: {c['wf_save_error_fg']}; }}"
                 f"QPushButton#wfSavePill:hover {{ border-color: {c['wf_save_error_fg']}; }}"
             )
+            self.wf_save_pill.setVisible(True)
         else:
             self.wf_save_pill.setText("✓ Saved")
             self.wf_save_pill.setToolTip(self._save_error_msg or "All workflow changes saved (click to flush save)")
@@ -2643,6 +2649,7 @@ class WorkflowCanvasPane(QWidget):
                 f"border-radius: 12px; padding: 0 8px; font-size: 7.5pt; font-weight: 600; color: {c['wf_save_ok']}; }}"
                 f"QPushButton#wfSavePill:hover {{ background: {c['hover_bg']}; }}"
             )
+            self.wf_save_pill.setVisible(False)
 
     def _toggle_sources_drawer(self) -> None:
         self._sources_open = self.drawer_toggle_btn.isChecked()
@@ -2692,6 +2699,20 @@ class WorkflowCanvasPane(QWidget):
     def eventFilter(self, obj: QWidget, event: QEvent) -> bool:  # noqa: N802
         if obj is self.canvas_host and event.type() == QEvent.Type.Resize:
             self._reposition_overlays()
+        if (
+            self._search_outside_installed
+            and self.search_bar.isVisible()
+            and event.type() == QEvent.Type.MouseButtonPress
+        ):
+            if isinstance(obj, QWidget):
+                if (
+                    obj is self.search_bar
+                    or self.search_bar.isAncestorOf(obj)
+                    or obj is self.search_btn
+                    or self.search_btn.isAncestorOf(obj)
+                ):
+                    return super().eventFilter(obj, event)
+                self.search_bar.close_bar()
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------
@@ -2742,6 +2763,8 @@ class WorkflowCanvasPane(QWidget):
 
     def _on_snap_toggled(self, checked: bool) -> None:
         self._snap_enabled = bool(checked)
+        _eff, c = _current_palette_colors()
+        self.snap_btn.setIcon(lucide_icon("hash", color=c["wf_accent"] if checked else c["text"], size=14))
         self._emit_status_hint(extra="Snap to grid ON (24 px)" if checked else "Snap to grid OFF")
 
     def _snap_val(self, v: float) -> float:
@@ -4327,9 +4350,37 @@ class WorkflowCanvasPane(QWidget):
         self._on_viewport_changed()
         self._refresh_minimap()
 
+    def _set_search_outside_filter(self, active: bool) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        if active and not self._search_outside_installed:
+            app.installEventFilter(self)
+            self._search_outside_installed = True
+        elif not active and self._search_outside_installed:
+            app.removeEventFilter(self)
+            self._search_outside_installed = False
+
+    def _on_search_bar_closed(self) -> None:
+        self._set_search_outside_filter(False)
+        self.search_btn.setChecked(False)
+        _eff, c = _current_palette_colors()
+        self.search_btn.setIcon(lucide_icon("search", color=c["text"], size=14))
+        self.view.setFocus()
+
+    def toggle_search(self) -> None:
+        if self.search_bar.isVisible():
+            self.search_bar.close_bar()
+        else:
+            self.open_search()
+
     def open_search(self) -> None:
         self._reposition_overlays()
         self.search_bar.open_bar()
+        self.search_btn.setChecked(True)
+        _eff, c = _current_palette_colors()
+        self.search_btn.setIcon(lucide_icon("search", color=c["wf_accent"], size=14))
+        self._set_search_outside_filter(True)
 
     def search_items(self, query: str) -> list[dict[str, str]]:
         """Search files, steps (with attached files), sticky notes, edge labels/notes, and groups."""
@@ -5167,37 +5218,49 @@ class WorkflowCanvasPane(QWidget):
         """Reload Workspace & current folder draggable file lists (read-only, fast)."""
         self._drawer_items_by_path.clear()
 
-        def _fill(lw: QListWidget, entries: list[tuple[Path, str, str]]) -> None:
+        def _fill(lw: QListWidget, entries: list[tuple[Path, str, str, bool]]) -> None:
             lw.clear()
-            for path, label, status in entries:
+            for path, label, status, is_shot in entries:
                 it = QListWidgetItem(label)
                 it.setData(Qt.ItemDataRole.UserRole, str(path))
-                it.setToolTip(f"{label} · {status_tooltip(status)}\n{path}")
-                if self.thumbnails is not None:
+                if is_shot:
+                    it.setToolTip(f"Screenshot · {label}\n{path}")
+                else:
+                    it.setToolTip(f"{label} · {status_tooltip(status)}\n{path}")
+                if self.thumbnails is not None and path.is_file():
                     pm = self.thumbnails.cached_or_win_icon_pixmap(path, QSize(48, 48))
                     if pm is not None and not pm.isNull():
                         it.setIcon(self._qicon_from_pm_and_status(pm, status))
                     self.thumbnails.request_thumbnail(path, size=48)
                 else:
-                    it.setIcon(lucide_icon("file", size=16))
+                    it.setIcon(lucide_icon("file-image" if is_shot else "file", size=16))
                 norm = os.path.normcase(os.path.normpath(str(path)))
                 self._drawer_items_by_path.setdefault(norm, []).append(it)
                 lw.addItem(it)
 
-        ws_entries: list[tuple[Path, str, str]] = []
+        ws_entries: list[tuple[Path, str, str, bool]] = []
         if self._workspace_id:
             try:
                 for row in self.store.list_workspace_items(self._workspace_id):
-                    if row.get("item_type") != "file":
-                        continue
+                    itype = row.get("item_type")
                     rec = row.get("record") or {}
-                    p = Path(str(rec.get("resolved_path") or ""))
-                    ws_entries.append((p, str(rec.get("name") or p.name), str(rec.get("status") or "unlabeled")))
+                    if itype == "file":
+                        raw_p = str(rec.get("resolved_path") or "")
+                        if not raw_p:
+                            continue
+                        p = Path(raw_p)
+                        ws_entries.append((p, str(rec.get("name") or p.name), str(rec.get("status") or "unlabeled"), False))
+                    elif itype == "screenshot":
+                        rel = str(rec.get("image_relpath") or "")
+                        if not rel or self.media_dir is None:
+                            continue
+                        p = self.media_dir / Path(*rel.split("/"))
+                        ws_entries.append((p, str(rec.get("title") or "Screenshot"), "unlabeled", True))
             except Exception:
                 pass
         _fill(self.ws_source_list, ws_entries)
 
-        file_entries: list[tuple[Path, str, str]] = []
+        file_entries: list[tuple[Path, str, str, bool]] = []
         folder_str = self._get_current_folder() if callable(self._get_current_folder) else ""
         if folder_str and os.path.isdir(folder_str):
             try:
@@ -5213,7 +5276,7 @@ class WorkflowCanvasPane(QWidget):
                 cand = cand[:200]
                 statuses = self.store.get_statuses_for_paths(cand) if cand else {}
                 for p in cand:
-                    file_entries.append((p, p.name, statuses.get(str(p), "unlabeled")))
+                    file_entries.append((p, p.name, statuses.get(str(p), "unlabeled"), False))
             except OSError:
                 pass
         _fill(self.files_source_list, file_entries)
@@ -5221,7 +5284,7 @@ class WorkflowCanvasPane(QWidget):
         active_list = self.files_source_list if self._sources_mode == "files" else self.ws_source_list
         empty = active_list.count() == 0
         self.sources_empty_lbl.setText(
-            "No files in this folder" if self._sources_mode == "files" else "No files in workspace yet"
+            "No files in this folder" if self._sources_mode == "files" else "No items in workspace yet"
         )
         self.sources_empty_lbl.setVisible(empty)
 
@@ -6467,10 +6530,7 @@ class WorkflowCanvasPane(QWidget):
         pct = int(round(self.view.zoom_level() * 100))
         node_count = len(self._nodes_by_id)
         edge_count = len(self._edges_by_id)
-        base = (
-            f"{tool_name} · {pct}% · {node_count} node(s) · {edge_count} connection(s) "
-            "· Mapping only (no automation)"
-        )
+        base = f"{tool_name} · {pct}% · {node_count} node(s) · {edge_count} connection(s)"
         self.status_hint.emit(f"{extra}  ·  {base}" if extra else base)
 
     def flush_save(self) -> bool:
@@ -6529,7 +6589,9 @@ class WorkflowCanvasPane(QWidget):
         self._export_cancel_event.set()
         self._export_running = False
         self.view._clear_interaction_state()
+        self._set_search_outside_filter(False)
         self.search_bar.setVisible(False)
+        self.search_btn.setChecked(False)
         self.label_popup.setVisible(False)
         self._dismiss_mention_popups()
         if self.file_inspector is not None:

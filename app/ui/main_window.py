@@ -3042,6 +3042,7 @@ class MainWindow(QMainWindow):
                 on_export_dir_used=self._on_workflow_export_dir_used,
                 open_file_preview=lambda p: self._open_quick_preview(str(p)),
                 minimap_visible=self.config.wf_minimap_visible,
+                media_dir=self.data_paths["media_dir"],
                 parent=self,
             )
             wc.closed.connect(self.return_to_files)
