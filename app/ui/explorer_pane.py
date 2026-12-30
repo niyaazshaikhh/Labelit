@@ -575,22 +575,40 @@ class _DraggableTable(QTableWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start_pos = event.position().toPoint()
+            if self.indexAt(event.position().toPoint()).isValid():
+                self._drag_start_pos = event.position().toPoint()
+            else:
+                self._drag_start_pos = None
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if (
-            self._drag_start_pos is not None
-            and (event.buttons() & Qt.MouseButton.LeftButton)
-            and (event.position().toPoint() - self._drag_start_pos).manhattanLength()
-            >= 8
-        ):
-            self._drag_start_pos = None
-            self.startDrag(Qt.DropAction.CopyAction)
+        if self._drag_start_pos is not None:
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self._drag_start_pos = None
+                self.setState(QAbstractItemView.State.NoState)
+                super().mouseMoveEvent(event)
+                return
+            if (event.position().toPoint() - self._drag_start_pos).manhattanLength() >= 8:
+                self._drag_start_pos = None
+                self.startDrag(Qt.DropAction.CopyAction)
+            event.accept()
             return
         super().mouseMoveEvent(event)
 
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = None
+        super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._drag_start_pos = None
+        if self.state() == QAbstractItemView.State.DragSelectingState:
+            self.setState(QAbstractItemView.State.NoState)
+        super().focusOutEvent(event)
+
     def startDrag(self, supportedActions) -> None:  # noqa: N802
+        self._drag_start_pos = None
+        self.setState(QAbstractItemView.State.NoState)
         paths: list[str] = []
         seen: set[int] = set()
         for item in self.selectedItems():
@@ -612,7 +630,12 @@ class _DraggableTable(QTableWidget):
         drag.setMimeData(mime)
         drag.setPixmap(_make_drag_badge_pixmap(paths))
         drag.setHotSpot(QPoint(16, 13))
-        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+        try:
+            drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+        finally:
+            self._drag_start_pos = None
+            self.setState(QAbstractItemView.State.NoState)
+            self.viewport().update()
 
 
 class _DraggableList(QListWidget):
@@ -646,6 +669,12 @@ class _DraggableList(QListWidget):
         self._marquee_pending = False
         self._marquee_active = False
         self._marquee_pre_selected = set()
+        if self.state() in (
+            QAbstractItemView.State.DragSelectingState,
+            QAbstractItemView.State.DraggingState,
+        ):
+            self.setState(QAbstractItemView.State.NoState)
+            was_active = True
         if was_active:
             self.viewport().update()
 
@@ -720,7 +749,12 @@ class _DraggableList(QListWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
-        if self._marquee_pending and (event.buttons() & Qt.MouseButton.LeftButton):
+        left_down = bool(event.buttons() & Qt.MouseButton.LeftButton)
+        if self._marquee_pending:
+            if not left_down:
+                self.stop_marquee()
+                event.accept()
+                return
             if (pos - self._marquee_origin_vp).manhattanLength() >= 8:
                 self._marquee_pending = False
                 self._marquee_active = True
@@ -731,24 +765,32 @@ class _DraggableList(QListWidget):
                 self.viewport().update()
             event.accept()
             return
-        if self._marquee_active and (event.buttons() & Qt.MouseButton.LeftButton):
+        if self._marquee_active:
+            if not left_down:
+                self.stop_marquee()
+                event.accept()
+                return
             self._marquee_current_vp = pos
             self._apply_marquee_selection()
             self.viewport().update()
             event.accept()
             return
-        if (
-            self._drag_start_pos is not None
-            and (event.buttons() & Qt.MouseButton.LeftButton)
-            and (pos - self._drag_start_pos).manhattanLength() >= 8
-        ):
-            self._drag_start_pos = None
-            self.startDrag(Qt.DropAction.CopyAction)
+        if self._drag_start_pos is not None:
+            if not left_down:
+                self._drag_start_pos = None
+                self.stop_marquee()
+                super().mouseMoveEvent(event)
+                return
+            if (pos - self._drag_start_pos).manhattanLength() >= 8:
+                self._drag_start_pos = None
+                self.startDrag(Qt.DropAction.CopyAction)
+            event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = None
             self._marquee_autoscroll_timer.stop()
             if self._marquee_active:
                 self._marquee_current_vp = event.position().toPoint()
@@ -764,6 +806,9 @@ class _DraggableList(QListWidget):
                     self.clearSelection()
                 event.accept()
                 return
+            if self.state() == QAbstractItemView.State.DragSelectingState:
+                self.setState(QAbstractItemView.State.NoState)
+                self.viewport().update()
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -781,11 +826,20 @@ class _DraggableList(QListWidget):
                 p.drawRect(rect.adjusted(0, 0, -1, -1))
                 p.end()
 
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._drag_start_pos = None
+        self.stop_marquee()
+        super().focusOutEvent(event)
+
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._drag_start_pos = None
         self.stop_marquee()
         super().hideEvent(event)
 
     def startDrag(self, supportedActions) -> None:  # noqa: N802
+        self._drag_start_pos = None
+        self.stop_marquee()
+        self.setState(QAbstractItemView.State.NoState)
         paths = [
             str(Path(item.data(Qt.ItemDataRole.UserRole)))
             for item in self.selectedItems()
@@ -800,7 +854,13 @@ class _DraggableList(QListWidget):
         drag.setMimeData(mime)
         drag.setPixmap(_make_drag_badge_pixmap(paths))
         drag.setHotSpot(QPoint(16, 13))
-        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+        try:
+            drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+        finally:
+            self._drag_start_pos = None
+            self.stop_marquee()
+            self.setState(QAbstractItemView.State.NoState)
+            self.viewport().update()
 
 
 class _SubfolderSearchSignals(QObject):

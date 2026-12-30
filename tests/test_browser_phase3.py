@@ -12,7 +12,7 @@ from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QRubberBand
 
 from app.config import AppConfig, ensure_data_layout
 from app.db.store import DataStore
@@ -270,6 +270,72 @@ def test_2d_keyboard_matrix_typeahead_enter_guard_and_quick_preview(tmp_path: Pa
         app.processEvents()
         assert _send_key(exp, note, Qt.Key.Key_Down) is False
         assert Path(exp.current_folder) == lib
+    finally:
+        win.close()
+        app.processEvents()
+        store.close()
+
+
+def test_card_drag_never_leaves_stuck_selection_rubberband(tmp_path: Path) -> None:
+    lib = tmp_path / "LIB"
+    lib.mkdir()
+    for i in range(4):
+        (lib / f"item{i}.txt").write_text("hello", encoding="utf-8")
+
+    app, win, store = _make_win(tmp_path, lib, view_mode="grid")
+    try:
+        exp = win.explorer
+        grid = exp.grid
+        grid.doItemsLayout()
+        app.processEvents()
+        r0 = grid.visualRect(grid.model().index(0, 0))
+        pt = r0.center()
+        assert grid.indexAt(pt).isValid()
+
+        # 1) Small pre-threshold move on a card must NOT push QListView into DragSelectingState
+        grid.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, pt, pt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        p_small = pt + QPoint(4, 2)
+        grid.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, p_small, p_small, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        assert grid.state() == QAbstractItemView.State.NoState
+        assert grid._marquee_active is False
+
+        # 2) Crossing drag threshold runs startDrag and leaves zero stuck state / rubber band
+        p_drag = pt + QPoint(15, 10)
+        with patch("app.ui.explorer_pane.QDrag.exec", return_value=Qt.DropAction.CopyAction) as mock_exec:
+            grid.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, p_drag, p_drag, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+            mock_exec.assert_called_once()
+        assert grid.state() == QAbstractItemView.State.NoState
+        assert grid._drag_start_pos is None
+        assert grid._marquee_active is False
+        assert not any(rb.isVisible() for rb in grid.findChildren(QRubberBand))
+
+        # 3) If marquee is active and a MouseMove arrives with LeftButton already released, stop cleanly
+        empty_start = QPoint(grid.viewport().width() - 10, max(grid.viewport().height() - 10, r0.bottom() + 24))
+        grid.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, empty_start, empty_start, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        grid.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, pt, pt, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        assert grid._marquee_active is True
+        grid.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, pt, pt, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+        assert grid._marquee_active is False
+        assert grid._marquee_autoscroll_timer.isActive() is False
+        assert grid.state() == QAbstractItemView.State.NoState
+
+        # 4) Same pre-drag / post-drag safety in List view (_DraggableTable)
+        exp.set_view_mode("list")
+        app.processEvents()
+        tbl = exp.table
+        tr0 = tbl.visualRect(tbl.model().index(0, 0))
+        tpt = tr0.center()
+        assert tbl.indexAt(tpt).isValid()
+        tbl.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, tpt, tpt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        tp_small = tpt + QPoint(4, 2)
+        tbl.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, tp_small, tp_small, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        assert tbl.state() == QAbstractItemView.State.NoState
+        tp_drag = tpt + QPoint(15, 10)
+        with patch("app.ui.explorer_pane.QDrag.exec", return_value=Qt.DropAction.CopyAction) as mock_exec:
+            tbl.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, tp_drag, tp_drag, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+            mock_exec.assert_called_once()
+        assert tbl.state() == QAbstractItemView.State.NoState
+        assert tbl._drag_start_pos is None
     finally:
         win.close()
         app.processEvents()
