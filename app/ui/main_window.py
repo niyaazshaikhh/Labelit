@@ -850,6 +850,7 @@ class MainWindow(QMainWindow):
         self.workspace_inspector.save_prompt_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.workflow_requested.connect(self._open_workflow_canvas)
+        self.workspace_inspector.customize_fields_requested.connect(self._open_label_panel_editor)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
         self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
         self.workspace_inspector.save_state_changed.connect(self._on_inspector_save_state_changed)

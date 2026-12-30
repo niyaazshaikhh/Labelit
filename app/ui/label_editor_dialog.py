@@ -30,7 +30,7 @@ from app.ui.dialog_base import (
     make_action_button,
     show_warning,
 )
-from app.ui.icons import lucide_icon
+from app.ui.icons import lucide_icon, lucide_pixmap, suggest_field_icon
 from app.ui.theme import resolve_theme, theme_colors
 
 _LIST_TABS = (
@@ -138,10 +138,22 @@ class LabelEditorDialog(StyledDialog):
         self.f_key_lbl.setObjectName("mutedLabel")
         rl.addRow("Field ID:", self.f_key_lbl)
 
+        lbl_row = QHBoxLayout()
+        lbl_row.setContentsMargins(0, 0, 0, 0)
+        lbl_row.setSpacing(6)
+        self.f_icon_preview = QLabel()
+        self.f_icon_preview.setFixedSize(26, 26)
+        self.f_icon_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.f_icon_preview.setStyleSheet(
+            "background: rgba(79, 193, 255, 0.12); border: 1px solid rgba(79, 193, 255, 0.35); border-radius: 5px;"
+        )
+        self.f_icon_preview.setToolTip("Icon updates automatically from your label name")
         self.f_label_edit = QLineEdit()
         self.f_label_edit.setPlaceholderText("Display label…")
         self.f_label_edit.textChanged.connect(self._on_label_text_changed)
-        rl.addRow("Label:", self.f_label_edit)
+        lbl_row.addWidget(self.f_icon_preview, 0)
+        lbl_row.addWidget(self.f_label_edit, 1)
+        rl.addRow("Label:", lbl_row)
 
         self.f_error_lbl = QLabel("")
         self.f_error_lbl.setObjectName("fieldErrorLabel")
@@ -153,6 +165,7 @@ class LabelEditorDialog(StyledDialog):
         for key, lbl in self.store.FIELD_TYPES:
             self.f_type_combo.addItem(lbl, key)
         self.f_type_combo.currentIndexChanged.connect(self._toggle_options_box)
+        self.f_type_combo.currentIndexChanged.connect(lambda _i: self._update_icon_preview())
         self.f_type_combo.currentIndexChanged.connect(self._mark_field_dirty)
         rl.addRow("Type:", self.f_type_combo)
 
@@ -282,9 +295,18 @@ class LabelEditorDialog(StyledDialog):
             self.f_error_lbl.setVisible(False)
             self.f_label_edit.setStyleSheet("")
 
+    def _update_icon_preview(self) -> None:
+        if not hasattr(self, "f_icon_preview"):
+            return
+        ftype = str(self.f_type_combo.currentData() or "")
+        icon_name = suggest_field_icon(self.f_label_edit.text(), ftype)
+        self.f_icon_preview.setPixmap(lucide_pixmap(icon_name, color="#4FC1FF", size=14))
+        self.f_icon_preview.setToolTip(f"Auto-selected icon: {icon_name} (updates as you type)")
+
     def _on_label_text_changed(self, text: str) -> None:
         if text.strip() and (self.f_error_lbl.text() or not self.f_error_lbl.isHidden()):
             self._set_label_error("")
+        self._update_icon_preview()
         self._mark_field_dirty()
 
     def _mark_field_dirty(self, *_args) -> None:
@@ -467,6 +489,8 @@ class LabelEditorDialog(StyledDialog):
                 usage = self.store.count_label_field_usage(f["field_key"])
                 usage_txt = f"{usage} file{'s' if usage != 1 else ''}" if usage > 0 else "unused"
                 item = QListWidgetItem(f"{f['label']}  ({kind_tag})  ·  {usage_txt}{vis_tag}")
+                auto_icon = suggest_field_icon(f["label"], f.get("field_type") or "")
+                item.setIcon(lucide_icon(auto_icon, color="#4FC1FF" if f["visible"] else "#6E7681", size=14))
                 item.setData(Qt.ItemDataRole.UserRole, f["field_key"])
                 item.setToolTip(
                     f"{f['label']} ({f['field_key']})\nType: {kind_tag} · Usage: {usage_txt}"

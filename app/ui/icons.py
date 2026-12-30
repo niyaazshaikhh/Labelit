@@ -184,3 +184,48 @@ def status_icon_name_and_color(status: str) -> tuple[str, str]:
     if status == "in_progress":
         return "clock", "#CCA700"
     return "circle", "#8B8B8B"
+
+
+_FIELD_ICON_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    # Domain-agnostic keyword -> bundled Lucide icon (checked in priority order)
+    (("palette", "color", "colour", "pantone", "swatch", "shade", "ink", "foil", "finish", "paint"), "palette"),
+    (("approv", "review", "signoff", "sign-off", "verify", "valid", "confirm", "audit", "passed", "qa", "ready", "final"), "circle-check"),
+    (("deadline", "due", "date", "time", "schedule", "eta", "calendar", "created", "updated", "year", "month", "week"), "clock"),
+    (("client", "brand", "customer", "company", "vendor", "owner", "author", "agent", "team", "person", "patient", "lead", "assigned", "doctor", "lawyer", "account"), "briefcase"),
+    (("link", "url", "website", "repo", "github", "http", "source", "reference"), "link"),
+    (("location", "address", "folder", "path", "dir", "city", "country", "region", "site", "store", "branch", "archive", "room"), "folder"),
+    (("size", "dim", "width", "height", "length", "weight", "measure", "scale", "gsm", "area", "depth", "margin", "bleed"), "ruler"),
+    (("qty", "quantity", "count", "number", "num", "amount", "price", "cost", "budget", "rate", "score", "rating", "age", "tag", "hashtag", "keyword", "style tag"), "hash"),
+    (("image", "photo", "picture", "visual", "render", "mockup", "preview", "thumbnail", "logo", "media", "artwork", "gallery"), "file-image"),
+    (("code", "script", "json", "api", "sku", "serial", "isbn", "format", "syntax", "ext", "spec"), "file-code"),
+    (("note", "desc", "summary", "comment", "remark", "brief", "instruct", "detail", "reason", "prompt", "message", "feedback", "bio", "caption"), "file-text"),
+    (("lock", "secret", "private", "restrict", "security", "confidential", "license", "password"), "lock"),
+    (("pin", "bookmark", "flag", "priority", "featured", "important", "urgent"), "pin"),
+    (("search", "query", "lookup", "filter", "find"), "search"),
+    (("production", "process", "method", "mode", "print", "cut", "press", "workflow", "setting", "config", "param", "option", "tool", "machine"), "sliders-horizontal"),
+    (("design type", "type", "layer", "stage", "phase", "step", "version", "level", "tier", "class", "dept", "department", "group", "campaign", "project", "category", "material"), "layers"),
+    (("product", "item", "publication", "part", "asset", "model", "label", "badge", "format"), "tag"),
+    (("draw", "brush", "pen", "craft", "sketch", "edit"), "pen-tool"),
+    (("eye", "view", "watch", "visible"), "eye"),
+    (("setting", "pref"), "settings"),
+)
+
+_FIELD_TYPE_ICON_FALLBACK: dict[str, str] = {
+    "long_text": "file-text",
+    "dropdown": "list",
+    "multi_select": "layers",
+    "number": "hash",
+    "date": "clock",
+    "tags": "hash",
+    "checkbox": "square-check",
+}
+
+
+def suggest_field_icon(label: str, field_type: str = "") -> str:
+    """Pick the best bundled Lucide icon name automatically from any field's label & type."""
+    lbl = (label or "").strip().lower()
+    if lbl:
+        for keywords, icon_name in _FIELD_ICON_RULES:
+            if any(kw in lbl for kw in keywords):
+                return icon_name
+    return _FIELD_TYPE_ICON_FALLBACK.get((field_type or "").lower(), "tag")

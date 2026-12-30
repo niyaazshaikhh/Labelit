@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 from app.db.store import DataStore
 from app.services.thumbnails import ThumbnailService
 from app.ui.widgets import CollapsibleSection, forward_wheel_to_scroll_area
-from app.ui.icons import lucide_icon, lucide_pixmap
+from app.ui.icons import lucide_icon, lucide_pixmap, suggest_field_icon
 from app.ui.note_editor import RichNoteEditor
 from app.ui.tag_chips import TagChipsEditor
 from app.ui.theme import theme_colors
@@ -240,6 +240,7 @@ class WorkspaceInspectorPane(QWidget):
     save_prompt_requested = Signal()
     export_requested = Signal(str)  # "references" | "resources"
     workflow_requested = Signal()
+    customize_fields_requested = Signal()
     reference_clicked = Signal(str)  # item_id (file or screenshot)
     tag_suggestion_delete_requested = Signal(str)
     status_message = Signal(str)
@@ -418,6 +419,15 @@ class WorkspaceInspectorPane(QWidget):
             "Workspace Status",
             _WS_STATUS_TOOLTIP,
         )
+        self.customize_fields_btn = QToolButton()
+        self.customize_fields_btn.setObjectName("iconBtn")
+        self.customize_fields_btn.setIcon(lucide_icon("sliders-horizontal", color="#8B8B8B", size=12))
+        self.customize_fields_btn.setFixedSize(20, 20)
+        self.customize_fields_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.customize_fields_btn.setToolTip("Customize fields — rename, add, reorder, or hide fields")
+        self.customize_fields_btn.setAccessibleName("Customize fields")
+        self.customize_fields_btn.clicked.connect(self.customize_fields_requested.emit)
+        self.hdr_ws_status.layout().addWidget(self.customize_fields_btn)
         lay.addWidget(self.hdr_ws_status)
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
@@ -825,6 +835,7 @@ class WorkspaceInspectorPane(QWidget):
 
         menu = QMenu(self)
         a_copy = menu.addAction(lucide_icon("copy", size=13), "Copy Metadata Summary")
+        a_customize = menu.addAction(lucide_icon("sliders-horizontal", size=13), "Customize Fields…")
         a_manage = menu.addAction(lucide_icon("tag", size=13), "Manage Tags…")
         menu.addSeparator()
         a_clear = menu.addAction(lucide_icon("rotate-ccw", size=13), "Clear Metadata…")
@@ -832,6 +843,8 @@ class WorkspaceInspectorPane(QWidget):
         chosen = menu.exec(pos)
         if chosen is a_copy:
             self.copy_metadata_summary()
+        elif chosen is a_customize:
+            self.customize_fields_requested.emit()
         elif chosen is a_manage:
             self.open_manage_tags_dialog()
         elif chosen is a_clear:
@@ -1153,7 +1166,9 @@ class WorkspaceInspectorPane(QWidget):
                 if lbl_w is not None:
                     lbl_w.setText(fdef["label"])
                 if ico_w is not None:
-                    ico_w.setToolTip(ht)
+                    auto_icon = suggest_field_icon(fdef["label"], fdef.get("field_type") or "")
+                    ico_w.setPixmap(lucide_pixmap(auto_icon, color=self._colors["muted"], size=12))
+                    ico_w.setToolTip(ht or f"Auto-icon: {auto_icon}")
                 if hdr_w is not None:
                     hdr_w.setToolTip(ht)
                     hdr_w.setVisible(vis)
@@ -1191,7 +1206,8 @@ class WorkspaceInspectorPane(QWidget):
             }
             ph = str(fdef.get("placeholder") or "")
             ht = str(fdef.get("help_text") or "")
-            hdr_w, _lbl, _ico = _field_header(c_ico_map.get(ftype, "tag"), fdef["label"], ht)
+            auto_icon = suggest_field_icon(fdef["label"], ftype)
+            hdr_w, _lbl, _ico = _field_header(auto_icon, fdef["label"], ht or f"Auto-icon: {auto_icon}")
             host.addWidget(hdr_w)
             if ftype == "long_text":
                 cw: QWidget = QPlainTextEdit()
@@ -1253,6 +1269,10 @@ class WorkspaceInspectorPane(QWidget):
         self._colors = dict(theme_colors("dark" if effective != "light" else "light"))
         self.set_link_color(self._colors["link_fg"])
         self.meta_label.setStyleSheet(pill_stylesheet(self._colors["insp_pill_fg"], font_pt=7.5))
+        if hasattr(self, "customize_fields_btn"):
+            self.customize_fields_btn.setIcon(
+                lucide_icon("sliders-horizontal", color=self._colors["muted"], size=12)
+            )
         self.update_item_count(self._item_count, self._ws_name, is_temp=self._ws_is_temp)
 
     def update_item_count(self, count: int, ws_name: str = "", *, is_temp: bool = False) -> None:

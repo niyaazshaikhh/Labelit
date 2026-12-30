@@ -217,3 +217,40 @@ def test_selection_and_boundary_aware_button_states(tmp_path: Path) -> None:
         dlg._allow_close = True
         dlg.close()
         store.close()
+
+
+def test_auto_field_icon_updates_live_and_covers_all_domains(tmp_path: Path) -> None:
+    from app.ui.icons import ICONS_DIR, _FIELD_ICON_RULES, _FIELD_TYPE_ICON_FALLBACK, suggest_field_icon
+
+    # Every icon name in rules & fallbacks exists locally on disk
+    for _kws, ic in _FIELD_ICON_RULES:
+        assert (ICONS_DIR / f"{ic}.svg").is_file(), f"missing bundled icon: {ic}"
+    for ic in _FIELD_TYPE_ICON_FALLBACK.values():
+        assert (ICONS_DIR / f"{ic}.svg").is_file(), f"missing fallback icon: {ic}"
+
+    # Domain-agnostic automatic matching
+    assert suggest_field_icon("Client / Brand") == "briefcase"
+    assert suggest_field_icon("Patient Name") == "briefcase"
+    assert suggest_field_icon("Repository URL") == "link"
+    assert suggest_field_icon("Deadline") == "clock"
+    assert suggest_field_icon("Dimensions") == "ruler"
+    assert suggest_field_icon("Color Palette") == "palette"
+    assert suggest_field_icon("Approval") == "circle-check"
+    assert suggest_field_icon("Budget", "number") == "hash"
+    assert suggest_field_icon("Mystery Field", "date") == "clock"
+
+    # Live icon preview updates immediately as user types inside LabelEditorDialog
+    dlg, store = _make_dialog(tmp_path)
+    try:
+        dlg.fields_list.setCurrentRow(0)
+        dlg.f_label_edit.setText("Repository URL")
+        assert "link" in dlg.f_icon_preview.toolTip().lower()
+        dlg.f_label_edit.setText("Deadline")
+        assert "clock" in dlg.f_icon_preview.toolTip().lower()
+        dlg.f_label_edit.setText("Color Swatch")
+        assert "palette" in dlg.f_icon_preview.toolTip().lower()
+        assert not dlg.fields_list.item(0).icon().isNull()
+    finally:
+        dlg._allow_close = True
+        dlg.close()
+        store.close()
