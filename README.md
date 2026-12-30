@@ -73,7 +73,7 @@
 
 ### Option A — Standalone Windows Executable (No Python Needed)
 
-Download **`Labelit-v0.2.0-windows-x64.zip`** from [Releases](https://github.com/niyaazshaikhh/Labelit/releases), extract it anywhere, and double-click **`Labelit.exe`**.
+Download **`Labelit-v0.2.1-windows-x64.zip`** from [Releases](https://github.com/niyaazshaikhh/Labelit/releases), extract it anywhere, and double-click **`Labelit.exe`**.
 
 To build the `.exe` yourself from source:
 
@@ -81,7 +81,7 @@ To build the `.exe` yourself from source:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-This builds `dist\Labelit\Labelit.exe` and `dist\Labelit-v0.2.0-windows-x64.zip`.
+This builds `dist\Labelit\Labelit.exe` and `dist\Labelit-v0.2.1-windows-x64.zip`.
 
 ### Option B — Clone & Start From Source (Recommended for Development)
 
@@ -102,7 +102,7 @@ What `install.ps1` does:
 - Detects your installed Python 3.11+ interpreter.
 - Creates a clean virtual environment at **`%LOCALAPPDATA%\Labelit\.venv`** (outside the Git repo so your clone stays clean).
 - Installs dependencies from `requirements.txt` (`PySide6`, `Pillow`, `pytest`).
-- Verifies imports and prints `Labelit v0.2.0 ready.`
+- Verifies imports and prints `Labelit v0.2.1 ready.`
 - `-CreateShortcut` (optional) places a **Labelit** shortcut with the app icon on your Desktop.
 
 ### 3. Launch Labelit

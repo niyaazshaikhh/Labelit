@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for Labelit standalone Windows executable (v0.2.0)."""
+"""PyInstaller spec for Labelit standalone Windows executable."""
 
 from pathlib import Path
 
@@ -7,7 +7,7 @@ block_cipher = None
 REPO = Path(SPECPATH)
 
 # Read version directly from app/__init__.py
-version = "0.2.0"
+version = "0.2.1"
 for line in (REPO / "app" / "__init__.py").read_text(encoding="utf-8").splitlines():
     if line.strip().startswith("__version__"):
         version = line.split("=", 1)[1].strip().strip('"').strip("'")

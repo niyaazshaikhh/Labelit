@@ -2,6 +2,11 @@
 
 All notable changes to **Labelit** are documented here.
 
+## [0.2.1] — 2026-12-31
+
+### Changed
+- **Refreshed Application Icon:** Replaced `app/assets/app_icon.svg` and 16-size `app/assets/app_icon.ico` (`16×16` through `256×256`) with the new folded golden-amber ribbon tag emblem across the README hero, window/taskbar icon, Desktop shortcut, and standalone Windows executable.
+
 ## [0.2.0] — 2026-12-30
 
 ### Added
