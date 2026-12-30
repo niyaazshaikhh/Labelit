@@ -241,6 +241,7 @@ class WorkspaceInspectorPane(QWidget):
     export_requested = Signal(str)  # "references" | "resources"
     workflow_requested = Signal()
     customize_fields_requested = Signal()
+    domain_pack_selected = Signal(str)  # domain_id
     reference_clicked = Signal(str)  # item_id (file or screenshot)
     tag_suggestion_delete_requested = Signal(str)
     status_message = Signal(str)
@@ -833,15 +834,37 @@ class WorkspaceInspectorPane(QWidget):
     def _show_header_menu(self) -> None:
         from PySide6.QtCore import QPoint
 
+        from app.services.domain_packs import load_all_packs
+
         menu = QMenu(self)
         a_copy = menu.addAction(lucide_icon("copy", size=13), "Copy Metadata Summary")
         a_customize = menu.addAction(lucide_icon("sliders-horizontal", size=13), "Customize Fields…")
         a_manage = menu.addAction(lucide_icon("tag", size=13), "Manage Tags…")
+
+        # Per-workspace Domain Pack switcher (lossless; icons-first with ✓ prefix)
+        domain_menu = menu.addMenu(lucide_icon("layers", size=13), "Domain Pack")
+        cur_domain = (
+            self.store.get_workspace_domain(self._ws_id)
+            if self._ws_id and hasattr(self.store, "get_workspace_domain")
+            else "graphic_packaging"
+        )
+        c = theme_colors()
+        domain_actions: dict[object, str] = {}
+        for pack in load_all_packs():
+            active = pack.id == cur_domain
+            text = f"✓ {pack.name}" if active else pack.name
+            icon_fg = c["link_fg"] if active else c["muted"]
+            act = domain_menu.addAction(lucide_icon(pack.icon, color=icon_fg, size=13), text.replace("&", "&&"))
+            act.setToolTip(pack.description)
+            domain_actions[act] = pack.id
+
         menu.addSeparator()
         a_clear = menu.addAction(lucide_icon("rotate-ccw", size=13), "Clear Metadata…")
         pos = self.insp_more_btn.mapToGlobal(QPoint(0, self.insp_more_btn.height()))
         chosen = menu.exec(pos)
-        if chosen is a_copy:
+        if chosen in domain_actions:
+            self.domain_pack_selected.emit(domain_actions[chosen])
+        elif chosen is a_copy:
             self.copy_metadata_summary()
         elif chosen is a_customize:
             self.customize_fields_requested.emit()

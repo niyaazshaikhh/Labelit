@@ -1,0 +1,37 @@
+{
+  "id": "general",
+  "name": "General",
+  "description": "Domain-neutral fields for organizing, reviewing, and bundling any files.",
+  "icon": "folder",
+  "status_pipeline": [
+    {"key": "unlabeled", "label": "Unlabeled", "color": "#8B8B8B"},
+    {"key": "in_progress", "label": "In Progress", "color": "#CCA700"},
+    {"key": "done", "label": "Done", "color": "#73C991"}
+  ],
+  "default_fields": [
+    {"field_key": "client_brand", "label": "Category / Group", "field_type": "short_text", "icon": "folder", "options": [], "is_advanced": false, "placeholder": "e.g. Project Alpha", "help_text": "High-level project, client, or category name."},
+    {"field_key": "note", "label": "Note", "field_type": "long_text", "icon": "message-square", "options": [], "is_advanced": false, "placeholder": "e.g. Summary or instructions", "help_text": "Context or instructions for this item. Type @ to link related items."},
+    {"field_key": "product", "label": "Source", "field_type": "short_text", "icon": "external-link", "options": [], "is_advanced": true, "placeholder": "e.g. Internal / Client", "help_text": "Where this file came from."},
+    {"field_key": "design_type", "label": "Kind", "field_type": "dropdown", "icon": "file", "options": ["Reference", "Asset", "Draft", "Final", "Archive"], "is_advanced": true, "placeholder": "e.g. Reference", "help_text": "Role of this file in the workspace."},
+    {"field_key": "production_type", "label": "Priority", "field_type": "dropdown", "icon": "sliders-horizontal", "options": ["High", "Normal", "Low"], "is_advanced": true, "placeholder": "e.g. Normal", "help_text": "Relative priority."},
+    {"field_key": "approval_status", "label": "Review", "field_type": "dropdown", "icon": "circle-check", "options": ["Draft", "In Review", "Approved", "On Hold"], "is_advanced": true, "placeholder": "e.g. Draft", "help_text": "Current review status."},
+    {"field_key": "style_tags_raw", "label": "Tags", "field_type": "tags", "icon": "hash", "options": [], "is_advanced": true, "placeholder": "e.g. reference, priority", "help_text": "Short keywords for filtering and grouping."}
+  ],
+  "workflow_steps": [
+    {"key": "inbox", "label": "Inbox"},
+    {"key": "active", "label": "Active"},
+    {"key": "review", "label": "Review"},
+    {"key": "approved", "label": "Approved"},
+    {"key": "archived", "label": "Archived"}
+  ],
+  "link_types": [
+    {"key": "same_job", "label": "Related"},
+    {"key": "revision_of", "label": "Revision of"},
+    {"key": "approved_version_of", "label": "Final version of"},
+    {"key": "custom", "label": "Custom"}
+  ],
+  "element_tags": [
+    "key area", "note", "issue", "reference", "highlight", "question"
+  ],
+  "prompt_template": "Role: Structured Workspace Assistant\nWorkspace: {workspace_name}\nUse only the referenced files, notes, and workflow relations. Be concise, accurate, and grounded in the attached artifacts."
+}

@@ -1,0 +1,39 @@
+{
+  "id": "ui_ux_product",
+  "name": "UI/UX & Product",
+  "description": "Screens, wireframes, flows, design systems, and UX review handoffs.",
+  "icon": "layout-grid",
+  "status_pipeline": [
+    {"key": "unlabeled", "label": "Unlabeled", "color": "#8B8B8B"},
+    {"key": "in_progress", "label": "In Review", "color": "#CCA700"},
+    {"key": "done", "label": "Approved", "color": "#73C991"}
+  ],
+  "default_fields": [
+    {"field_key": "client_brand", "label": "Product / App", "field_type": "short_text", "icon": "briefcase", "options": [], "is_advanced": false, "placeholder": "e.g. Checkout v2", "help_text": "The product, app, or feature area this screen belongs to."},
+    {"field_key": "note", "label": "Note", "field_type": "long_text", "icon": "message-square", "options": [], "is_advanced": false, "placeholder": "e.g. Keep primary CTA above fold", "help_text": "Design rationale, edge cases, or implementation notes. Type @ to link an item."},
+    {"field_key": "product", "label": "Platform", "field_type": "dropdown", "icon": "layers", "options": ["Web", "Desktop", "iOS", "Android", "Responsive"], "is_advanced": true, "placeholder": "e.g. Web", "help_text": "Target platform or form factor."},
+    {"field_key": "design_type", "label": "Screen Type", "field_type": "dropdown", "icon": "layout-grid", "options": ["Home", "Detail", "Form", "Modal", "Settings", "Empty State"], "is_advanced": true, "placeholder": "e.g. Modal", "help_text": "Category of screen or flow step."},
+    {"field_key": "production_type", "label": "State", "field_type": "dropdown", "icon": "sliders-horizontal", "options": ["Default", "Hover", "Loading", "Empty", "Error"], "is_advanced": true, "placeholder": "e.g. Default", "help_text": "UI state represented in this asset."},
+    {"field_key": "approval_status", "label": "Review", "field_type": "dropdown", "icon": "circle-check", "options": ["Draft", "Critique", "Changes asked", "Approved", "Shipped"], "is_advanced": true, "placeholder": "e.g. Critique", "help_text": "Current design review stage."},
+    {"field_key": "style_tags_raw", "label": "Tags", "field_type": "tags", "icon": "hash", "options": [], "is_advanced": true, "placeholder": "e.g. dark-mode, a11y", "help_text": "Keywords for filtering screens and patterns."}
+  ],
+  "workflow_steps": [
+    {"key": "wireframe", "label": "Wireframe"},
+    {"key": "design", "label": "Design"},
+    {"key": "prototype", "label": "Prototype"},
+    {"key": "review", "label": "Review"},
+    {"key": "handoff", "label": "Handoff"}
+  ],
+  "link_types": [
+    {"key": "same_job", "label": "Same flow"},
+    {"key": "same_brand_set", "label": "Same design system"},
+    {"key": "revision_of", "label": "Iteration of"},
+    {"key": "approved_version_of", "label": "Approved version of"},
+    {"key": "inspired_by", "label": "Inspired by"},
+    {"key": "custom", "label": "Custom"}
+  ],
+  "element_tags": [
+    "header", "navigation", "cta", "form", "card", "modal", "empty state", "error state", "icon", "typography"
+  ],
+  "prompt_template": "Role: Product & UI/UX Design Reviewer\nWorkspace: {workspace_name}\nReview hierarchy, interaction states, accessibility, and flow connections across the referenced screens and annotations."
+}

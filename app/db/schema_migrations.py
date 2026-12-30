@@ -140,6 +140,7 @@ class SchemaMixin:
             ("approval_status", "TEXT NOT NULL DEFAULT ''"),
             ("style_tags_raw", "TEXT NOT NULL DEFAULT ''"),
             ("custom_fields_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("domain_id", "TEXT NOT NULL DEFAULT 'graphic_packaging'"),
         ):
             if col_name not in ws_cols:
                 self.conn.execute(f"ALTER TABLE workspaces ADD COLUMN {col_name} {col_def}")

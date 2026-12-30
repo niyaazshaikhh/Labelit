@@ -1,0 +1,37 @@
+{
+  "id": "software_qa",
+  "name": "Software / QA Bugs",
+  "description": "Bug reports, logs, stack traces, UI glitches, regressions, and triage bundles.",
+  "icon": "terminal",
+  "status_pipeline": [
+    {"key": "unlabeled", "label": "Open", "color": "#8B8B8B"},
+    {"key": "in_progress", "label": "Triaging", "color": "#CCA700"},
+    {"key": "done", "label": "Resolved", "color": "#73C991"}
+  ],
+  "default_fields": [
+    {"field_key": "client_brand", "label": "Module / Service", "field_type": "short_text", "icon": "terminal", "options": [], "is_advanced": false, "placeholder": "e.g. auth-service", "help_text": "Component, package, or service affected."},
+    {"field_key": "note", "label": "Repro / Note", "field_type": "long_text", "icon": "message-square", "options": [], "is_advanced": false, "placeholder": "e.g. Steps to reproduce & expected behavior", "help_text": "Reproduction steps, root-cause notes, or fix hints. Type @ to link logs/screenshots."},
+    {"field_key": "product", "label": "Severity", "field_type": "dropdown", "icon": "info", "options": ["Critical", "High", "Medium", "Low"], "is_advanced": true, "placeholder": "e.g. High", "help_text": "Impact level on users or release readiness."},
+    {"field_key": "design_type", "label": "Issue Type", "field_type": "dropdown", "icon": "file-code", "options": ["Bug", "Regression", "Crash", "Perf", "UI Glitch", "Security"], "is_advanced": true, "placeholder": "e.g. Regression", "help_text": "Classification of the issue."},
+    {"field_key": "production_type", "label": "Environment", "field_type": "dropdown", "icon": "sliders-horizontal", "options": ["Local", "CI", "Staging", "Production"], "is_advanced": true, "placeholder": "e.g. Staging", "help_text": "Where the issue was observed."},
+    {"field_key": "approval_status", "label": "Triage", "field_type": "dropdown", "icon": "circle-check", "options": ["New", "Confirmed", "In Fix", "Verified", "Wontfix"], "is_advanced": true, "placeholder": "e.g. Confirmed", "help_text": "Current engineering triage status."},
+    {"field_key": "style_tags_raw", "label": "Tags", "field_type": "tags", "icon": "hash", "options": [], "is_advanced": true, "placeholder": "e.g. flaky, regression", "help_text": "Short labels for filtering issues."}
+  ],
+  "workflow_steps": [
+    {"key": "reported", "label": "Reported"},
+    {"key": "reproduced", "label": "Reproduced"},
+    {"key": "fixing", "label": "Fixing"},
+    {"key": "verified", "label": "Verified"},
+    {"key": "closed", "label": "Closed"}
+  ],
+  "link_types": [
+    {"key": "same_job", "label": "Same incident"},
+    {"key": "revision_of", "label": "Duplicate / Follow-up of"},
+    {"key": "approved_version_of", "label": "Fix verified by"},
+    {"key": "custom", "label": "Custom"}
+  ],
+  "element_tags": [
+    "stack trace", "regression", "ui glitch", "perf", "crash", "api error", "assertion", "log", "screenshot"
+  ],
+  "prompt_template": "Role: Senior Software & QA Engineer\nWorkspace: {workspace_name}\nAnalyze the referenced screenshots, logs, reproduction notes, and causal workflow graph. Identify the root cause and propose minimal, verified fixes."
+}

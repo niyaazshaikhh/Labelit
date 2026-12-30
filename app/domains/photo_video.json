@@ -1,0 +1,38 @@
+{
+  "id": "photo_video",
+  "name": "Photography / Video",
+  "description": "Shoots, selects, grading references, thumbnails, and edit review notes.",
+  "icon": "file-image",
+  "status_pipeline": [
+    {"key": "unlabeled", "label": "Raw", "color": "#8B8B8B"},
+    {"key": "in_progress", "label": "Editing", "color": "#CCA700"},
+    {"key": "done", "label": "Final", "color": "#73C991"}
+  ],
+  "default_fields": [
+    {"field_key": "client_brand", "label": "Project / Shoot", "field_type": "short_text", "icon": "briefcase", "options": [], "is_advanced": false, "placeholder": "e.g. Autumn Campaign", "help_text": "Shoot, campaign, or episode name."},
+    {"field_key": "note", "label": "Note", "field_type": "long_text", "icon": "message-square", "options": [], "is_advanced": false, "placeholder": "e.g. Warm highlights, crop 4:5", "help_text": "Retouching, grading, or cut notes. Type @ to link reference frames."},
+    {"field_key": "product", "label": "Media Type", "field_type": "dropdown", "icon": "file-image", "options": ["Photo", "B-roll", "Hero Clip", "Thumbnail", "Behind Scenes"], "is_advanced": true, "placeholder": "e.g. Photo", "help_text": "Type of media asset."},
+    {"field_key": "design_type", "label": "Aspect Ratio", "field_type": "dropdown", "icon": "crop", "options": ["16:9", "9:16", "4:5", "1:1", "3:2"], "is_advanced": true, "placeholder": "e.g. 4:5", "help_text": "Delivery frame ratio."},
+    {"field_key": "production_type", "label": "Color / Grade", "field_type": "dropdown", "icon": "droplets", "options": ["Natural", "Warm", "Cool", "Film", "B&W"], "is_advanced": true, "placeholder": "e.g. Natural", "help_text": "Target color treatment."},
+    {"field_key": "approval_status", "label": "Select", "field_type": "dropdown", "icon": "circle-check", "options": ["Keep", "Hero", "Maybe", "Reject", "Delivered"], "is_advanced": true, "placeholder": "e.g. Keep", "help_text": "Culling and delivery status."},
+    {"field_key": "style_tags_raw", "label": "Tags", "field_type": "tags", "icon": "hash", "options": [], "is_advanced": true, "placeholder": "e.g. daylight, portrait", "help_text": "Searchable lighting, mood, or lens tags."}
+  ],
+  "workflow_steps": [
+    {"key": "ingest", "label": "Ingest"},
+    {"key": "cull", "label": "Cull"},
+    {"key": "select", "label": "Select"},
+    {"key": "edit", "label": "Edit"},
+    {"key": "export", "label": "Export"}
+  ],
+  "link_types": [
+    {"key": "same_job", "label": "Same shoot"},
+    {"key": "revision_of", "label": "Grade/edit of"},
+    {"key": "inspired_by", "label": "Color ref for"},
+    {"key": "approved_version_of", "label": "Final export of"},
+    {"key": "custom", "label": "Custom"}
+  ],
+  "element_tags": [
+    "subject", "lighting", "framing", "blur", "color cast", "skin tone", "audio", "lower third", "b-roll"
+  ],
+  "prompt_template": "Role: Photo & Video Editor Assistant\nWorkspace: {workspace_name}\nFollow the referenced frames, grading notes, and sequence order to guide culling, retouching, and final delivery."
+}

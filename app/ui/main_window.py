@@ -900,6 +900,7 @@ class MainWindow(QMainWindow):
         self.workspace_inspector.export_requested.connect(self._save_prompt_bundle)
         self.workspace_inspector.workflow_requested.connect(self._open_workflow_canvas)
         self.workspace_inspector.customize_fields_requested.connect(self._open_label_panel_editor)
+        self.workspace_inspector.domain_pack_selected.connect(self._on_workspace_domain_selected)
         self.workspace_inspector.reference_clicked.connect(self._jump_to_reference)
         self.workspace_inspector.workspace_saved.connect(self._on_workspace_labels_saved)
         self.workspace_inspector.save_state_changed.connect(self._on_inspector_save_state_changed)
@@ -4187,6 +4188,20 @@ class MainWindow(QMainWindow):
             if hasattr(self, "explorer"):
                 self.explorer.set_active_workspace_name(ws_name)
         self._sync_window_title()
+
+    def _on_workspace_domain_selected(self, domain_id: str) -> None:
+        from app.services.domain_packs import get_domain_pack
+
+        ws_id = self.workspace.active_workspace_id()
+        if not ws_id:
+            return
+        user_dir = self.data_paths["root"] / "domains" if "root" in self.data_paths else None
+        pack = get_domain_pack(domain_id, user_dir=user_dir)
+        self.store.set_workspace_domain(ws_id, pack.id)
+        self.store.apply_domain_pack(pack.to_dict(), merge_only=True)
+        self.bus.publish(WorkspaceChanged(action="updated", workspace_id=ws_id, origin="domain_pack"))
+        self.bus.publish(SchemaChanged(origin="domain_pack"))
+        self._show_temp_message(f"Domain: {pack.name} (all saved data kept)")
 
     def _on_active_workspace_changed(self, workspace_id: str) -> None:
         self.config.active_workspace_id = workspace_id

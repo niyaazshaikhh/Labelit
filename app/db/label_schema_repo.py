@@ -393,3 +393,91 @@ class LabelSchemaMixin:
                     (idx, list_kind, str(item_key)),
                 )
         self.conn.commit()
+
+    def apply_domain_pack(self, pack: dict[str, Any], *, merge_only: bool = True) -> dict[str, int]:
+        """Apply a Domain Pack's fields, workflow steps, and element tags without deleting saved data.
+
+        - Updates labels/placeholders/help_text/options on matching field keys (preserving custom values).
+        - Adds missing workflow steps (``job_step``) and element tags (``element_types``).
+        - Preserves any user-created custom fields and existing file/workspace values.
+        """
+        now = utc_now_iso()
+        stats = {"fields_added": 0, "fields_updated": 0, "steps_added": 0, "elements_added": 0}
+        valid_types = {k for k, _ in self.FIELD_TYPES}
+
+        for idx, fdef in enumerate(pack.get("default_fields") or []):
+            fkey = str(fdef.get("field_key") or "").strip()
+            label = str(fdef.get("label") or "").strip()
+            if not fkey or not label:
+                continue
+            ftype = str(fdef.get("field_type") or "short_text").strip()
+            if ftype not in valid_types:
+                ftype = "short_text"
+            opts = [str(o).strip() for o in (fdef.get("options") or []) if str(o).strip()]
+            is_adv = 1 if fdef.get("is_advanced") else 0
+            ph = str(fdef.get("placeholder") or "")
+            ht = str(fdef.get("help_text") or "")
+
+            existing = self.conn.execute(
+                "SELECT field_key, options_json FROM label_field_defs WHERE field_key = ?",
+                (fkey,),
+            ).fetchone()
+            if existing is None:
+                self.conn.execute(
+                    "INSERT INTO label_field_defs("
+                    "field_key, label, field_type, options_json, sort_order, visible, "
+                    "is_builtin, is_advanced, placeholder, help_text, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)",
+                    (fkey, label, ftype, json.dumps(opts), idx, is_adv, ph, ht, now),
+                )
+                stats["fields_added"] += 1
+            else:
+                if merge_only:
+                    try:
+                        cur_opts = list(json.loads(existing["options_json"] or "[]"))
+                    except (TypeError, json.JSONDecodeError):
+                        cur_opts = []
+                    seen_low = {str(o).lower() for o in cur_opts}
+                    merged_opts = list(cur_opts)
+                    for o in opts:
+                        if o.lower() not in seen_low:
+                            merged_opts.append(o)
+                            seen_low.add(o.lower())
+                else:
+                    merged_opts = opts
+                self.conn.execute(
+                    "UPDATE label_field_defs SET label = ?, options_json = ?, placeholder = ?, "
+                    "help_text = ?, updated_at = ? WHERE field_key = ?",
+                    (label, json.dumps(merged_opts), ph, ht, now, fkey),
+                )
+                stats["fields_updated"] += 1
+
+        for idx, step in enumerate(pack.get("workflow_steps") or []):
+            skey = str(step.get("key") or "").strip().lower()
+            slabel = str(step.get("label") or skey.title()).strip()
+            if not skey:
+                continue
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO label_lists(list_kind, item_key, label, color, sort_order, is_active) "
+                "VALUES ('job_step', ?, ?, '', ?, 1)",
+                (skey, slabel, idx),
+            )
+            if cur.rowcount > 0:
+                stats["steps_added"] += 1
+
+        max_el = int(self.conn.execute("SELECT COALESCE(MAX(sort_order), -1) FROM element_types").fetchone()[0])
+        for el in pack.get("element_tags") or []:
+            el_name = str(el).strip()
+            if not el_name:
+                continue
+            max_el += 1
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO element_types(name, sort_order, is_active, created_at) "
+                "VALUES (?, ?, 1, ?)",
+                (el_name, max_el, now),
+            )
+            if cur.rowcount > 0:
+                stats["elements_added"] += 1
+
+        self.conn.commit()
+        return stats

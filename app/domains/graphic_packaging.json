@@ -1,0 +1,40 @@
+{
+  "id": "graphic_packaging",
+  "name": "Graphic / Packaging",
+  "description": "Print layouts, covers, packaging, die-lines, and vector artwork.",
+  "icon": "palette",
+  "status_pipeline": [
+    {"key": "unlabeled", "label": "Unlabeled", "color": "#8B8B8B"},
+    {"key": "in_progress", "label": "In Progress", "color": "#CCA700"},
+    {"key": "done", "label": "Done", "color": "#73C991"}
+  ],
+  "default_fields": [
+    {"field_key": "client_brand", "label": "Client / Brand", "field_type": "short_text", "icon": "briefcase", "options": [], "is_advanced": false, "placeholder": "e.g. Demo Studio", "help_text": "The customer or brand name this design belongs to."},
+    {"field_key": "note", "label": "Note", "field_type": "long_text", "icon": "message-square", "options": [], "is_advanced": false, "placeholder": "e.g. Keep foil margin 2 mm clear", "help_text": "Notes or instructions for the design agent. Type @ to link an item."},
+    {"field_key": "product", "label": "Product", "field_type": "dropdown", "icon": "tag", "options": ["Notebook", "Catalog", "Calendar", "Journal"], "is_advanced": true, "placeholder": "e.g. Notebook", "help_text": "The product or publication this design is for."},
+    {"field_key": "design_type", "label": "Design Type", "field_type": "dropdown", "icon": "layers", "options": ["Cover", "Banner", "Poster", "Logo"], "is_advanced": true, "placeholder": "e.g. Cover", "help_text": "The type of artwork you are creating."},
+    {"field_key": "production_type", "label": "Production", "field_type": "dropdown", "icon": "sliders-horizontal", "options": ["Offset", "Dai", "Punch", "Sheet"], "is_advanced": true, "placeholder": "e.g. Offset", "help_text": "The printing or cutting process used in production."},
+    {"field_key": "approval_status", "label": "Approval", "field_type": "dropdown", "icon": "circle-check", "options": ["Draft", "Sent", "Changes asked", "Approved", "Rejected"], "is_advanced": true, "placeholder": "e.g. Draft", "help_text": "Where this design stands with the client right now."},
+    {"field_key": "style_tags_raw", "label": "Style Tags", "field_type": "tags", "icon": "hash", "options": [], "is_advanced": true, "placeholder": "e.g. minimal, foil", "help_text": "Short keywords to filter and find similar designs later."}
+  ],
+  "workflow_steps": [
+    {"key": "design", "label": "Design"},
+    {"key": "dai", "label": "Dai"},
+    {"key": "punch", "label": "Punch"},
+    {"key": "sheet", "label": "Sheet"},
+    {"key": "confirmed", "label": "Confirmed"}
+  ],
+  "link_types": [
+    {"key": "same_job", "label": "Same job"},
+    {"key": "same_brand_set", "label": "Same brand / set"},
+    {"key": "revision_of", "label": "Revision of"},
+    {"key": "dai_punch_sheet_of", "label": "Dai / Punch / Sheet of"},
+    {"key": "approved_version_of", "label": "Approved version of"},
+    {"key": "inspired_by", "label": "Inspired by"},
+    {"key": "custom", "label": "Custom"}
+  ],
+  "element_tags": [
+    "logo", "brand name", "price", "size", "barcode", "body text", "safe margin", "emboss area", "foil area"
+  ],
+  "prompt_template": "Role: Graphic & Packaging Design Assistant\nWorkspace: {workspace_name}\nUse the referenced artwork, annotations, and workflow order precisely. Preserve brand consistency, margins, and production specs."
+}

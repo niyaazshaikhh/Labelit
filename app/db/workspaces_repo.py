@@ -107,6 +107,9 @@ class WorkspacesMixin:
         d.setdefault("production_type", "")
         d.setdefault("approval_status", "")
         d.setdefault("style_tags_raw", "")
+        d.setdefault("domain_id", "graphic_packaging")
+        if not d.get("domain_id"):
+            d["domain_id"] = "graphic_packaging"
         return d
 
     def list_workspaces(self) -> list[dict[str, Any]]:
@@ -127,6 +130,28 @@ class WorkspacesMixin:
             (workspace_id,),
         ).fetchone()
         return self._decode_workspace_row(row) if row else None
+
+    def get_workspace_domain(self, workspace_id: str | None = None) -> str:
+        target_ws = workspace_id or self.get_active_workspace_id()
+        row = self.conn.execute(
+            "SELECT domain_id FROM workspaces WHERE id = ?",
+            (target_ws,),
+        ).fetchone()
+        val = str(row["domain_id"]).strip() if row and row["domain_id"] else ""
+        return val or "graphic_packaging"
+
+    def set_workspace_domain(self, workspace_id: str, domain_id: str) -> dict[str, Any]:
+        """Switch a workspace's Domain Pack losslessly (never deletes any saved labels/fields)."""
+        target_id = (domain_id or "").strip() or "graphic_packaging"
+        self.conn.execute(
+            "UPDATE workspaces SET domain_id = ?, updated_at = ? WHERE id = ?",
+            (target_id, utc_now_iso(), str(workspace_id)),
+        )
+        self.conn.commit()
+        ws = self.get_workspace(str(workspace_id))
+        if ws is None:
+            raise KeyError(workspace_id)
+        return ws
 
     def save_workspace_labels(
         self,

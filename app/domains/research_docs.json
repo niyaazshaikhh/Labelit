@@ -1,0 +1,37 @@
+{
+  "id": "research_docs",
+  "name": "Research / Documents",
+  "description": "Papers, PDFs, notes, benchmarks, evidence synthesis, and citations.",
+  "icon": "book-open",
+  "status_pipeline": [
+    {"key": "unlabeled", "label": "Unread", "color": "#8B8B8B"},
+    {"key": "in_progress", "label": "Reading", "color": "#CCA700"},
+    {"key": "done", "label": "Synthesized", "color": "#73C991"}
+  ],
+  "default_fields": [
+    {"field_key": "client_brand", "label": "Topic / Study", "field_type": "short_text", "icon": "book-open", "options": [], "is_advanced": false, "placeholder": "e.g. Retrieval Evaluation", "help_text": "Research question, study, or project name."},
+    {"field_key": "note", "label": "Summary / Note", "field_type": "long_text", "icon": "message-square", "options": [], "is_advanced": false, "placeholder": "e.g. Key takeaway, metric, or caveat", "help_text": "Concise synthesis or quotes. Type @ to cross-reference sources."},
+    {"field_key": "product", "label": "Source Type", "field_type": "dropdown", "icon": "file-text", "options": ["Paper", "Spec", "Report", "Dataset", "Article", "Transcript"], "is_advanced": true, "placeholder": "e.g. Paper", "help_text": "Kind of document or evidence source."},
+    {"field_key": "design_type", "label": "Confidence", "field_type": "dropdown", "icon": "circle-check", "options": ["High", "Medium", "Low", "Unverified"], "is_advanced": true, "placeholder": "e.g. High", "help_text": "Evidence reliability assessment."},
+    {"field_key": "production_type", "label": "Author / Org", "field_type": "short_text", "icon": "briefcase", "options": [], "is_advanced": true, "placeholder": "e.g. Smith et al., 2026", "help_text": "Primary author or publishing organization."},
+    {"field_key": "approval_status", "label": "Stage", "field_type": "dropdown", "icon": "clock", "options": ["Queued", "Skimmed", "Annotated", "Cited", "Archived"], "is_advanced": true, "placeholder": "e.g. Annotated", "help_text": "Current reading and citation stage."},
+    {"field_key": "style_tags_raw", "label": "Tags", "field_type": "tags", "icon": "hash", "options": [], "is_advanced": true, "placeholder": "e.g. benchmark, method", "help_text": "Topic keywords for fast retrieval."}
+  ],
+  "workflow_steps": [
+    {"key": "collected", "label": "Collected"},
+    {"key": "skimmed", "label": "Skimmed"},
+    {"key": "annotated", "label": "Annotated"},
+    {"key": "synthesized", "label": "Synthesized"},
+    {"key": "cited", "label": "Cited"}
+  ],
+  "link_types": [
+    {"key": "same_job", "label": "Same study"},
+    {"key": "revision_of", "label": "Updated edition of"},
+    {"key": "inspired_by", "label": "Cites / Builds on"},
+    {"key": "custom", "label": "Custom"}
+  ],
+  "element_tags": [
+    "claim", "quote", "metric", "figure", "table", "limitation", "methodology", "citation"
+  ],
+  "prompt_template": "Role: Research Synthesis Assistant\nWorkspace: {workspace_name}\nSynthesize the referenced documents accurately, distinguishing direct evidence from assumptions, and cite referenced filenames explicitly."
+}
