@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 176" width="1080" height="176" role="img" aria-label="1 star on 2027-01-01 UTC">
-  <title>1 star on 2027-01-01 UTC</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 176" width="1080" height="176" role="img" aria-label="1 star on 2027-01-02 UTC">
+  <title>1 star on 2027-01-02 UTC</title>
   <defs>
     <linearGradient id="areaDark" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#ffcb47" stop-opacity="0.24"/>
@@ -10,7 +10,7 @@
   <path d="M55 44L62 59L79 61L66 73L69 90L55 82L40 90L43 73L31 61L48 59Z" fill="#ffcb47"/>
   <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, Arial, sans-serif">
     <text x="96" y="81" font-weight="700" font-size="38" fill="#f0f6fc">1 star</text>
-    <text x="34" y="122" font-size="16" fill="#9198a1">Updated 2027-01-01 UTC</text>
+    <text x="34" y="122" font-size="16" fill="#9198a1">Updated 2027-01-02 UTC</text>
     <text x="34" y="144" font-size="13" fill="#9198a1">Auto-updated on star &amp; daily</text>
     <path d="M320 122H1020" stroke="#2d333b" stroke-width="1" fill="none"/>
     <path d="M320 32H1020" stroke="#2d333b" stroke-width="1" fill="none"/>
@@ -18,11 +18,11 @@
       <text x="304" y="127" text-anchor="end">0</text>
       <text x="304" y="37" text-anchor="end">1</text>
       <text x="320" y="150">2026-12-30</text>
-      <text x="670" y="150" text-anchor="middle">2026-12-31</text>
-      <text x="1020" y="150" text-anchor="end">2027-01-01</text>
+      <text x="670" y="150" text-anchor="middle">2027-01-01</text>
+      <text x="1020" y="150" text-anchor="end">2027-01-02</text>
     </g>
-    <polygon points="320,122 320,32 670,32 1020,32 1020,122" fill="url(#areaDark)"/>
-    <polyline points="320,32 670,32 1020,32" stroke="#ffcb47" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    <polygon points="320,122 320,32 553,32 787,32 1020,32 1020,122" fill="url(#areaDark)"/>
+    <polyline points="320,32 553,32 787,32 1020,32" stroke="#ffcb47" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
     <circle cx="1020" cy="32" r="6.5" fill="#ffcb47" stroke="#141820" stroke-width="2.5"/>
   </g>
 </svg>
